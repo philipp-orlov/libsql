@@ -25,6 +25,9 @@ struct ExecPlan
     /// Runs the statement; rows (RETURNING, PRAGMA, EXPLAIN) go to `out` when
     /// it is given. Returns the number of rows changed.
     virtual std::int64_t run(Ctx& c, ResultBuilder* out) = 0;
+    /// The names of the rows a RETURNING clause gives, for Statement::columnNames before the first run; null for a
+    /// statement with none.
+    virtual const std::vector<std::string>* returningNames() const { return nullptr; }
 };
 
 struct Program

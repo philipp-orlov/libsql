@@ -350,6 +350,12 @@ public:
     void commit();
     void rollback();
 
+    /// For a transaction opened with Database::beginRead: true while a read transaction opened now would see the
+    /// same data, in every store this one looks at (see nosql::Txn::isLatest). A caller that runs many short reads
+    /// keeps one read transaction for them and opens another when this turns false: a point query inside an open
+    /// transaction costs about a third of one that opens its own. False for a remote transaction.
+    bool latest() const;
+
     /// The libnosql transaction underneath, for reading or writing something
     /// that lives beside the tables in the same store -- a
     /// nosql::BlobStorage index, say -- under this transaction's snapshot and

@@ -189,6 +189,7 @@ struct InsertPlan final : ExecPlan
     std::vector<Scope> upsertScopes;
     std::vector<SourceNode> upsertSources;
     Returning returning;
+    const std::vector<std::string>* returningNames() const override { return returning.names.empty() ? nullptr : &returning.names; }
     std::vector<Value> scratchRow;
 
     bool insertOne(Ctx& c, const Value* v, std::size_t n, ResultBuilder* out, std::int64_t& changes)
@@ -539,6 +540,7 @@ struct UpdatePlan final : ExecPlan
     std::vector<std::vector<int>> setColumns;  ///< per SET value: the columns it assigns
     std::vector<int> changed;
     Returning returning;
+    const std::vector<std::string>* returningNames() const override { return returning.names.empty() ? nullptr : &returning.names; }
     bool view = false;
     bool from = false;  ///< UPDATE ... FROM: a target row may match several times
     std::set<std::string> done;
@@ -715,6 +717,7 @@ struct DeletePlan final : ExecPlan
     TablePlan* tp = nullptr;
     ScanPlan scan;
     Returning returning;
+    const std::vector<std::string>* returningNames() const override { return returning.names.empty() ? nullptr : &returning.names; }
     std::string key;
     /// The scan decodes only what finds and removes a row (keyColumns).
     bool partialRows = false;

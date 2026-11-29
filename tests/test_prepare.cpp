@@ -332,3 +332,42 @@ int main()
 {
     return tst::runAll("prepare");
 }
+
+TEST(aReadTransactionKnowsWhileItShowsTheNewestData)
+{
+    tst::Scratch s("prepare");
+    Database db = seeded(s);
+    db.exec("INSERT INTO t (name, n) VALUES ('a', 1)");
+    Statement count = db.prepare("SELECT COUNT(*) FROM t");
+
+    Transaction read = db.beginRead();
+    CHECK(read.latest());
+    CHECK_EQ(count.exec(read)[0][0].integer(), std::int64_t(1));
+    CHECK(read.latest());  // a read changes nothing
+    db.exec("INSERT INTO t (name, n) VALUES ('b', 2)");
+    CHECK(!read.latest());
+    CHECK_EQ(count.exec(read)[0][0].integer(), std::int64_t(1));  // still its snapshot
+    read.rollback();
+    CHECK(!read.latest());  // finished
+
+    Transaction again = db.beginRead();
+    CHECK(again.latest());
+    CHECK_EQ(count.exec(again)[0][0].integer(), std::int64_t(2));
+    Database other = db.openHandle();
+    other.exec("DELETE FROM t WHERE n = 1");  // through another handle on the store
+    CHECK(!again.latest());
+}
+
+TEST(aStatementWithReturningNamesItsColumnsBeforeItRuns)
+{
+    tst::Scratch s("prepare");
+    Database db = seeded(s);
+    Statement insert = db.prepare("INSERT INTO t (name, n) VALUES (?, ?) RETURNING id, name AS label");
+    CHECK(insert.columnNames() == (std::vector<std::string>{"id", "label"}));
+    Statement update = db.prepare("UPDATE t SET n = n + 1 RETURNING n");
+    CHECK(update.columnNames() == (std::vector<std::string>{"n"}));
+    Statement gone = db.prepare("DELETE FROM t RETURNING *");
+    CHECK(gone.columnNames() == (std::vector<std::string>{"id", "name", "n"}));
+    Statement plain = db.prepare("DELETE FROM t");
+    CHECK(plain.columnNames().empty());
+}

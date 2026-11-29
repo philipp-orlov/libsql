@@ -1486,6 +1486,20 @@ void Transaction::rollback()
     internal::park(std::move(impl_));
 }
 
+bool Transaction::latest() const
+{
+    if (remote_ || !impl_)
+        return false;
+    const internal::TxnImpl& t = *impl_;
+    if (!t.started || !t.levels.empty())
+        return false;
+    for (const nosql::Txn& root : t.roots) {
+        if (root.valid() && !root.isLatest())
+            return false;
+    }
+    return true;
+}
+
 nosql::Txn& Transaction::txn()
 {
     if (remote_)
@@ -1623,6 +1637,9 @@ std::vector<std::string> Statement::columnNames()
     if (p.select)
         return std::get<internal::SelectStmt>(p.node->body).forJson ? std::vector<std::string>{"json"}
                                                                      : p.select->names;
+    if (p.exec)
+        if (const std::vector<std::string>* names = p.exec->returningNames())
+            return *names;
     return {};
 }
 
