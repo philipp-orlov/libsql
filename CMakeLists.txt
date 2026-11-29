@@ -12,6 +12,13 @@ endif()
 
 option(SQL_WITH_BUFS "sql::BufsWriter binary results (needs libbufs)" ON)
 option(SQL_WITH_TLS "wss:// for Database::connect and https for the sql tool (needs OpenSSL; libhttp is built with HTTP_WITH_SSL)" ON)
+# Install rules and the exported targets: on when libsql is the project built, off when another project adds it with
+# add_subdirectory (its sibling libraries are not installed then, and the export set could not name them).
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+    option(SQL_INSTALL "Generate the install rules" ON)
+else()
+    option(SQL_INSTALL "Generate the install rules" OFF)
+endif()
 option(SQL_WITH_REMOTE "Remote databases over WebSocket: Database::connect and sql::remote::SqlSocket (needs libhttp and SQL_WITH_BUFS)" ON)
 option(SQL_WITH_REPORTS "Reports in the sql tool: designer, runner, report files, PDF/CSV export and the embedded report font (needs SQL_WITH_REMOTE)" ON)
 option(SQL_BUILD_TESTS "Build the test suite" ON)
@@ -254,28 +261,30 @@ if(SQL_BUILD_C_API)
     install(TARGETS sql_c LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
 
-install(TARGETS sql EXPORT sql-targets
-    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
-    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(DIRECTORY include/sql DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-if(SQL_WITH_BUFS)
-    install(DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/gen/sql/wire
-            DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/sql FILES_MATCHING PATTERN "*.hpp")
-endif()
-install(EXPORT sql-targets NAMESPACE sql:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/sql)
+if(SQL_INSTALL)
+    install(TARGETS sql EXPORT sql-targets
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    install(DIRECTORY include/sql DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+    if(SQL_WITH_BUFS)
+        install(DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/gen/sql/wire
+                DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/sql FILES_MATCHING PATTERN "*.hpp")
+    endif()
+    install(EXPORT sql-targets NAMESPACE sql:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/sql)
 
-write_basic_package_version_file(
-    "${CMAKE_CURRENT_BINARY_DIR}/sqlConfigVersion.cmake"
-    VERSION ${PROJECT_VERSION} COMPATIBILITY SameMajorVersion)
-file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/sqlConfig.cmake"
-    "include(CMakeFindDependencyMacro)\n"
-    "find_dependency(nosql)\n"
-    "include(\"\${CMAKE_CURRENT_LIST_DIR}/sql-targets.cmake\")\n")
-install(FILES
-    "${CMAKE_CURRENT_BINARY_DIR}/sqlConfig.cmake"
-    "${CMAKE_CURRENT_BINARY_DIR}/sqlConfigVersion.cmake"
-    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/sql)
+    write_basic_package_version_file(
+        "${CMAKE_CURRENT_BINARY_DIR}/sqlConfigVersion.cmake"
+        VERSION ${PROJECT_VERSION} COMPATIBILITY SameMajorVersion)
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/sqlConfig.cmake"
+        "include(CMakeFindDependencyMacro)\n"
+        "find_dependency(nosql)\n"
+        "include(\"\${CMAKE_CURRENT_LIST_DIR}/sql-targets.cmake\")\n")
+    install(FILES
+        "${CMAKE_CURRENT_BINARY_DIR}/sqlConfig.cmake"
+        "${CMAKE_CURRENT_BINARY_DIR}/sqlConfigVersion.cmake"
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/sql)
+endif()
 
 if(SQL_BUILD_TESTS)
     enable_testing()
