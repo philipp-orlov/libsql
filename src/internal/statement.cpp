@@ -273,7 +273,12 @@ struct InsertPlan final : ExecPlan
             for (std::size_t i = 0; i < exprs.size(); ++i) {
                 const int col = targets[i];
                 Value& slot = c.slots[tp->newBase + std::size_t(col)];
-                slot = eval(*exprs[i], c);
+                const Expr& e = *exprs[i];
+                // A bound parameter (most inserts): copied from its cell, no call of eval.
+                if (e.kind == ExprKind::Parameter && c.params && e.param < c.params->size())
+                    slot = (*c.params)[e.param];
+                else
+                    slot = eval(e, c);
                 if (col == int(t.columns.size()) && t.rowidAlias >= 0)
                     c.slots[tp->newBase + std::size_t(t.rowidAlias)] = slot;
             }

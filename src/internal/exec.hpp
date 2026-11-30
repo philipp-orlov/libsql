@@ -807,11 +807,13 @@ struct Session
     /// through undoes the statement alone. Set by the connection when the
     /// statement runs inside a larger transaction; DML calls it before its
     /// first write unless that write cannot fail half-done. Idempotent.
-    std::function<void()> beginAtomic;
+    /// A plain function and its argument: set and cleared on every run (a std::function was measurable).
+    void (*beginAtomic)(void*) = nullptr;
+    void* beginAtomicArg = nullptr;
     void ensureAtomic()
     {
         if (beginAtomic)
-            beginAtomic();
+            beginAtomic(beginAtomicArg);
     }
 };
 

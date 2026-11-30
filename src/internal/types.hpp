@@ -112,7 +112,19 @@ std::string_view textOf(const Value& v, std::string& scratch);
 
 /// Converts `v` in place the way storing it in a column of affinity `a` does.
 /// Never fails. DATETIME values are left alone, as are NULLs and BLOBs.
-void applyAffinity(Value& v, Affinity a);
+void applyAffinitySlow(Value& v, Affinity a);
+/// SQLite's column affinity applied to a value about to be stored. In line: the value usually has the column's
+/// type already.
+inline void applyAffinity(Value& v, Affinity a)
+{
+    const Type t = v.type();
+    if (t == Type::Null || t == Type::Blob || t == Type::Datetime || a == Affinity::Blob ||
+        (t == Type::Text && a == Affinity::Text) ||
+        (t == Type::Integer && (a == Affinity::Integer || a == Affinity::Numeric)) ||
+        (t == Type::Real && a == Affinity::Real))
+        return;
+    applyAffinitySlow(v, a);
+}
 
 /// What a comparison applies to an operand: like applyAffinity, but under
 /// TEXT affinity only numbers convert, and under numeric affinities only text

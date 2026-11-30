@@ -148,6 +148,8 @@ TablePlan& Writer::plan(const Table& t, std::size_t store)
         const Column& c = t.columns[i];
         if (c.hasDefault && !c.defaultConstant)
             p.defaults[i] = bindRowExpr(c.defaultSql, p, p.newBase, kNoSubquery);
+        if (c.notNull)
+            p.anyNotNull = true;
         if (c.generated) {
             p.anyGenerated = true;
             p.generated[i] = bindRowExpr(c.generatedSql, p, p.newBase, kNoSubquery | kOnlyDeterministic);
@@ -384,7 +386,7 @@ bool Writer::checkConstraints(TablePlan& tp, Ctx& c, Conflict mode)
 {
     const Table& t = *tp.table;
     Value* row = c.slots + tp.newBase;
-    for (std::size_t i = 0; i < t.columns.size(); ++i) {
+    for (std::size_t i = 0; tp.anyNotNull && i < t.columns.size(); ++i) {
         const Column& col = t.columns[i];
         if (!col.notNull || !row[i].isNull() || int(i) == t.rowidAlias)
             continue;

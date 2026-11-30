@@ -687,14 +687,23 @@ Result runOne(Batch& b, std::size_t k, TxnImpl& t, const std::vector<Value>& par
     out.each = each;
     out.consumer = consumer;
     const bool guarded = atomic && (m.mutating || m.writesPragma) && t.writer;
-    bool nested = false;
-    if (guarded) {
-        t.session.beginAtomic = [&t, &nested] {
-            if (!nested) {
-                pushLevel(t, std::string(), false);
-                nested = true;
+    struct Nesting
+    {
+        TxnImpl& t;
+        bool nested = false;
+        static void begin(void* self)
+        {
+            Nesting& n = *static_cast<Nesting*>(self);
+            if (!n.nested) {
+                pushLevel(n.t, std::string(), false);
+                n.nested = true;
             }
-        };
+        }
+    } nesting{t};
+    bool& nested = nesting.nested;
+    if (guarded) {
+        t.session.beginAtomic = &Nesting::begin;
+        t.session.beginAtomicArg = &nesting;
         const StatementBody& body = p.node->body;
         const bool dml = std::holds_alternative<InsertStmt>(body) || std::holds_alternative<UpdateStmt>(body) ||
                          std::holds_alternative<DeleteStmt>(body);
@@ -995,11 +1004,13 @@ Result execBatch(const std::shared_ptr<DatabaseImpl>& dbp, Batch& b,
         Parked held{newTxn(dbp, db.readOnly)};
         std::shared_ptr<TxnImpl>& t = held.t;
         start(*t, b.needsWrite);
-        for (std::size_t k = 0; k < n; ++k)
-            last = runOne(b, k, *t, params, false, each, nullptr, k + 1 == n ? consumer : nullptr);
+        // The results before the last are dropped where they are made; the last is returned with no move.
+        for (std::size_t k = 0; k + 1 < n; ++k)
+            (void)runOne(b, k, *t, params, false, each, nullptr, nullptr);
+        Result one = n ? runOne(b, n - 1, *t, params, false, each, nullptr, consumer) : Result();
         commit(*t);
-        finish(consumer, last);
-        return last;
+        finish(consumer, one);
+        return one;
     }
     for (std::size_t k = 0; k < n; ++k) {
         const StatementMeta& m = b.meta[k];
@@ -1075,6 +1086,12 @@ Result execBatch(const std::shared_ptr<DatabaseImpl>& dbp, Batch& b,
             // No count of the transaction for the run: while a statement runs, nothing may end it (db.running).
             TxnImpl& t = *db.sqlTxn;
             try {
+                if (n == 1) {
+                    // No Result moved into `last` and dropped.
+                    Result one = runOne(b, k, t, params, true, each, nullptr, consumer);
+                    finish(consumer, one);
+                    return one;
+                }
                 last = runOne(b, k, t, params, true, each, nullptr, k + 1 == n ? consumer : nullptr);
             } catch (...) {
                 if (t.doomed)
@@ -1665,19 +1682,25 @@ std::vector<std::string> Statement::columnNames()
     return {};
 }
 
+namespace {
+[[noreturn]] [[gnu::cold]] [[gnu::noinline]] void noParameter(std::size_t index, std::size_t count)
+{
+    throw Error(ErrorCode::InvalidArgument,
+                "no parameter " + std::to_string(index) + "; the statement has " + std::to_string(count));
+}
+}  // namespace
+
 Statement& Statement::bind(std::size_t index, Value value)
 {
-    if (remote_) {
+    if (remote_) [[unlikely]] {
         if (index < 1 || index > remote_->bound.size())
-            throw Error(ErrorCode::InvalidArgument, "no parameter " + std::to_string(index) + "; the statement has " +
-                                                        std::to_string(remote_->bound.size()));
+            noParameter(index, remote_->bound.size());
         remote_->bound[index - 1] = std::move(value);
         return *this;
     }
     internal::StatementImpl& s = live(impl_);
-    if (index < 1 || index > s.bound.size())
-        throw Error(ErrorCode::InvalidArgument, "no parameter " + std::to_string(index) + "; the statement has " +
-                                                    std::to_string(s.bound.size()));
+    if (index < 1 || index > s.bound.size()) [[unlikely]]
+        noParameter(index, s.bound.size());
     s.bound[index - 1] = std::move(value);
     return *this;
 }
@@ -1815,17 +1838,20 @@ Result Statement::run(Transaction& txn, const RowVisitor* each, Result* into, Re
     internal::Batch& b = *s.batch;
     if (b.anyControl || b.anyConnection)
         throw Error(ErrorCode::BadTransaction, "transaction control inside a Transaction; use its methods");
-    Result last;
-    for (std::size_t k = 0; k < b.meta.size(); ++k) {
+    const std::size_t n = b.meta.size();
+    // The results before the last are dropped where they are made; the last is returned with no move.
+    const auto one = [&](std::size_t k) {
         try {
-            last = internal::runOne(b, k, t, s.bound, true, each, into,
-                                    k + 1 == b.meta.size() ? consumer : nullptr);
+            return internal::runOne(b, k, t, s.bound, true, each, into, k + 1 == n ? consumer : nullptr);
         } catch (...) {
             if (t.doomed)
                 internal::park(std::move(txn.impl_));
             throw;
         }
-    }
+    };
+    for (std::size_t k = 0; k + 1 < n; ++k)
+        (void)one(k);
+    Result last = n ? one(n - 1) : Result();
     internal::finish(consumer, last);
     return last;
 }

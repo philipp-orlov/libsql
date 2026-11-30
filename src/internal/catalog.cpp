@@ -496,10 +496,17 @@ void Catalog::setApplicationId(std::int64_t v)
     writeInt(meta(true), std::string(1, kPragma) + "application_id", v);
 }
 
+namespace {
+[[noreturn]] [[gnu::cold]] [[gnu::noinline]] void replacedSchema(const char* what, const std::string& name)
+{
+    throw Error(ErrorCode::Internal, std::string(what) + " " + name + " is from a replaced schema");
+}
+}  // namespace
+
 const nosql::Db& Catalog::rows(const Table& t)
 {
-    if (t.position >= schema_->tables.size() || schema_->tables[t.position].get() != &t)
-        throw Error(ErrorCode::Internal, "table " + t.name + " is from a replaced schema");
+    if (t.position >= schema_->tables.size() || schema_->tables[t.position].get() != &t) [[unlikely]]
+        replacedSchema("table", t.name);
     if (tableHandles_.size() < schema_->tables.size())
         tableHandles_.resize(schema_->tables.size());
     Handle& h = tableHandles_[t.position];
@@ -512,8 +519,8 @@ const nosql::Db& Catalog::rows(const Table& t)
 
 const nosql::Db& Catalog::entries(const Index& ix)
 {
-    if (ix.position >= schema_->indexes.size() || schema_->indexes[ix.position].get() != &ix)
-        throw Error(ErrorCode::Internal, "index " + ix.name + " is from a replaced schema");
+    if (ix.position >= schema_->indexes.size() || schema_->indexes[ix.position].get() != &ix) [[unlikely]]
+        replacedSchema("index", ix.name);
     if (indexHandles_.size() < schema_->indexes.size())
         indexHandles_.resize(schema_->indexes.size());
     Handle& h = indexHandles_[ix.position];
@@ -527,8 +534,8 @@ const nosql::Db& Catalog::entries(const Index& ix)
 
 Catalog::RowidState& Catalog::rowidState(const Table& t)
 {
-    if (t.position >= schema_->tables.size() || schema_->tables[t.position].get() != &t)
-        throw Error(ErrorCode::Internal, "table " + t.name + " is from a replaced schema");
+    if (t.position >= schema_->tables.size() || schema_->tables[t.position].get() != &t) [[unlikely]]
+        replacedSchema("table", t.name);
     if (rowids_.size() < schema_->tables.size())
         rowids_.resize(schema_->tables.size());
     return rowids_[t.position];

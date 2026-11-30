@@ -624,40 +624,6 @@ std::uint64_t typeCode(const Value& v) noexcept
     return 0;
 }
 
-void putPayload(std::string& out, const Value& v, std::uint64_t code)
-{
-    if (code >= 1 && code <= 6) {
-        const std::uint64_t u = std::uint64_t(v.integer());
-        char b[8];
-        for (int i = 0; i < 8; ++i)
-            b[i] = char(std::uint8_t(u >> (8 * i)));
-        out.append(b, kIntWidth[code]);
-        return;
-    }
-    switch (code) {
-        case 7: {
-            const double d = v.real();
-            char b[8];
-            std::memcpy(b, &d, 8);
-            out.append(b, 8);
-            return;
-        }
-        case 10: {
-            const std::uint64_t u = std::uint64_t(v.datetime().usec);
-            char b[8];
-            for (int i = 0; i < 8; ++i)
-                b[i] = char(std::uint8_t(u >> (8 * i)));
-            out.append(b, 8);
-            return;
-        }
-        default: break;
-    }
-    if (code >= 13 && (code & 1))
-        out.append(v.text());
-    else if (code >= 12)
-        out.append(reinterpret_cast<const char*>(v.blob().data()), v.blob().size());
-}
-
 }  // namespace
 
 std::string encodeRow(const std::vector<Value>& values)
@@ -667,26 +633,96 @@ std::string encodeRow(const std::vector<Value>& values)
     return out;
 }
 
+namespace {
+
+std::size_t varintSize(std::uint64_t v) noexcept
+{
+    std::size_t n = 1;
+    while (v >= 0x80) {
+        ++n;
+        v >>= 7;
+    }
+    return n;
+}
+
+char* writeVarint(char* p, std::uint64_t v) noexcept
+{
+    while (v >= 0x80) {
+        *p++ = char(std::uint8_t(v) | 0x80);
+        v >>= 7;
+    }
+    *p++ = char(std::uint8_t(v));
+    return p;
+}
+
+/// The bytes putPayload writes for `code`.
+std::size_t payloadBytes(std::uint64_t code) noexcept
+{
+    if (code >= 1 && code <= 6)
+        return kIntWidth[code];
+    if (code == 7 || code == 10)
+        return 8;
+    if (code >= 12)
+        return std::size_t((code - 12) / 2);
+    return 0;
+}
+
+char* writeLittle(char* p, std::uint64_t u, std::size_t n) noexcept
+{
+    for (std::size_t i = 0; i < n; ++i)
+        p[i] = char(std::uint8_t(u >> (8 * i)));
+    return p + n;
+}
+
+}  // namespace
+
 void encodeRowInto(std::string& out, const Value* values, std::size_t count, const std::uint8_t* asNull)
 {
-    auto code = [&](std::size_t i) { return asNull && asNull[i] ? std::uint64_t(0) : typeCode(values[i]); };
-    putVarint(out, count);
-    // Header length first: codes are mostly one byte, so measure them.
-    std::size_t hdr = 0;
-    for (std::size_t i = 0; i < count; ++i) {
-        std::uint64_t c = code(i);
-        do {
-            ++hdr;
-            c >>= 7;
-        } while (c);
+    // Each code once, the size once, then one pass of writes (no append checks its room).
+    constexpr std::size_t kOnStack = 32;
+    std::uint64_t onStack[kOnStack];
+    std::vector<std::uint64_t> onHeap;
+    std::uint64_t* codes = onStack;
+    if (count > kOnStack) {
+        onHeap.resize(count);
+        codes = onHeap.data();
     }
-    putVarint(out, hdr);
-    for (std::size_t i = 0; i < count; ++i)
-        putVarint(out, code(i));
+    std::size_t hdr = 0, body = 0;
     for (std::size_t i = 0; i < count; ++i) {
-        const std::uint64_t c = code(i);
-        if (c != 0 && c != 8 && c != 9)
-            putPayload(out, values[i], c);
+        const std::uint64_t c = asNull && asNull[i] ? std::uint64_t(0) : typeCode(values[i]);
+        codes[i] = c;
+        hdr += varintSize(c);
+        body += payloadBytes(c);
+    }
+    const std::size_t at = out.size();
+    out.resize(at + varintSize(count) + varintSize(hdr) + hdr + body);
+    char* p = out.data() + at;
+    p = writeVarint(p, count);
+    p = writeVarint(p, hdr);
+    for (std::size_t i = 0; i < count; ++i)
+        p = writeVarint(p, codes[i]);
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::uint64_t c = codes[i];
+        const Value& v = values[i];
+        if (c >= 1 && c <= 6) {
+            p = writeLittle(p, std::uint64_t(v.integer()), kIntWidth[c]);
+        } else if (c == 7) {
+            const double d = v.real();
+            std::memcpy(p, &d, 8);
+            p += 8;
+        } else if (c == 10) {
+            p = writeLittle(p, std::uint64_t(v.datetime().usec), 8);
+        } else if (c >= 13 && (c & 1)) {
+            const std::string_view s = v.text();
+            if (!s.empty())
+                std::memcpy(p, s.data(), s.size());
+            p += s.size();
+        } else if (c >= 12) {
+            const BlobView b = v.blob();
+            if (b.size())
+                std::memcpy(p, b.data(), b.size());
+            p += b.size();
+        }
     }
 }
 

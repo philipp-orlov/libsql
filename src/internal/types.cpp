@@ -431,7 +431,7 @@ void toTextInPlace(Value& v)
 
 }  // namespace
 
-void applyAffinity(Value& v, Affinity a)
+void applyAffinitySlow(Value& v, Affinity a)
 {
     const Type t = v.type();
     if (t == Type::Null || t == Type::Blob || t == Type::Datetime)

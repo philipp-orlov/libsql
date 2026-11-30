@@ -83,6 +83,7 @@ struct TablePlan
     std::vector<ExprPtr> generated;    ///< per column, against the new row
     std::vector<ExprPtr> oldGenerated; ///< per column, against the old row
     bool anyGenerated = false;         ///< some column is generated (else computeGenerated has nothing to do)
+    bool anyNotNull = false;           ///< some column is NOT NULL (else checkConstraints skips its first loop)
     std::vector<ExprPtr> checks;
     std::vector<std::string> checkNames;
     std::vector<IndexWriter> indexes;
