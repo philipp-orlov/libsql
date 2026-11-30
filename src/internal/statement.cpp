@@ -202,6 +202,13 @@ struct InsertPlan final : ExecPlan
             if (col == int(t.columns.size()) && t.rowidAlias >= 0)
                 c.slots[tp->newBase + std::size_t(t.rowidAlias)] = v[i];
         }
+        return insertPrepared(c, out, changes);
+    }
+
+    /// The new row is in its slots: insert it.
+    bool insertPrepared(Ctx& c, ResultBuilder* out, std::int64_t& changes)
+    {
+        const Table& t = *tp->table;
         std::int64_t rowid = 0;
         writer->upserted = false;
         const bool done = writer->insert(*tp, c, mode, upserts.empty() ? nullptr : &upserts, rowid);
@@ -258,6 +265,19 @@ struct InsertPlan final : ExecPlan
                 insertOne(c, row.data(), row.size(), out, changes);
             }
             source->cachedRun = 0;
+        } else if (values.size() == 1) {
+            // One row of VALUES: each value straight into its slot of the new row (no row of copies between).
+            const std::vector<Expr*>& exprs = values[0];
+            writer->initRow(*tp, c, targeted.empty() ? nullptr : targeted.data());
+            const Table& t = *tp->table;
+            for (std::size_t i = 0; i < exprs.size(); ++i) {
+                const int col = targets[i];
+                Value& slot = c.slots[tp->newBase + std::size_t(col)];
+                slot = eval(*exprs[i], c);
+                if (col == int(t.columns.size()) && t.rowidAlias >= 0)
+                    c.slots[tp->newBase + std::size_t(t.rowidAlias)] = slot;
+            }
+            insertPrepared(c, out, changes);
         } else {
             std::vector<Value>& row = scratchRow;
             for (const auto& exprs : values) {
@@ -970,7 +990,7 @@ void runProgram(Program& p, Session& s, const std::vector<Value>& params, Result
     c.params = &params;
     c.session = &s;
     c.fctx = &fctx;
-    c.run = s.conn->runCounter.fetch_add(1, std::memory_order_relaxed) + 1;  // a count: no order
+    c.run = nextRun();
     fctx.nowUsec = INT64_MIN;
     fctx.conn = s.conn;
     if (p.select) {
@@ -1005,7 +1025,9 @@ void runProgram(Program& p, Session& s, const std::vector<Value>& params, Result
     if (std::holds_alternative<InsertStmt>(body) || std::holds_alternative<UpdateStmt>(body) ||
         std::holds_alternative<DeleteStmt>(body)) {
         s.conn->changes.store(changes, std::memory_order_relaxed);
-        s.conn->totalChanges.fetch_add(changes, std::memory_order_relaxed);
+        // Only the connection's one writer changes rows: a load and a store, not an atomic add.
+        if (changes)
+            s.conn->totalChanges.store(s.conn->totalChanges.load(std::memory_order_relaxed) + changes, std::memory_order_relaxed);
         out.changed(std::uint64_t(changes));
         if (std::holds_alternative<InsertStmt>(body))
             out.lastInsertId(changes > 0 ? s.conn->lastInsertRowid.load(std::memory_order_relaxed) : 0);
@@ -1025,7 +1047,7 @@ std::int64_t runNested(Program& p, Session& s, int depth, FuncContext& fctx)
     c.session = &s;
     c.fctx = &fctx;
     c.depth = depth;
-    c.run = s.conn->runCounter.fetch_add(1, std::memory_order_relaxed) + 1;  // a count: no order
+    c.run = nextRun();
     if (p.select) {
         c.borrow = true;
         FrameGuard guard{p.frame};

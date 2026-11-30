@@ -505,6 +505,51 @@ int main(int argc, char** argv)
         }
     }
 
+    // The insert of bun:sqlite's benchmark (pechka/bench/extra/sqlite.mjs): four columns, an INTEGER PRIMARY KEY and no
+    // index, every row in one transaction. The fixed cost of a statement is most of it.
+    if (c.wants("small")) {
+        Workload w{"insert 4 columns, rowid table (one txn)", n, nullptr, nullptr};
+        double ns[2] = {0, 0};
+        for (int x = 0; x < (args.has("--libsql-only") ? 1 : 2); ++x) {
+            Engine& e = *engines[x];
+            const std::filesystem::path p = scratch.file(std::string("small-") + tags[x] + ".db");
+            int insert = -1;
+            w.before = [&](Engine& en) {
+                en.close();
+                std::filesystem::remove(p);
+                std::filesystem::remove(p.string() + "-wal");
+                std::filesystem::remove(p.string() + "-shm");
+                en.open(p, c.durable);
+                en.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, score REAL, grp INTEGER)");
+                insert = en.prepare("INSERT INTO t (id, name, score, grp) VALUES (?, ?, ?, ?)");
+            };
+            w.body = [&](Engine& en) {
+                en.begin();
+                for (std::uint64_t i = 0; i < n; ++i) {
+                    en.bind(insert, 1, Value(std::int64_t(i)));
+                    en.bind(insert, 2, Value("name" + std::to_string(i)));
+                    en.bind(insert, 3, Value(double(i) * 0.5));
+                    en.bind(insert, 4, Value(std::int64_t(i % 100)));
+                    en.run(insert);
+                }
+                en.commit();
+            };
+            ns[x] = measure(e, w, c.reps);
+            e.close();
+        }
+        report(w, ns[0], ns[1]);
+    }
+
+    // The rest needs the loaded databases; asked for none of it, the run ends here (a profile of the groups above
+    // then shows them alone).
+    {
+        bool more = false;
+        for (const char* g : {"point", "range", "scan", "join", "update", "delete", "prepare"})
+            more = more || c.wants(g);
+        if (!more)
+            return 0;
+    }
+
     // Everything else runs against one loaded database per engine.
     const bool libsqlOnly = args.has("--libsql-only");
     for (int x = 0; x < (libsqlOnly ? 1 : 2); ++x) {

@@ -247,3 +247,33 @@ TEST(vacuum_is_refused_where_file_statements_are)
     db.exec("CREATE TABLE t(a INTEGER)");
     CHECK_THROWS(db.exec("VACUUM"), ErrorCode::Runtime);
 }
+
+TEST(commit_while_a_statement_runs_is_refused)
+{
+    // As in SQLite: a row callback may run other statements, but not end the transaction its statement runs in.
+    tst::Scratch s("handles");
+    Database db = s.open();
+    db.exec("CREATE TABLE t(a INTEGER)");
+    db.exec("CREATE TABLE u(a INTEGER)");
+    db.exec("BEGIN");
+    db.exec("INSERT INTO t VALUES (1), (2)");
+    Statement q = db.prepare("SELECT a FROM t");
+    int rows = 0;
+    bool refused = false;
+    q.each([&](const RowView&) {
+        ++rows;
+        try {
+            db.exec("COMMIT");
+        } catch (const Error& e) {
+            refused = e.code() == ErrorCode::Busy;
+        }
+        db.exec("INSERT INTO u VALUES (3)");  // other statements still run
+        return true;
+    });
+    CHECK_EQ(rows, 2);
+    CHECK(refused);
+    CHECK(db.inTransaction());
+    db.exec("COMMIT");
+    CHECK(!db.inTransaction());
+    CHECK_EQ(tst::only(db.exec("SELECT count(*) FROM u")), std::string("2"));
+}

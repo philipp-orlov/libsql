@@ -328,6 +328,9 @@ struct DatabaseImpl
     ConnectionState conn;
     FuncContext fctx;
     std::shared_ptr<TxnImpl> sqlTxn;  ///< opened by BEGIN or SAVEPOINT
+    /// Statements of this connection running now (on the one thread that runs it). While one runs, its transaction may
+    /// not end: COMMIT, ROLLBACK and a RELEASE that would end it are refused, as in SQLite ("SQL statements in progress").
+    int running = 0;
     std::atomic<bool> interrupted{false};
     /// Transactions with store transactions open. TxnImpl::roots and catalogs are indexed by store
     /// position, so the set of stores must not change while one is live.
@@ -659,6 +662,12 @@ Result runOne(Batch& b, std::size_t k, TxnImpl& t, const std::vector<Value>& par
               const RowVisitor* each = nullptr, Result* into = nullptr, ResultConsumer* consumer = nullptr)
 {
     DatabaseImpl& db = *t.db;
+    struct Running
+    {
+        int& n;
+        explicit Running(int& count) : n(count) { ++n; }
+        ~Running() { --n; }
+    } running(db.running);
     const StatementMemoryScope memory(db.conn.statementMemory.load(std::memory_order_relaxed));
     const StatementMeta& m = b.meta[k];
     checkWritable(db, m, &t);
@@ -1014,12 +1023,16 @@ Result execBatch(const std::shared_ptr<DatabaseImpl>& dbp, Batch& b,
                 case TransactionStmt::Kind::Commit:
                     if (!db.sqlTxn)
                         throw Error(ErrorCode::Runtime, "cannot commit - no transaction is active");
+                    if (db.running)
+                        throw Error(ErrorCode::Busy, "cannot commit transaction - SQL statements in progress");
                     commit(*db.sqlTxn);
                     park(std::move(db.sqlTxn));
                     break;
                 case TransactionStmt::Kind::Rollback:
                     if (!db.sqlTxn)
                         throw Error(ErrorCode::Runtime, "cannot rollback - no transaction is active");
+                    if (db.running)
+                        throw Error(ErrorCode::Busy, "cannot rollback transaction - SQL statements in progress");
                     park(std::move(db.sqlTxn));
                     break;
                 case TransactionStmt::Kind::Savepoint: {
@@ -1037,6 +1050,8 @@ Result execBatch(const std::shared_ptr<DatabaseImpl>& dbp, Batch& b,
                 case TransactionStmt::Kind::RollbackTo: {
                     if (!db.sqlTxn)
                         throw Error(ErrorCode::Runtime, "no such savepoint: " + st.name);
+                    if (db.running)
+                        throw Error(ErrorCode::Busy, "cannot release savepoint - SQL statements in progress");
                     bool done = false;
                     savepointControl(*db.sqlTxn, st, done);
                     if (done)
@@ -1057,11 +1072,12 @@ Result execBatch(const std::shared_ptr<DatabaseImpl>& dbp, Batch& b,
             continue;
         }
         if (db.sqlTxn) {
-            std::shared_ptr<TxnImpl> t = db.sqlTxn;
+            // No count of the transaction for the run: while a statement runs, nothing may end it (db.running).
+            TxnImpl& t = *db.sqlTxn;
             try {
-                last = runOne(b, k, *t, params, true, each, nullptr, k + 1 == n ? consumer : nullptr);
+                last = runOne(b, k, t, params, true, each, nullptr, k + 1 == n ? consumer : nullptr);
             } catch (...) {
-                if (t->doomed)
+                if (t.doomed)
                     park(std::move(db.sqlTxn));
                 throw;
             }
@@ -1518,10 +1534,16 @@ nosql::Txn& Transaction::txn()
 
 namespace {
 
-internal::StatementImpl& live(const std::shared_ptr<internal::StatementImpl>& impl)
+[[noreturn]] [[gnu::cold]] void notPrepared()
 {
-    if (!impl)
-        throw Error(ErrorCode::InvalidArgument, "the statement is not prepared");
+    throw Error(ErrorCode::InvalidArgument, "the statement is not prepared");
+}
+
+/// Called on every bind and run: in line, with its error out of the way.
+inline internal::StatementImpl& live(const std::shared_ptr<internal::StatementImpl>& impl)
+{
+    if (!impl) [[unlikely]]
+        notPrepared();
     return *impl;
 }
 

@@ -82,6 +82,7 @@ struct TablePlan
     std::vector<ExprPtr> defaults;     ///< per column; null when constant or none
     std::vector<ExprPtr> generated;    ///< per column, against the new row
     std::vector<ExprPtr> oldGenerated; ///< per column, against the old row
+    bool anyGenerated = false;         ///< some column is generated (else computeGenerated has nothing to do)
     std::vector<ExprPtr> checks;
     std::vector<std::string> checkNames;
     std::vector<IndexWriter> indexes;

@@ -33,6 +33,20 @@
 
 namespace sql::internal {
 
+/// A number for one run of a statement that no other run gets, in any connection or thread: the sub-query caches
+/// tell runs apart by it. Each thread takes a block of 2^32 numbers once and counts through it with no atomic
+/// operation (a run is one call of a statement; an atomic add on each was measurable).
+inline std::uint64_t nextRun() noexcept
+{
+    static std::atomic<std::uint64_t> blocks{0};
+    thread_local std::uint64_t next = 0, end = 0;
+    if (next == end) [[unlikely]] {
+        next = (blocks.fetch_add(1, std::memory_order_relaxed) << 32) | 1;
+        end = next - 1 + (std::uint64_t(1) << 32);
+    }
+    return next++;
+}
+
 struct Session;
 struct ConnectionState;
 struct SelectPlan;
@@ -757,7 +771,6 @@ struct ConnectionState
     std::atomic<std::int64_t> changes{0};
     std::atomic<std::int64_t> totalChanges{0};
     std::atomic<std::int64_t> lastInsertRowid{0};
-    std::atomic<std::uint64_t> runCounter{0};  ///< statement executions, for sub-query caches
     /// Triggers whose body is executing now, innermost last: without recursive_triggers none fires again.
     std::vector<const void*> runningTriggers;
 };

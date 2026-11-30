@@ -149,6 +149,7 @@ TablePlan& Writer::plan(const Table& t, std::size_t store)
         if (c.hasDefault && !c.defaultConstant)
             p.defaults[i] = bindRowExpr(c.defaultSql, p, p.newBase, kNoSubquery);
         if (c.generated) {
+            p.anyGenerated = true;
             p.generated[i] = bindRowExpr(c.generatedSql, p, p.newBase, kNoSubquery | kOnlyDeterministic);
             p.oldGenerated[i] = bindRowExpr(c.generatedSql, p, p.oldBase, kNoSubquery | kOnlyDeterministic);
         }
@@ -326,6 +327,8 @@ void Writer::initRow(TablePlan& tp, Ctx& c, const std::uint8_t* targeted)
 void Writer::computeGenerated(TablePlan& tp, Ctx& c, std::size_t base, bool stored, bool virt)
 {
     const Table& t = *tp.table;
+    if (!tp.anyGenerated)
+        return;  // most tables: no column to look at twice
     const std::vector<ExprPtr>& exprs = base == tp.newBase ? tp.generated : tp.oldGenerated;
     // Generated columns may depend on each other; SQLite evaluates them in
     // dependency order. Two passes settle any chain of reasonable length.
@@ -771,7 +774,7 @@ void Writer::runTriggerBody(TriggerPlan& tr, TablePlan& tp, Ctx& c)
         Ctx wc = c;
         wc.slots = wp.frame.data();
         wc.params = nullptr;
-        wc.run = c.session->conn->runCounter.fetch_add(1, std::memory_order_relaxed) + 1;
+        wc.run = nextRun();
         if (!holds(inst.when, wc))
             return;
     }
