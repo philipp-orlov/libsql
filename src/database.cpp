@@ -1705,6 +1705,19 @@ Statement& Statement::bind(std::size_t index, Value value)
     return *this;
 }
 
+Value& Statement::parameter(std::size_t index)
+{
+    if (remote_) [[unlikely]] {
+        if (index < 1 || index > remote_->bound.size())
+            noParameter(index, remote_->bound.size());
+        return remote_->bound[index - 1];
+    }
+    internal::StatementImpl& s = live(impl_);
+    if (index < 1 || index > s.bound.size()) [[unlikely]]
+        noParameter(index, s.bound.size());
+    return s.bound[index - 1];
+}
+
 Statement& Statement::bind(std::string_view name, Value value)
 {
     const std::size_t i = parameterIndex(name);

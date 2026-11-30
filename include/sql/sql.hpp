@@ -417,6 +417,9 @@ public:
     /// Bind one parameter. `index` is 1-based, as in SQLite. Parameters that
     /// are never bound are NULL.
     Statement& bind(std::size_t index, Value value);
+    /// The cell of parameter `index` (1-based), to set in place (Value::setInteger, setText and the like): the cell
+    /// keeps its buffer, and no Value is made and moved for the bind. Valid until the statement is destroyed.
+    Value& parameter(std::size_t index);
     /// Bind a parameter by name, prefix optional (see NamedParams).
     Statement& bind(std::string_view name, Value value);
     /// Bind every parameter at once; the count must match `parameters()`.
