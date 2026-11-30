@@ -42,11 +42,17 @@ struct ResultBuilder
         result.names_ = std::move(n);
         announce();
     }
-    void columns(std::shared_ptr<const ColumnNames> names)
+    /// `names` lives as long as the plan. Rows that only go to Statement::each's callback point at it: the Result
+    /// gets no copy (two atomic counts on each run).
+    void columns(const std::shared_ptr<const ColumnNames>& names)
     {
+        if (each && !consumer) {
+            viewNames = &names;
+            return;
+        }
         if (names != previous)
             dropSpares();
-        result.names_ = std::move(names);
+        result.names_ = names;
         announce();
     }
     void row(std::vector<Value> values)
@@ -64,7 +70,7 @@ struct ResultBuilder
     /// false once the callback has asked for no more.
     bool visit(Value* values, std::size_t count)
     {
-        if ((*each)(RowView(values, count, &result.names_)))
+        if ((*each)(RowView(values, count, namesForView())))
             return true;
         stopped = true;
         return false;
@@ -73,7 +79,7 @@ struct ResultBuilder
     std::size_t rows() const noexcept { return result.rows_.size(); }
     void changed(std::uint64_t n) { result.changes_ = n; }
     void lastInsertId(std::int64_t id) { result.lastInsertId_ = id; }
-    bool hasColumns() const noexcept { return result.names_ != nullptr; }
+    bool hasColumns() const noexcept { return viewNames || result.names_ != nullptr; }
 
     Result own;
     Result& result = own;
@@ -85,6 +91,12 @@ struct ResultBuilder
     /// The declared types of the columns, when the statement is a SELECT.
     const std::vector<std::string>* declTypes = nullptr;
     bool stopped = false;  ///< the callback asked for no more rows
+    /// The plan's names, which the rows of Statement::each point at (see columns).
+    const std::shared_ptr<const ColumnNames>* viewNames = nullptr;
+    const std::shared_ptr<const ColumnNames>* namesForView() const noexcept
+    {
+        return viewNames ? viewNames : &result.names_;
+    }
     std::shared_ptr<const ColumnNames> previous;  ///< the columns of the spares
 
 private:
@@ -124,7 +136,7 @@ private:
             return;
         }
         if (each) {
-            if (!stopped && !(*each)(RowView(values, count, &result.names_)))
+            if (!stopped && !(*each)(RowView(values, count, namesForView())))
                 stopped = true;
             return;
         }
