@@ -208,7 +208,7 @@ struct InsertPlan final : ExecPlan
         if (done) {
             ++changes;
             if (t.hasRowid() && !tp->view)
-                c.session->conn->lastInsertRowid = rowid;
+                c.session->conn->lastInsertRowid.store(rowid, std::memory_order_relaxed);
             emitReturning(returning, c, out);
         } else if (writer->upserted) {
             ++changes;
@@ -905,8 +905,9 @@ bool planCurrent(const Program& p, Session& s)
     if (p.schemas.size() != s.stores.size())
         return false;
     for (std::size_t i = 0; i < s.stores.size(); ++i) {
-        const std::shared_ptr<const Schema> now = s.stores[i].catalog ? s.catalog(i).snapshot() : nullptr;
-        if (p.schemas[i] != now || (now && p.schemaStamps[i] != now->stamp))
+        // Pointers compared: a copy of the shared pointer would be two atomic counts for each run of a statement.
+        const Schema* now = s.stores[i].catalog ? s.catalog(i).snapshot().get() : nullptr;
+        if (p.schemas[i].get() != now || (now && p.schemaStamps[i] != now->stamp))
             return false;
     }
     return true;
@@ -969,7 +970,7 @@ void runProgram(Program& p, Session& s, const std::vector<Value>& params, Result
     c.params = &params;
     c.session = &s;
     c.fctx = &fctx;
-    c.run = ++s.conn->runCounter;
+    c.run = s.conn->runCounter.fetch_add(1, std::memory_order_relaxed) + 1;  // a count: no order
     fctx.nowUsec = INT64_MIN;
     fctx.conn = s.conn;
     if (p.select) {
@@ -1003,11 +1004,11 @@ void runProgram(Program& p, Session& s, const std::vector<Value>& params, Result
     const StatementBody& body = p.node->body;
     if (std::holds_alternative<InsertStmt>(body) || std::holds_alternative<UpdateStmt>(body) ||
         std::holds_alternative<DeleteStmt>(body)) {
-        s.conn->changes = changes;
-        s.conn->totalChanges += changes;
+        s.conn->changes.store(changes, std::memory_order_relaxed);
+        s.conn->totalChanges.fetch_add(changes, std::memory_order_relaxed);
         out.changed(std::uint64_t(changes));
         if (std::holds_alternative<InsertStmt>(body))
-            out.lastInsertId(changes > 0 ? s.conn->lastInsertRowid.load() : 0);
+            out.lastInsertId(changes > 0 ? s.conn->lastInsertRowid.load(std::memory_order_relaxed) : 0);
     }
 }
 
@@ -1024,7 +1025,7 @@ std::int64_t runNested(Program& p, Session& s, int depth, FuncContext& fctx)
     c.session = &s;
     c.fctx = &fctx;
     c.depth = depth;
-    c.run = ++s.conn->runCounter;
+    c.run = s.conn->runCounter.fetch_add(1, std::memory_order_relaxed) + 1;  // a count: no order
     if (p.select) {
         c.borrow = true;
         FrameGuard guard{p.frame};
@@ -1033,7 +1034,7 @@ std::int64_t runNested(Program& p, Session& s, int depth, FuncContext& fctx)
         return 0;
     }
     const std::int64_t n = p.exec->run(c, nullptr);
-    s.conn->totalChanges += n;
+    s.conn->totalChanges.fetch_add(n, std::memory_order_relaxed);
     return n;
 }
 

@@ -771,7 +771,7 @@ void Writer::runTriggerBody(TriggerPlan& tr, TablePlan& tp, Ctx& c)
         Ctx wc = c;
         wc.slots = wp.frame.data();
         wc.params = nullptr;
-        wc.run = ++c.session->conn->runCounter;
+        wc.run = c.session->conn->runCounter.fetch_add(1, std::memory_order_relaxed) + 1;
         if (!holds(inst.when, wc))
             return;
     }

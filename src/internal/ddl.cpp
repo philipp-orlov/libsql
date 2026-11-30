@@ -123,7 +123,7 @@ std::int64_t runSql(Session& s, Ctx& c, const std::string& sql, const std::vecto
     inner.slots = p.frame.data();
     static const std::vector<Value> kNone;
     inner.params = params ? params : &kNone;
-    inner.run = ++s.conn->runCounter;
+    inner.run = s.conn->runCounter.fetch_add(1, std::memory_order_relaxed) + 1;
     if (p.select) {
         class Null final : public RowSink
         {
@@ -857,7 +857,7 @@ struct AlterPlan final : ExecPlan
                     planStatement(probe, s, nullptr);
                     Ctx pc = c;
                     pc.slots = probe.frame.data();
-                    pc.run = ++s.conn->runCounter;
+                    pc.run = s.conn->runCounter.fetch_add(1, std::memory_order_relaxed) + 1;
                     class Any final : public RowSink
                     {
                     public:

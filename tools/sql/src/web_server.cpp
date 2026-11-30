@@ -114,7 +114,11 @@ http::ServerConfig makeConfig(const WebOptions& options)
     if (!options.tlsCertificate.empty()) {
 #ifdef HTTP_WITH_SSL
         config.httpEnabled = false;
-        config.tls = http::TlsConfig{options.port, options.tlsCertificate, options.tlsKey};
+        http::TlsConfig tls;
+        tls.port = options.port;
+        tls.certificateFile = options.tlsCertificate;
+        tls.privateKeyFile = options.tlsKey;
+        config.tls = tls;
 #else
         throw std::runtime_error("this build has no TLS (libhttp was built without HTTP_WITH_SSL)");
 #endif
