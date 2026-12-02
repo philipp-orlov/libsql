@@ -12,6 +12,9 @@
 #include <locale.h>
 #else
 #include <locale.h>
+#if defined(__APPLE__)
+#include <xlocale.h>  // strtod_l
+#endif
 #endif
 
 namespace sql::internal {
