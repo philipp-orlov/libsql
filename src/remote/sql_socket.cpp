@@ -100,6 +100,7 @@ struct SqlSocket::Impl
     std::thread watchdog;
     std::condition_variable watchdogWake;
     bool stopWatchdog = false;
+    std::mutex joining;  ///< shutdown() may run on two threads at once: only one joins the watchdog
 
     void startWatchdog()
     {
@@ -133,6 +134,7 @@ struct SqlSocket::Impl
             stopWatchdog = true;
         }
         watchdogWake.notify_all();
+        std::lock_guard<std::mutex> once(joining);
         if (watchdog.joinable())
             watchdog.join();
     }

@@ -994,6 +994,18 @@ A profile-guided build is 5-40% faster than a plain one (see Performance);
 `SQL_PGO=USE`. Train and ship from the same build tree: the profiles are keyed
 by object paths.
 
+On Windows, build with clang-cl and Ninja 1.10 or later. All tests pass there
+(2026-12-02), except the browser tests of the web page. Obey these rules on
+Windows:
+
+1. Give each thread that runs deep statements an 8 MB stack. libsql's own
+   executables link with `/STACK:8388608`.
+2. Do not expect `VACUUM` to make the file smaller. libnosql cannot cut a
+   mapped file there, and it uses the free pages again.
+3. Give `--public` to the `sql` tool to serve its web page. The Windows build
+   does not put the page into the executable, and the browser tests need it
+   there.
+
 C++17, 64-bit,
 Linux and Windows, no third-party dependencies beyond libnosql itself. GCC 9.4
 with CMake 3.16 -- NVIDIA JetPack 5.1.2's Ubuntu 20.04 -- is the oldest

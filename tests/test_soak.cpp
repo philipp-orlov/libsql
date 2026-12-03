@@ -50,9 +50,10 @@ public:
 };
 
 /// Every block carries its size just ahead of the pointer handed out, so that
-/// the plain (unsized) delete can still account for it. One max_align_t keeps
-/// the payload as aligned as malloc would have.
-constexpr std::size_t kHeader = alignof(std::max_align_t);
+/// the plain (unsized) delete can still account for it. One default new
+/// alignment keeps the payload as aligned as the plain new must (MSVC's
+/// max_align_t is only 8 bytes).
+constexpr std::size_t kHeader = __STDCPP_DEFAULT_NEW_ALIGNMENT__;
 
 void* tracked(std::size_t size)
 {

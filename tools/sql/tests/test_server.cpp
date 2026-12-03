@@ -3,9 +3,18 @@
 
 // WebServer: the SQL WebSocket route, its token and origin checks, and front end delivery, over a real loopback socket.
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#define MSG_NOSIGNAL 0
+#else
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 
 #include <atomic>
 #include <cctype>
@@ -51,8 +60,24 @@ struct Response
     }
 };
 
+void closeSocket(int fd)
+{
+#if defined(_WIN32)
+    ::closesocket(fd);
+#else
+    ::close(fd);
+#endif
+}
+
 std::uint16_t freePort()
 {
+#if defined(_WIN32)
+    static const int started = [] {
+        WSADATA data;
+        return ::WSAStartup(MAKEWORD(2, 2), &data);
+    }();
+    (void)started;
+#endif
     const int probe = ::socket(AF_INET, SOCK_STREAM, 0);
     sockaddr_in address{};
     address.sin_family = AF_INET;
@@ -61,7 +86,7 @@ std::uint16_t freePort()
         throw std::runtime_error("cannot bind a probe socket");
     socklen_t size = sizeof(address);
     ::getsockname(probe, reinterpret_cast<sockaddr*>(&address), &size);
-    ::close(probe);
+    closeSocket(probe);
     return ntohs(address.sin_port);
 }
 
@@ -74,11 +99,16 @@ int connectTo(std::uint16_t port)
         address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         address.sin_port = htons(port);
         if (::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0) {
+#if defined(_WIN32)
+            const DWORD timeout = 10000;  // Winsock takes milliseconds
+            ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+#else
             timeval timeout{10, 0};
             ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+#endif
             return fd;
         }
-        ::close(fd);
+        closeSocket(fd);
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
     throw std::runtime_error("the server did not start");
@@ -101,7 +131,7 @@ struct Running
             "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t(v) VALUES ('a'), ('b')");
         server = std::make_unique<sqlweb::WebServer>(db, options);
         thread = std::thread([this] { server->run([this] { return stop.load(); }); });
-        ::close(connectTo(options.port));  // returns once it listens
+        closeSocket(connectTo(options.port));  // returns once it listens
     }
 
     ~Running()
@@ -122,9 +152,9 @@ struct Running
         ::send(fd, request.data(), request.size(), MSG_NOSIGNAL);
         std::string raw;
         char chunk[4096];
-        for (ssize_t n; (n = ::recv(fd, chunk, sizeof(chunk), 0)) > 0;)
+        for (int n; (n = static_cast<int>(::recv(fd, chunk, sizeof(chunk), 0))) > 0;)
             raw.append(chunk, static_cast<std::size_t>(n));
-        ::close(fd);
+        closeSocket(fd);
 
         Response response;
         const std::size_t split = raw.find("\r\n\r\n");

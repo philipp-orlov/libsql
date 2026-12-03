@@ -5,9 +5,20 @@
 // Database::connect.
 #pragma once
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <process.h>
+
+#include <filesystem>
+#else
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 
 #include <chrono>
 #include <stdexcept>
@@ -26,15 +37,30 @@ namespace remote_test {
 /// A free loopback port: bound to port 0 and released (racy in theory, fine for a test).
 inline std::uint16_t freePort()
 {
+#if defined(_WIN32)
+    static const int started = [] {
+        WSADATA data;
+        return ::WSAStartup(MAKEWORD(2, 2), &data);
+    }();
+    (void)started;
+    const SOCKET s = ::socket(AF_INET, SOCK_STREAM, 0);
+    const bool opened = s != INVALID_SOCKET;
+#else
     int s = ::socket(AF_INET, SOCK_STREAM, 0);
+    const bool opened = s >= 0;
+#endif
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (s < 0 || ::bind(s, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0)
+    if (!opened || ::bind(s, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0)
         throw std::runtime_error("no free port");
     socklen_t size = sizeof(address);
     ::getsockname(s, reinterpret_cast<sockaddr*>(&address), &size);
+#if defined(_WIN32)
+    ::closesocket(s);
+#else
     ::close(s);
+#endif
     return ntohs(address.sin_port);
 }
 
@@ -64,7 +90,13 @@ struct Served
                 server = std::make_unique<http::Server>(config);
                 socket = std::make_unique<sql::remote::SqlSocket>(db, options);
                 socket->attach(*server, "/api/v1/ws/sql");
+#if defined(_WIN32)
+                localPath = (std::filesystem::temp_directory_path() /
+                             ("libsql-test-" + std::to_string(::_getpid()) + "-" + std::to_string(config.port) + ".sock"))
+                                .string();
+#else
                 localPath = "/tmp/libsql-test-" + std::to_string(::getpid()) + "-" + std::to_string(config.port) + ".sock";
+#endif
                 socket->listenLocal(localPath);
                 serving = std::async(std::launch::async, [this] { server->run(); });
                 for (int i = 0; i < 200; ++i) {

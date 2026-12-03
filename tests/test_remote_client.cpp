@@ -244,7 +244,10 @@ TEST(remote_server_goes_away_mid_result)
         }
         void end(std::uint64_t, std::int64_t) override {}
     } consumer;
-    consumer.onFirst = [&] { std::thread([&] { served.socket->shutdown(0ms); }).detach(); };
+    consumer.onFirst = [&] {
+        std::thread([&] { served.socket->shutdown(0ms); }).detach();
+        std::this_thread::sleep_for(500ms);  // the server is gone before the client asks for the rest of the result
+    };
     bool failed = false;
     try {
         db.exec("SELECT * FROM big", Params{}, consumer);

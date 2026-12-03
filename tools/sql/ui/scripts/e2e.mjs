@@ -50,7 +50,8 @@ await new Promise((resolve, reject) => {
 
 const finish = code => {
   server.kill('SIGTERM');
-  fs.rmSync(dir, { recursive: true, force: true });
+  // Windows cannot remove the database until the server is gone, so retry.
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   process.exit(code);
 };
 process.on('uncaughtException', e => {

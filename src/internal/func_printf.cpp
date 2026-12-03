@@ -4,6 +4,7 @@
 #include "internal/func.hpp"
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -117,6 +118,29 @@ struct FpDecode
     char zBuf[32] {};
 };
 
+#if LDBL_MANT_DIG < 64
+namespace {
+
+/// x (a high and a low part) times y + yy, in x: Dekker's product, as in SQLite.
+void dekkerMultiply(double* x, double y, double yy) noexcept
+{
+    const auto high = [](double d) {
+        std::uint64_t bits;
+        std::memcpy(&bits, &d, sizeof bits);
+        bits &= 0xfffffffffc000000ULL;
+        std::memcpy(&d, &bits, sizeof d);
+        return d;
+    };
+    const double hx = high(x[0]), tx = x[0] - hx, hy = high(y), ty = y - hy;
+    const double p = hx * hy, q = hx * ty + tx * hy, c = p + q;
+    const double cc = p - c + q + tx * ty + (x[0] * yy + x[1] * y);
+    x[0] = c + cc;
+    x[1] = c - x[0] + cc;
+}
+
+}  // namespace
+#endif
+
 void fpDecode(FpDecode& p, double input, int iRound, int mxRound)
 {
     p = FpDecode{};
@@ -143,8 +167,9 @@ void fpDecode(FpDecode& p, double input, int iRound, int mxRound)
         return;
     }
 
-    long double rr = r;
     int exp = 0;
+#if LDBL_MANT_DIG >= 64
+    long double rr = r;
     if (rr >= 1.0e+19L) {
         while (rr >= 1.0e+119L) {
             exp += 100;
@@ -173,6 +198,40 @@ void fpDecode(FpDecode& p, double input, int iRound, int mxRound)
         }
     }
     std::uint64_t v = static_cast<std::uint64_t>(rr);
+#else
+    // A `long double` that is a `double` (MSVC) has too few digits: the value times a power of ten as the sum of two
+    // doubles, as SQLite does there, to the same bounds as above.
+    double rr[2] = {r, 0.0};
+    if (rr[0] >= 1.0e+19) {
+        while (rr[0] >= 1.0e+119) {
+            exp += 100;
+            dekkerMultiply(rr, 1.0e-100, -1.99918998026028836196e-117);
+        }
+        while (rr[0] >= 1.0e+29) {
+            exp += 10;
+            dekkerMultiply(rr, 1.0e-10, -3.6432197315497741579e-27);
+        }
+        while (rr[0] >= 1.0e+19) {
+            exp += 1;
+            dekkerMultiply(rr, 1.0e-01, -5.5511151231257827021e-18);
+        }
+    } else {
+        while (rr[0] < 1.0e-97) {
+            exp -= 100;
+            dekkerMultiply(rr, 1.0e+100, -1.5902891109759918046e+83);
+        }
+        while (rr[0] < 1.0e+07) {
+            exp -= 10;
+            dekkerMultiply(rr, 1.0e+10, 0.0);
+        }
+        while (rr[0] < 1.0e+17) {
+            exp -= 1;
+            dekkerMultiply(rr, 1.0e+01, 0.0);
+        }
+    }
+    std::uint64_t v = rr[1] < 0.0 ? static_cast<std::uint64_t>(rr[0]) - static_cast<std::uint64_t>(-rr[1])
+                                  : static_cast<std::uint64_t>(rr[0]) + static_cast<std::uint64_t>(rr[1]);
+#endif
     int i = static_cast<int>(sizeof p.zBuf) - 1;
     while (v != 0) {
         p.zBuf[static_cast<std::size_t>(i--)] = char('0' + (v % 10));

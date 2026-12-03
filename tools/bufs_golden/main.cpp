@@ -12,6 +12,11 @@
 #include <string>
 #include <vector>
 
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#endif
+
 #include "sql/bufs.hpp"
 #include "json/json.hpp"
 #include "json/utf8.hpp"
@@ -105,6 +110,9 @@ struct Case
 
 int main(int argc, char** argv)
 {
+#if defined(_WIN32)
+    ::_setmode(::_fileno(stdout), _O_BINARY);  // golden.ts has LF line endings
+#endif
     const std::filesystem::path path = std::filesystem::temp_directory_path() / "libsql-bufs-golden.db";
     std::filesystem::remove(path);
     sql::Database db(path);
@@ -174,6 +182,7 @@ int main(int argc, char** argv)
                     rows.dump().c_str());
     }
     std::printf("];\n");
+    db.close();  // Windows cannot remove an open file
     std::filesystem::remove(path);
     return 0;
 }

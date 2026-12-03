@@ -94,6 +94,10 @@ if(NOT TARGET nosql::nosql)
     set(NOSQL_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
     set(NOSQL_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
     set(NOSQL_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
+    # The export set of libsql's install names nosql: libnosql added here has to install and export itself.
+    if(SQL_INSTALL)
+        set(NOSQL_INSTALL ON CACHE BOOL "" FORCE)
+    endif()
     # libsql itself needs only the core store. The blob archive is compiled in
     # for the tests and the Python binding, which exercise it; the message
     # queue and replication are never needed. Set them explicitly to override.
@@ -284,6 +288,12 @@ if(SQL_INSTALL)
         "${CMAKE_CURRENT_BINARY_DIR}/sqlConfig.cmake"
         "${CMAKE_CURRENT_BINARY_DIR}/sqlConfigVersion.cmake"
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/sql)
+endif()
+
+# The deepest statements that libsql accepts need the 8 MB of stack that Linux gives a thread; Windows gives 1 MB unless
+# the executable asks. (A program that embeds libsql has to ask too.)
+if(MSVC)
+    add_link_options(/STACK:8388608)
 endif()
 
 if(SQL_BUILD_TESTS)

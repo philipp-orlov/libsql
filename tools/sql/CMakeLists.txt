@@ -58,7 +58,7 @@ if(SQL_TOOL_WEB)
     target_link_libraries(sql_cli PRIVATE sqlweb)
     target_compile_definitions(sql_cli PRIVATE SQL_TOOL_WEB=1)
 
-    if(SQL_BUILD_TESTS AND NOT WIN32)
+    if(SQL_BUILD_TESTS)
         add_subdirectory(tests)
         # The front end's data layer against the real binary, when node and the UI's packages are there.
         find_program(SQL_NODE node)

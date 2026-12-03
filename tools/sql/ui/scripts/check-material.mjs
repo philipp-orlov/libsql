@@ -6,8 +6,9 @@
 //   node scripts/check-material.mjs
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const root = new URL('../src/app', import.meta.url).pathname;
+const root = fileURLToPath(new URL('../src/app', import.meta.url));
 const files = [];
 const walk = dir => {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {

@@ -11,7 +11,9 @@
 #include <filesystem>
 #include <string>
 
+#if !defined(_WIN32)
 #include <unistd.h>
+#endif
 
 #include "sql/json.hpp"
 #include "sql_test.hpp"
@@ -28,9 +30,11 @@ public:
     CommaLocale()
     {
         previous_ = setlocale(LC_NUMERIC, nullptr) ? setlocale(LC_NUMERIC, nullptr) : "C";
-        for (const char* name : {"de_DE.UTF-8", "de_DE.utf8", "fr_FR.UTF-8", "ru_RU.UTF-8"})
+        // (The last two are the names Windows takes.)
+        for (const char* name : {"de_DE.UTF-8", "de_DE.utf8", "fr_FR.UTF-8", "ru_RU.UTF-8", "de-DE", "German_Germany"})
             if (try_(name))
                 return;
+#if !defined(_WIN32)
 
         dir_ = std::filesystem::temp_directory_path() / ("libsql-locale-" + std::to_string(::getpid()));
         std::filesystem::create_directories(dir_);
@@ -41,6 +45,7 @@ public:
 
         setenv("LOCPATH", dir_.c_str(), 1);
         try_("de_DE.UTF-8");
+#endif
     }
     ~CommaLocale()
     {
