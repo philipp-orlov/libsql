@@ -506,6 +506,7 @@ def _worker(path, n, out):
 
 
 class MultiProcess(Scratch):
+    @unittest.skipUnless("fork" in multiprocessing.get_all_start_methods(), "needs fork")
     def test_read_only_workers_share_the_store(self):
         db = libsql.Database(self.path)
         blobs = libsql.BlobStorage(db, "blobs")

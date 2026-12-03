@@ -1,6 +1,6 @@
 # libsql
 
-A SQL engine on top of [libnosql](../libnosql) that speaks the SQL language of
+A SQL engine on top of [libnosql](deps/libnosql) that speaks the SQL language of
 SQLite 3.45, plus a `FOR JSON` clause and a `DATETIME` storage class of its own.
 Tables, indexes and rows live in one libnosql store, so libsql inherits that
 store's ACID commits, single-writer/many-reader MVCC and single-file layout,
@@ -144,7 +144,7 @@ different property paths without rewriting it.
 
 `sql::BufsWriter` ([include/sql/bufs.hpp](include/sql/bufs.hpp), built with
 `SQL_WITH_BUFS`, on by default, needs libbufs) runs plain SQL
-and returns a binary, column-oriented [libbufs](../libbufs) message ready to
+and returns a binary, column-oriented [libbufs](deps/libbufs) message ready to
 put on the wire. There is no SQL extension: the format is chosen by the API you
 call.
 
@@ -174,7 +174,7 @@ A `sql::Database` can live in another process. `sql::remote::SqlSocket` serves o
 application's own `http::Server`, beside its pages and other routes, and/or over a Unix socket to programs on the
 same machine -- and `Database::connect` returns a database that behaves like a local one: `exec`, `prepare`, `begin`,
 `Statement`, `Transaction`, `ResultConsumer` and `BufsWriter` all work unchanged, the way the client libraries of DB2
-or SQL Server do. Rows travel as the binary batches above. The transport is [librpc](../librpc): the service is
+or SQL Server do. Rows travel as the binary batches above. The transport is [librpc](deps/librpc): the service is
 written once as signatures in [include/sql/wire/remote.bufs](include/sql/wire/remote.bufs) and librpc's compiler
 turns it into the C++ server and client stubs and the TypeScript client the web front end uses. Needs
 `SQL_WITH_REMOTE` (on by default, with libhttp, libbufs and librpc).
@@ -501,7 +501,7 @@ Parameters may be `null`, `bool`, the integer types, `float`/`double`, `DateTime
 explicitly. Tests (local, over WebSocket, over a Unix socket, with a token): `dotnet run --project bindings/csharp/LibSql.Tests --
 <work dir> <sql tool>`, or `ctest -R csharp_binding`. The service itself is also available to .NET without the native library: `rpcc --cs -I include/sql/wire` on
 `include/sql/wire/resultset.bufs` and on `remote.bufs` (one schema per call) generates a client for the `Sql` service on
-[librpc/cs](../librpc/cs); it compiles, but unlike `Database.Connect` it is not covered by a test yet.
+[librpc/cs](deps/librpc/cs); it compiles, but unlike `Database.Connect` it is not covered by a test yet.
 
 ## The `sql` tool
 

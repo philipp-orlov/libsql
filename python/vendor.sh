@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Copies libsql's and libnosql's engine sources into python/_vendor so the
+# Copies the sources of libsql and its libraries into python/_vendor so the
 # Python package is self-contained: a wheel built from python/ alone (no
 # sibling checkouts needed) for manylinux containers, CI runners, or any
 # machine that only has this python/ directory.
@@ -36,5 +36,21 @@ done
 cp -a "$SQL_SRC/CMakeLists.txt" "$DEST/libsql/CMakeLists.txt"
 cp -a "$NOSQL_SRC/CMakeLists.txt" "$DEST/libnosql/CMakeLists.txt"
 cp -a "$NOSQL_SRC/cmake" "$DEST/libnosql/cmake"
+
+# The other submodules the engine builds with, without their tests and benchmarks.
+for lib in libcore libbufs libhttp librpc; do
+    src="$SQL_SRC/deps/$lib"
+    if [[ ! -f "$src/CMakeLists.txt" ]]; then
+        echo "vendor.sh: no $lib at $src (run git submodule update --init)" >&2
+        exit 1
+    fi
+    mkdir -p "$DEST/$lib"
+    for entry in "$src"/*; do
+        case "${entry##*/}" in
+            tests | benchmarks | bench | fuzz | docs | deps | build | build-*) ;;
+            *) cp -a "$entry" "$DEST/$lib/" ;;
+        esac
+    done
+done
 
 du -sh "$DEST" | sed 's/^/vendor.sh: /'

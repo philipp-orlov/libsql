@@ -225,14 +225,14 @@ py::object toPy(const sql::Value& v)
     case sql::Type::Real: return py::float_(v.real());
     case sql::Type::Datetime: return datetimeFromUsec(v.datetime().usec);
     case sql::Type::Text: {
-        const std::string& s = v.text();
+        const std::string_view s = v.text();
         PyObject* u = PyUnicode_DecodeUTF8(s.data(), py::ssize_t(s.size()), "surrogateescape");
         if (!u)
             throw py::error_already_set();
         return py::reinterpret_steal<py::object>(u);
     }
     case sql::Type::Blob: {
-        const sql::Blob& b = v.blob();
+        const sql::BlobView b = v.blob();
         return py::bytes(reinterpret_cast<const char*>(b.data()), b.size());
     }
     }
