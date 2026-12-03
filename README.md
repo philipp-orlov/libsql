@@ -143,7 +143,7 @@ different property paths without rewriting it.
 **Binary results**
 
 `sql::BufsWriter` ([include/sql/bufs.hpp](include/sql/bufs.hpp), built with
-`SQL_WITH_BUFS`, on by default, needs the sibling `../libbufs`) runs plain SQL
+`SQL_WITH_BUFS`, on by default, needs libbufs) runs plain SQL
 and returns a binary, column-oriented [libbufs](../libbufs) message ready to
 put on the wire. There is no SQL extension: the format is chosen by the API you
 call.
@@ -177,7 +177,7 @@ same machine -- and `Database::connect` returns a database that behaves like a l
 or SQL Server do. Rows travel as the binary batches above. The transport is [librpc](../librpc): the service is
 written once as signatures in [include/sql/wire/remote.bufs](include/sql/wire/remote.bufs) and librpc's compiler
 turns it into the C++ server and client stubs and the TypeScript client the web front end uses. Needs
-`SQL_WITH_REMOTE` (on by default, with the sibling `../libhttp`, `../libbufs` and `../librpc`).
+`SQL_WITH_REMOTE` (on by default, with libhttp, libbufs and librpc).
 
 ```cpp
 // The server: next to the application's own routes.
@@ -967,9 +967,10 @@ Not implemented: `CREATE VIRTUAL TABLE` and every module (FTS, R*Tree,
 
 ## Building
 
-libsql needs libnosql. An installed one is used if CMake can find it; otherwise
-the sibling checkout at `../libnosql` is built in place. Point
-`-DSQL_NOSQL_DIR=...` somewhere else if it lives elsewhere.
+libnosql, libbufs, libhttp, librpc and libcore are git submodules in `deps/`. Run
+`git submodule update --init` after the clone. To build against other checkouts,
+set `SQL_NOSQL_DIR`, `SQL_BUFS_DIR`, `SQL_HTTP_DIR`, `SQL_RPC_DIR` and
+`SQL_LIBCORE_DIR`. An installed libnosql wins over the submodule.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -985,8 +986,8 @@ test-only oracle), `SQL_ENABLE_ASAN`, `SQL_LTO` (link-time optimization; off,
 since it measured slower on scans here), `SQL_PGO` (`GENERATE` or `USE`, with
 `SQL_PGO_DIR` for the profiles). Benchmarks and
 the Python binding are off by default; the binding is experimental and has not
-been through the robustness review the C++ library has. When libsql builds its
-sibling libnosql it compiles only the pieces it needs (`NOSQL_WITH_BLOB` for
+been through the robustness review the C++ library has. When libsql builds
+libnosql itself it compiles only the pieces it needs (`NOSQL_WITH_BLOB` for
 the tests and the binding; `NOSQL_WITH_MQ` and `NOSQL_WITH_REPLICATION` off).
 A profile-guided build is 5-40% faster than a plain one (see Performance);
 `tools/pgo-build.sh <builddir> [cmake args]` configures with

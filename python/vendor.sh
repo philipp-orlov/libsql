@@ -12,7 +12,7 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
 SQL_SRC="${SQL_SRC:-..}"
-NOSQL_SRC="${NOSQL_SRC:-../../libnosql}"
+NOSQL_SRC="${NOSQL_SRC:-../deps/libnosql}"
 DEST=_vendor
 
 if [[ ! -f "$SQL_SRC/CMakeLists.txt" ]]; then

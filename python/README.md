@@ -60,8 +60,8 @@ checkout, not by name.
 
 ## Packaging for other machines (manylinux wheels, x86_64 + aarch64)
 
-The `python/` directory is normally built against the sibling `../libsql` and
-`../../libnosql` checkouts, which is fine on a machine that has the whole
+The `python/` directory is normally built against the libsql checkout around it
+and its submodules, which is fine on a machine that has the whole
 source tree. To ship something a *different* machine can `pip install`
 without a compiler or those checkouts -- e.g. a training box with no
 toolchain, or an architecture you don't develop on -- build a wheel:

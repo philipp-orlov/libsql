@@ -13,25 +13,6 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  # libnosql is built from source next to this checkout. Bump the pin together
-  # with any change that depends on a newer libnosql API.
-  LIBNOSQL_REPO: philipp-orlov/libnosql
-  LIBNOSQL_REF: main
-  # libcore (base, json, ...): libnosql and libsql both expect it as a sibling checkout.
-  LIBCORE_REPO: philipp-orlov/libcore
-  LIBCORE_REF: main
-  # libbufs, likewise: the binary result format (SQL_WITH_BUFS) builds from source.
-  LIBBUFS_REPO: philipp-orlov/libbufs
-  LIBBUFS_REF: main
-  # libhttp, likewise: the WebSocket server routes and client behind remote databases (SQL_WITH_REMOTE).
-  # Pin it to a commit once the libhttp work is on main.
-  LIBHTTP_REPO: philipp-orlov/libhttp
-  LIBHTTP_REF: main
-  # librpc, likewise: the remote protocol (SQL_WITH_REMOTE) and its compiler, rpcc.
-  LIBRPC_REPO: philipp-orlov/librpc
-  LIBRPC_REF: main
-
 jobs:
   test:
     name: ${{ matrix.name }}
@@ -66,42 +47,8 @@ jobs:
       - name: Check out libsql
         uses: actions/checkout@v4
         with:
+          submodules: true
           path: libsql
-
-      - name: Check out libnosql
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ env.LIBNOSQL_REPO }}
-          ref: ${{ env.LIBNOSQL_REF }}
-          path: libnosql
-
-      - name: Check out libcore
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ env.LIBCORE_REPO }}
-          ref: ${{ env.LIBCORE_REF }}
-          path: libcore
-
-      - name: Check out libbufs
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ env.LIBBUFS_REPO }}
-          ref: ${{ env.LIBBUFS_REF }}
-          path: libbufs
-
-      - name: Check out libhttp
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ env.LIBHTTP_REPO }}
-          ref: ${{ env.LIBHTTP_REF }}
-          path: libhttp
-
-      - name: Check out librpc
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ env.LIBRPC_REPO }}
-          ref: ${{ env.LIBRPC_REF }}
-          path: librpc
 
       - name: Install build tools
         run: |
@@ -118,7 +65,6 @@ jobs:
         run: |
           cmake -G Ninja -S libsql -B build \
             -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
-            -DSQL_NOSQL_DIR="$GITHUB_WORKSPACE/libnosql" \
             -DSQL_ENABLE_ASAN=${{ matrix.asan }} \
             -DSQL_BUILD_TESTS=ON \
             -DSQL_BUILD_EXAMPLES=ON \

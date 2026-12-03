@@ -17,8 +17,8 @@ if (!rpcc) {
   process.exit(2);
 }
 const wire = path.join(libsql, 'include/sql/wire');
-const runtime = path.join(libsql, '../librpc/ts/src');
-const bufsRuntime = path.join(libsql, '../libbufs/ts/src');
+const runtime = path.join(libsql, 'deps/librpc/ts/src');
+const bufsRuntime = path.join(libsql, 'deps/libbufs/ts/src');
 const out = check ? fs.mkdtempSync(path.join(os.tmpdir(), 'ui-wire-')) : path.join(ui, 'src/app/remote');
 fs.mkdirSync(path.join(out, 'wire'), { recursive: true });
 fs.mkdirSync(path.join(out, 'librpc'), { recursive: true });

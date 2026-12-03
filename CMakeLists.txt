@@ -32,12 +32,14 @@ option(SQL_ENABLE_ASAN "Build with address+undefined sanitizers" OFF)
 option(SQL_BUILD_C_API "Build libsql_c, the C interface (include/sql/sql_c.h) the C# binding loads" OFF)
 option(SQL_BUILD_PYTHON "Build the Python binding (see python/README.md)" OFF)
 
-set(SQL_NOSQL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../libnosql"
+# The git submodules in deps/ by default. Their own deps/ stay empty: each gets its directories from here.
+set(SQL_NOSQL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/deps/libnosql"
     CACHE PATH "Source directory of libnosql, when it is not already installed")
 
-set(SQL_BUFS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../libbufs" CACHE PATH "Source directory of libbufs")
-set(SQL_HTTP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../libhttp" CACHE PATH "Source directory of libhttp, when it is not already part of the build")
-set(SQL_RPC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../librpc" CACHE PATH "Source directory of librpc, when it is not already part of the build")
+set(SQL_BUFS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/deps/libbufs" CACHE PATH "Source directory of libbufs")
+set(SQL_HTTP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/deps/libhttp" CACHE PATH "Source directory of libhttp, when it is not already part of the build")
+set(SQL_RPC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/deps/librpc" CACHE PATH "Source directory of librpc, when it is not already part of the build")
+set(SQL_LIBCORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/deps/libcore" CACHE PATH "Source directory of libcore")
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -80,7 +82,7 @@ if(SQL_BUILD_PYTHON OR SQL_BUILD_C_API)
 endif()
 
 # --- the storage engine ---------------------------------------------------
-# Prefer an installed libnosql; fall back to the sibling checkout. Its own
+# Prefer an installed libnosql; fall back to SQL_NOSQL_DIR. Its own
 # tests and samples stay out of this build either way.
 if(NOT TARGET nosql::nosql)
     find_package(nosql QUIET)
@@ -88,12 +90,13 @@ endif()
 if(NOT TARGET nosql::nosql)
     if(NOT EXISTS "${SQL_NOSQL_DIR}/CMakeLists.txt")
         message(FATAL_ERROR
-            "libnosql not found. Install it, or point -DSQL_NOSQL_DIR at its source tree.")
+            "libnosql not found. Install it, run git submodule update --init, or set SQL_NOSQL_DIR.")
     endif()
     set(NOSQL_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(NOSQL_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
     set(NOSQL_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
     set(NOSQL_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
+    set(NOSQL_LIBCORE_DIR "${SQL_LIBCORE_DIR}" CACHE PATH "" FORCE)
     # The export set of libsql's install names nosql: libnosql added here has to install and export itself.
     if(SQL_INSTALL)
         set(NOSQL_INSTALL ON CACHE BOOL "" FORCE)
@@ -112,20 +115,21 @@ if(NOT TARGET nosql::nosql)
 endif()
 
 # --- binary results -------------------------------------------------------
-# libbufs is header-only plus the bufsc schema compiler, built from the sibling
-# checkout. Its tests and benchmarks stay out of this build.
+# libbufs is header-only plus the bufsc schema compiler, built from
+# SQL_BUFS_DIR. Its tests and benchmarks stay out of this build.
 if(SQL_WITH_BUFS AND NOT TARGET bufs::bufs)
     if(NOT EXISTS "${SQL_BUFS_DIR}/CMakeLists.txt")
         message(FATAL_ERROR
-            "libbufs not found. Point -DSQL_BUFS_DIR at it, or set -DSQL_WITH_BUFS=OFF.")
+            "libbufs not found. Run git submodule update --init, set SQL_BUFS_DIR, or set SQL_WITH_BUFS=OFF.")
     endif()
     set(BUFS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(BUFS_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
+    set(BUFS_LIBCORE_DIR "${SQL_LIBCORE_DIR}" CACHE PATH "" FORCE)
     add_subdirectory("${SQL_BUFS_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/bufs")
 endif()
 
 # --- remote databases -----------------------------------------------------
-# libhttp (WebSocket server routes and client) from the sibling checkout; the sql tool's web interface
+# libhttp (WebSocket server routes and client) from SQL_HTTP_DIR; the sql tool's web interface
 # shares it. Its tests, examples and benchmarks stay out of this build.
 if(SQL_WITH_REMOTE AND NOT SQL_WITH_BUFS)
     message(FATAL_ERROR "SQL_WITH_REMOTE needs SQL_WITH_BUFS (results travel as libbufs messages)")
@@ -135,6 +139,7 @@ if((SQL_WITH_REMOTE OR SQL_BUILD_TOOLS) AND NOT TARGET http)
         set(HTTP_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
         set(HTTP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
         set(HTTP_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
+        set(HTTP_LIBCORE_DIR "${SQL_LIBCORE_DIR}" CACHE PATH "" FORCE)
         if(SQL_WITH_TLS)
             find_package(OpenSSL 1.1.1 QUIET)
             if(OpenSSL_FOUND)
@@ -145,7 +150,7 @@ if((SQL_WITH_REMOTE OR SQL_BUILD_TOOLS) AND NOT TARGET http)
         endif()
         add_subdirectory("${SQL_HTTP_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/libhttp")
     elseif(SQL_WITH_REMOTE)
-        message(FATAL_ERROR "libhttp not found. Point -DSQL_HTTP_DIR at it, or set -DSQL_WITH_REMOTE=OFF.")
+        message(FATAL_ERROR "libhttp not found. Run git submodule update --init, set SQL_HTTP_DIR, or set SQL_WITH_REMOTE=OFF.")
     endif()
 endif()
 
@@ -153,16 +158,21 @@ endif()
 # stubs from include/sql/wire/remote.bufs.
 if(SQL_WITH_REMOTE AND NOT TARGET rpc)
     if(NOT EXISTS "${SQL_RPC_DIR}/CMakeLists.txt")
-        message(FATAL_ERROR "librpc not found. Point -DSQL_RPC_DIR at it, or set -DSQL_WITH_REMOTE=OFF.")
+        message(FATAL_ERROR "librpc not found. Run git submodule update --init, set SQL_RPC_DIR, or set SQL_WITH_REMOTE=OFF.")
     endif()
     set(RPC_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(RPC_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(RPC_BUFS_DIR "${SQL_BUFS_DIR}" CACHE PATH "" FORCE)
+    set(RPC_HTTP_DIR "${SQL_HTTP_DIR}" CACHE PATH "" FORCE)
+    set(RPC_LIBCORE_DIR "${SQL_LIBCORE_DIR}" CACHE PATH "" FORCE)
     add_subdirectory("${SQL_RPC_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/librpc")
 endif()
 
-# libcore supplies libbase (hashBytes64): normally arrives with libnosql; a sibling checkout otherwise.
-set(SQL_LIBCORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../libcore" CACHE PATH "Path to a libcore checkout")
+# libcore supplies libbase (hashBytes64): normally arrives with libnosql; from SQL_LIBCORE_DIR otherwise.
 if(NOT TARGET core::base)
+    if(NOT EXISTS "${SQL_LIBCORE_DIR}/CMakeLists.txt")
+        message(FATAL_ERROR "libcore not found. Run git submodule update --init, or set SQL_LIBCORE_DIR.")
+    endif()
     set(CORE_BUILD_TESTS OFF CACHE BOOL "")
     add_subdirectory("${SQL_LIBCORE_DIR}" libcore)
 endif()

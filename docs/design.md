@@ -9,7 +9,7 @@ this document and the public API contracts without first reverse-engineering
 the source.
 
 Paths are relative to this `docs/` directory. libsql itself is in the parent
-directory; libnosql is the sibling checkout at `../../libnosql`.
+directory; libnosql is the submodule at `deps/libnosql`.
 
 The companion migration note,
 [`internal/support-sqlite.md`](internal/support-sqlite.md), records the design
@@ -2120,8 +2120,8 @@ requires a 64-bit C++17 target. Options include:
 - `SQL_ENABLE_ASAN` (default off);
 - `SQL_BUILD_PYTHON` (default off and marked experimental).
 
-libsql prefers an installed `nosql::nosql` and otherwise adds the sibling
-libnosql checkout from `SQL_NOSQL_DIR`, defaulting to `../libnosql`.
+libsql prefers an installed `nosql::nosql` and otherwise adds libnosql
+from `SQL_NOSQL_DIR`, defaulting to the submodule `deps/libnosql`.
 
 The `sql` library sources are:
 

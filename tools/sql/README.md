@@ -178,7 +178,7 @@ A filter is text typed under a column: plain text finds rows that contain it, an
 
 ## Build
 
-The tool needs [libhttp](../../../libhttp) for `--listen`. CMake finds it as a sibling of libsql, or at
+The tool needs [libhttp](../../../libhttp) for `--listen`. CMake takes it from the submodule `deps/libhttp`, or from
 `-DSQL_HTTP_DIR=...`, or from a parent project that already has the `http` target. Without it the tool
 builds without `--listen`. `-DSQL_TOOL_WEB=OFF` leaves the web part out.
 

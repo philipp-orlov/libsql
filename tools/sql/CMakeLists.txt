@@ -8,7 +8,7 @@
 #   tests/                 tests of the web part, run by ctest with SQL_BUILD_TESTS
 
 option(SQL_TOOL_WEB "Build the sql tool's web interface (--listen; needs libhttp)" ON)
-set(SQL_HTTP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../libhttp"
+set(SQL_HTTP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../deps/libhttp"
     CACHE PATH "Source directory of libhttp, when it is not already part of the build")
 
 add_executable(sql_cli src/sql_tool.cpp)
@@ -30,6 +30,7 @@ if(SQL_TOOL_WEB AND NOT TARGET http)
         set(HTTP_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
         set(HTTP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
         set(HTTP_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
+        set(HTTP_LIBCORE_DIR "${SQL_LIBCORE_DIR}" CACHE PATH "" FORCE)
         add_subdirectory("${SQL_HTTP_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/libhttp")
     endif()
 endif()

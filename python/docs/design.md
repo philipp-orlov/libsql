@@ -7,7 +7,7 @@ reading the code first. It records what exists, why each choice was made,
 which alternatives were rejected, and where the sharp edges are.
 
 Paths are relative to the `libsql` checkout unless stated. libnosql is the
-sibling checkout at `../libnosql`.
+submodule at `deps/libnosql`.
 
 ---
 
@@ -33,7 +33,7 @@ sub-database. What was missing:
    prefetch, high-throughput ingest of many small members, and atomic
    "row + blob" writes.
 
-Constraints inherited from libnosql (see `../libnosql/docs/limitations.md`):
+Constraints inherited from libnosql (see `deps/libnosql/docs/limitations.md`):
 
 - single writer *process*; any number of read-only processes may share a
   store (`flock(LOCK_SH)`) as long as no writer holds `LOCK_EX`;
@@ -331,7 +331,7 @@ processes would), `readOnlyOpenerOfAStoreWithoutAnIndexSeesNothing`.
 
 ### 3.5 README
 
-`../libnosql/README.md` "Blob storage" section documents `findMany`,
+`deps/libnosql/README.md` "Blob storage" section documents `findMany`,
 `prefetch`, `warm`, `forEachKey`, the buffered Writer, `beginWrite(txn)`, and
 the two new options in the table.
 
