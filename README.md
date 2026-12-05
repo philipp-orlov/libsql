@@ -15,6 +15,13 @@ server you run.
   readers do not block the writer.
 - **SQLite's language and SQLite's answers.** All 5.9 million records of the sqllogictest corpus
   pass against SQLite 3.45.1, and a differential fuzzer compares the two engines.
+- **In place of SQLite.** A program written for SQLite's C interface compiles with libsql's
+  `sqlite3.h` and links with libsql's `libsqlite3`: `sqlite3_open`, `sqlite3_prepare_v2`,
+  `sqlite3_step` and 87 more functions, with SQLite's result codes and messages.
+- **The same memory after a month as after a minute.** At a fixed data size, live bytes, live heap
+  blocks, the allocator's footprint and the file do not grow: zero, measured over 480,000 statements.
+- **A database manager in the browser, built in.** `sql catalog.db --listen 8080` serves it from
+  one executable: structure, a data grid with edit, SQL editor, pragmas, and reports.
 - **One file.** No `-wal`, `-shm` or `-journal` files beside it. Copy the file and you have the database.
 - **More than SQLite's SQL:** a `FOR JSON` clause, a `DATETIME` storage class, a C interface, a C#
   binding and an experimental Python binding.
@@ -88,6 +95,118 @@ files (its `power`, `fault`, `corrupt` and `torture` tests).
 The checksum policy is yours to set. By default a page that this process checked or wrote is
 trusted for one minute before the next check; `cacheReadChecksums(false)` checks every page on
 every read. See [The store underneath](#the-store-underneath).
+
+## In place of SQLite
+
+libsql has the C interface of SQLite. An existing program keeps its source: it includes libsql's
+`sqlite3.h` and links libsql's `libsqlite3`.
+
+1. Build the library: `cmake -S . -B build -DSQL_BUILD_SQLITE3_API=ON && cmake --build build`.
+2. Compile the program with `-I compat/sqlite3`, or with the installed `include/libsql-sqlite3`.
+3. Link it with `build/sqlite3/libsqlite3.so`, or with the installed `lib/libsql-sqlite3/libsqlite3.so`.
+
+```c
+#include <sqlite3.h>
+
+sqlite3* db;
+sqlite3_stmt* stmt;
+sqlite3_open("app.db", &db);
+sqlite3_exec(db, "PRAGMA journal_mode = WAL; CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v)", 0, 0, 0);
+sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO kv VALUES (?, ?)", -1, &stmt, 0);
+sqlite3_bind_text(stmt, 1, "answer", -1, SQLITE_STATIC);
+sqlite3_bind_int(stmt, 2, 42);
+if (sqlite3_step(stmt) != SQLITE_DONE)
+    fprintf(stderr, "%s\n", sqlite3_errmsg(db));
+sqlite3_finalize(stmt);
+sqlite3_close(db);
+```
+
+The library has 90 functions of SQLite:
+
+| | |
+|---|---|
+| connections | `sqlite3_open`, `open_v2` (flags, `file:` names with `mode=`, `:memory:`), `close`, `close_v2`, `exec`, `get_table`, `busy_timeout`, `interrupt`, `get_autocommit`, `changes`, `total_changes`, `last_insert_rowid`, `db_filename`, `db_readonly`, `next_stmt` |
+| statements | `prepare`, `prepare_v2`, `prepare_v3` (with the tail of a text of many statements), `step`, `reset`, `finalize`, `clear_bindings`, `sql`, `db_handle`, `stmt_readonly`, `stmt_busy` |
+| parameters | `bind_null`, `int`, `int64`, `double`, `text`, `text64`, `blob`, `blob64`, `zeroblob`, `value`; `bind_parameter_count`, `index`, `name`. `SQLITE_STATIC` text and blobs are not copied |
+| rows | `column_count`, `data_count`, `column_name`, `decltype`, `type`, `int`, `int64`, `double`, `text`, `blob`, `bytes`, `value`, with SQLite's conversions between the classes; `sqlite3_value_*`, `value_dup`, `value_free` |
+| errors | `errcode`, `extended_errcode`, `errmsg`, `errstr`, `extended_result_codes`; SQLite's primary codes, and its extended codes for constraints |
+| the rest | `malloc`, `realloc`, `free`, `mprintf`, `vmprintf`, `snprintf` (with `%q`, `%Q`, `%w`, `%z`), `complete`, `libversion`, `threadsafe`, `config`, `sleep`, and `wal_checkpoint`, which has nothing to do |
+
+A connection can be used from many threads, one call at a time; each has its own lock.
+
+`tests/sqlite3_api/test_sqlite3_api.c` is one C program of 277 checks. The build compiles it two
+times: against this library, and against SQLite 3.45.1 itself. Both runs must pass, so each check
+is behavior that the two share: results, conversions, error codes and error messages.
+
+Know these differences before you change a program over:
+
+- **The file is libsql's.** An SQLite database file is refused with `SQLITE_NOTADB`, not misread.
+  Move the data with a dump: `sqlite3 old.db .dump | sql new.db`.
+- **A statement runs whole at its first `sqlite3_step`.** Its rows wait in memory for the steps
+  that follow. A statement that returns millions of rows needs memory for them; `LIMIT` it, or use
+  `Statement::each` of the C++ interface, which streams.
+- **`sqlite3_column_decltype` answers after the first step**, not before it.
+- **`sqlite3_busy_timeout(db, 0)` waits** for the writer; SQLite fails at once. Readers never wait.
+- **Not there:** functions and collations of your own (`sqlite3_create_function`,
+  `sqlite3_create_collation`), incremental blob I/O, the backup interface, the hooks and
+  `sqlite3_trace`, UTF-16 text, virtual tables and `sqlite3_load_extension`. A program that calls one
+  of them does not compile or link. It never fails at run time for this reason.
+- The language differences are under [Where it differs from SQLite](#where-it-differs-from-sqlite).
+
+## The same memory after a month
+
+A database stays up for months, so libsql treats "does not grow" as a correctness property and
+tests it. `tests/test_soak.cpp` counts every live byte and block, reads the allocator's own
+footprint, and watches the file. At a fixed data size all four stay where they were:
+
+| workload, measured phase | growth of live bytes, live blocks, allocator footprint and file |
+|---|---|
+| 480,000 one-off statements, parsed and planned each time | 0 |
+| 480,000 runs of prepared statements | 0 |
+| 160,000 statements prepared and discarded | 0 |
+| 400,000 random inserts, updates and deletes in 20,000 transactions | 0 |
+| 8,000 rewrites of a 512 KiB blob | 0 |
+| 4,000 cycles of `CREATE TABLE`, load, `DROP TABLE` | 0 |
+
+How it gets there:
+
+- **No churn in the hot path.** A prepared statement that runs again reuses its plan, its
+  parameter cells and its scratch memory. A warm run through `Statement::each` or
+  `Statement::execInto` allocates nothing.
+- **No fragmentation.** A statement's parse tree lives in a few arena blocks that are freed
+  together. Page buffers do not come from the heap: the store carves them from 1 MiB slabs that it
+  maps from the system. The test measures the allocator's footprint apart from live bytes, so a
+  heap that grew around the same data would fail.
+- **Bounded leftovers.** Scratch memory that one unusual query made large goes back after the
+  run. `ORDER BY` beyond its memory limit goes to a temporary file. `statementMemoryLimit` stops a
+  statement before the process runs out.
+- **A file that reuses its pages.** Freed pages go to the next commits. There is no log to grow
+  behind a slow reader and no checkpoint to fall behind.
+
+[Long runs](#long-runs) has the full account, and [Memory](#memory) the profiles for small devices.
+
+## A database manager in the browser
+
+The `sql` tool is one executable with a web front end inside it:
+
+```
+sql catalog.db --listen 8080
+```
+
+Open `http://127.0.0.1:8080/`. The page works like DB Browser for SQLite:
+
+- **Database Structure:** tables, indexes, views and triggers. Create, change and delete them;
+  each dialog shows its SQL before it runs. Export a script that rebuilds the database.
+- **Browse Data:** a grid over a table or view. Sort, filter, group and page; edit cells, add and
+  delete rows; commit or revert the changes; export CSV.
+- **Execute SQL:** editor tabs with colors and completion of keywords, tables and columns.
+- **Edit Pragmas:** the settings of the file, of the connection and of the store.
+- **Reports and Report Designer:** grouped tables, charts, cross-tabs and sub-reports, with PDF,
+  Excel, Word and CSV export.
+
+It needs no installation, no web server and no other library. It listens on `127.0.0.1` unless
+`--host` says otherwise, and `--tls-cert` and `--tls-key` serve it over https. See
+[tools/sql/README.md](tools/sql/README.md).
 
 ## A first program
 ```cpp
@@ -1060,8 +1179,8 @@ Deliberately, and nowhere else:
   covers reads that index, as SQLite does.
 
 Not implemented: `CREATE VIRTUAL TABLE` and every module (FTS, R*Tree,
-`generate_series`, ...), `load_extension()`, a `REGEXP` function, the
-`sqlite3_*` C API and SQLite's file format. Each is reported as an error
+`generate_series`, ...), `load_extension()`, a `REGEXP` function, SQLite's file
+format, and the parts of the `sqlite3_*` C interface that [In place of SQLite](#in-place-of-sqlite) lists. Each is reported as an error
 ("no such module: fts5") rather than misread.
 
 ## Building
@@ -1079,7 +1198,8 @@ ctest --test-dir build --output-on-failure
 
 Options: `SQL_WITH_REPORTS` (the `sql` tool's report designer, runner and PDF, Excel, Word and CSV export; on, and needs `SQL_WITH_REMOTE`; see
 [docs/reports.md](docs/reports.md)), `SQL_BUILD_TESTS`, `SQL_BUILD_EXAMPLES`, `SQL_BUILD_TOOLS`,
-`SQL_BUILD_BENCHMARKS`, `SQL_BUILD_PYTHON`, `SQL_BUILD_CONFORMANCE` (the
+`SQL_BUILD_BENCHMARKS`, `SQL_BUILD_PYTHON`, `SQL_BUILD_SQLITE3_API` (`libsqlite3`: libsql behind the C interface of
+SQLite, see [In place of SQLite](#in-place-of-sqlite)), `SQL_BUILD_CONFORMANCE` (the
 SQLite differential harness; downloads the SQLite 3.45.1 amalgamation as a
 test-only oracle), `SQL_ENABLE_ASAN`, `SQL_LTO` (link-time optimization; off,
 since it measured slower on scans here), `SQL_PGO` (`GENERATE` or `USE`, with

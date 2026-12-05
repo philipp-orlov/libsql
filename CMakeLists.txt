@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(libsql VERSION 0.2.0 LANGUAGES CXX)
+project(libsql VERSION 1.0.26.1205 LANGUAGES CXX)
 
 # A build configured without a type gets Release: optimized code, and smaller binaries.
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
@@ -31,6 +31,7 @@ option(SQL_ENABLE_ASAN "Build with address+undefined sanitizers" OFF)
 # the C++ library has. Never part of a product build.
 option(SQL_BUILD_C_API "Build libsql_c, the C interface (include/sql/sql_c.h) the C# binding loads" OFF)
 option(SQL_BUILD_PYTHON "Build the Python binding (see python/README.md)" OFF)
+option(SQL_BUILD_SQLITE3_API "Build libsqlite3: libsql behind the C interface of SQLite (compat/sqlite3/sqlite3.h)" OFF)
 
 # The git submodules in deps/ by default. Their own deps/ stay empty: each gets its directories from here.
 set(SQL_NOSQL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/deps/libnosql"
@@ -77,7 +78,7 @@ endif()
 
 # An extension module is a shared object, so everything linked into it --
 # libnosql included, which is added below -- has to be position independent.
-if(SQL_BUILD_PYTHON OR SQL_BUILD_C_API)
+if(SQL_BUILD_PYTHON OR SQL_BUILD_C_API OR SQL_BUILD_SQLITE3_API)
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
 
@@ -275,6 +276,26 @@ if(SQL_BUILD_C_API)
     install(TARGETS sql_c LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
 
+# libsql in place of SQLite: a program includes compat/sqlite3/sqlite3.h and links this libsqlite3. It is built and
+# installed in a directory of its own, so that it never replaces the system's SQLite by accident.
+if(SQL_BUILD_SQLITE3_API)
+    add_library(sql_sqlite3 SHARED src/sqlite3_api.cpp)
+    target_link_libraries(sql_sqlite3 PRIVATE sql)
+    target_include_directories(sql_sqlite3 PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/compat/sqlite3>)
+    target_compile_definitions(sql_sqlite3 PRIVATE LIBSQL_SQLITE3_BUILD)
+    set_target_properties(sql_sqlite3 PROPERTIES
+        OUTPUT_NAME sqlite3
+        LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/sqlite3
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/sqlite3
+        ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/sqlite3
+        CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+    install(TARGETS sql_sqlite3
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/libsql-sqlite3
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}/libsql-sqlite3
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    install(FILES compat/sqlite3/sqlite3.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/libsql-sqlite3)
+endif()
+
 if(SQL_INSTALL)
     install(TARGETS sql EXPORT sql-targets
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
@@ -323,6 +344,11 @@ if(SQL_BUILD_CONFORMANCE)
 endif()
 if(SQL_BUILD_BENCHMARKS)
     add_subdirectory(benchmarks)
+endif()
+# After the conformance harness: the test also runs against its SQLite.
+if(SQL_BUILD_SQLITE3_API AND SQL_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests/sqlite3_api)
 endif()
 if(SQL_BUILD_PYTHON)
     add_subdirectory(python)

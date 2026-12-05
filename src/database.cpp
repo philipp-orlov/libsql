@@ -2277,7 +2277,7 @@ void Database::close()
 
 const char* version() noexcept
 {
-    return "0.2.0";
+    return "1.0.26.1205";
 }
 
 bool complete(std::string_view text)

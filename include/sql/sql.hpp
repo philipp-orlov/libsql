@@ -992,7 +992,7 @@ private:
     std::shared_ptr<internal::RemoteSession> remote_;  ///< connect(): the session
 };
 
-/// Library version, as "major.minor.patch".
+/// Library version, as "major.minor.year.monthday", for example "1.0.26.1205".
 const char* version() noexcept;
 
 /// True when `text` ends with a complete SQL statement: a `;` that is outside
