@@ -1246,9 +1246,18 @@ void openSource(SourceNode& s, Ctx& c)
     Catalog& cat = c.session->catalog(s.schemaIndex);
     s.rowsDb = &cat.rows(*s.table);
     const nosql::Db& db = ap.kind == AccessPath::Kind::Index ? cat.entries(*ap.index) : cat.rows(*s.table);
+    const std::size_t keyParts = ap.kind == AccessPath::Kind::Index ? ap.index->parts.size()
+                                 : ap.kind == AccessPath::Kind::Rowid ? 1
+                                                                      : s.table->primaryKey.size();
+    // The first lookup of one row by its whole key needs no cursor (a statement that reads one
+    // row does only this one). A second open is a join's probe, and gets the cursor.
+    s.pointGet = s.pointOpens == 0 && ap.kind != AccessPath::Kind::Index && ap.kind != AccessPath::Kind::Scan &&
+                 !ap.inList && !ap.inSelect && ap.equals.size() == keyParts;
     // Keep the cursor from the last open when it still reads this database
     // in this transaction: a join's next probe usually lands near the last.
-    if (!s.cursor.boundTo(db))
+    if (s.pointGet)
+        s.cursor = nosql::Cursor();
+    else if (!s.cursor.boundTo(db))
         s.cursor = db.cursor();
     s.probes.clear();
     if (ap.kind == AccessPath::Kind::Scan) {
@@ -1321,11 +1330,10 @@ void openSource(SourceNode& s, Ctx& c)
         successorInto(ap.hi, ap.lo);
         return;
     }
-    const std::size_t parts = ap.kind == AccessPath::Kind::Index ? ap.index->parts.size()
-                              : ap.kind == AccessPath::Kind::Rowid ? 1
-                                                                   : s.table->primaryKey.size();
+    const std::size_t parts = keyParts;
     if (ap.kind != AccessPath::Kind::Index && pinned == parts) {
         s.point = true;
+        ++s.pointOpens;
         return;
     }
     s.single = ap.kind == AccessPath::Kind::Index && pinned == parts && ap.index->unique;
@@ -1368,7 +1376,14 @@ bool nextSource(SourceNode& s, Ctx& c)
         // Through the source's cursor, kept across opens: a join's next
         // lookup usually lands in the leaf of the last.
         nosql::Slice value;
-        if (!s.cursor.seekExact(sliceOf(ap.prefix), value)) {
+        if (s.pointGet) {
+            const std::optional<nosql::Slice> found = s.rowsDb->get(sliceOf(ap.prefix));
+            if (!found) {
+                s.exhausted = true;
+                return false;
+            }
+            value = *found;
+        } else if (!s.cursor.seekExact(sliceOf(ap.prefix), value)) {
             s.exhausted = true;
             return false;
         }
@@ -1420,6 +1435,7 @@ void closeSource(SourceNode& s)
     if (s.kind == SourceNode::Kind::Table) {
         s.cursor = nosql::Cursor();
         s.rowCursor = nosql::Cursor();
+        s.pointOpens = 0;
     }
 }
 

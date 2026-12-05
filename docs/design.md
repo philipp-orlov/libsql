@@ -1742,6 +1742,14 @@ Store-reporting pragmas derive values from libnosql where possible:
 `data_version`. `journal_mode` reports `"wal"`, `locking_mode` reports
 `"normal"`, and `encoding` reports `"UTF-8"`.
 
+`synchronous` reads and sets the durability of the store (`nosql::Env::setDurability`): 2 is `Safe`, 1 and 0
+are `Lazy` with the store's sync thread. The change needs the write slot. With no transaction open on the store
+the pragma makes it at once; else it is kept in `ConnectionState::pendingDurability` and made in
+`TxnImpl::release()`. `wal_checkpoint` calls `Env::sync`.
+
+A statement that reads one row by its whole key (`SourceNode::pointGet`) reads it with `nosql::Db::get` and
+opens no cursor. A second open of the source in one run is a join's probe, and uses the cursor.
+
 `function_list`, `module_list`, `pragma_list`, `collation_list`,
 `database_list`, `table_list`, `table_info`, `table_xinfo`, `index_list`,
 `index_info`, `index_xinfo`, `foreign_key_list`, `foreign_key_check`,

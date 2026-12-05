@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <memory>
 #include <set>
@@ -395,6 +396,10 @@ struct SourceNode
     /// Index reads fetch rows through this one, kept across rows and opens,
     /// so rows stored near the last one are found within its leaf.
     nosql::Cursor rowCursor;
+    /// A point lookup reads with Db::get and no cursor at the source's first open; a join's
+    /// later probes go through `cursor`.
+    bool pointGet = false;
+    std::uint32_t pointOpens = 0;
     bool started = false;
     bool exhausted = false;
     bool point = false;       ///< a single exact lookup
@@ -780,6 +785,11 @@ struct ConnectionState
     /// removed one has no `user`. A plan made under another functionStamp is made again before it runs.
     std::vector<std::unique_ptr<UserFunctionDef>> functions;
     std::uint64_t functionStamp = 0;
+    /// PRAGMA synchronous: the nosql::Durability (as an int) each store, by index, gets when the
+    /// connection's transaction has ended. See applyPendingDurability in database.cpp.
+    std::mutex pendingMutex;
+    std::vector<std::pair<std::size_t, int>> pendingDurability;
+    std::atomic<bool> anyPendingDurability{false};
     /// Called after each row written to a rowid table: 0 insert, 1 update, 2 delete.
     std::function<void(int op, std::string_view schema, std::string_view table, std::int64_t rowid)> updateHook;
     /// Called before a write transaction commits; false turns the commit into a rollback.

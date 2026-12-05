@@ -24,7 +24,9 @@ short lists; this document has the reasons.
 | File format | SQLite 3 pages and records | libnosql store: copy-on-write pages, XXH3-64 checksum on each page |
 | Files beside the database | `-wal`, `-shm` or `-journal` | none |
 | An SQLite file given to the library | opens | refused with `SQLITE_NOTADB`; convert it with `sql --import` |
-| `PRAGMA journal_mode`, `wal_checkpoint` | change the journal | accepted; nothing to do |
+| `PRAGMA journal_mode` | changes the journal | accepted; reports `wal`; nothing to do |
+| `PRAGMA wal_checkpoint` | copies the log into the file | puts every commit on the disk (`nosql::Env::sync`) |
+| `PRAGMA synchronous` | for one connection; `NORMAL` in WAL mode loses commits only at a power loss | for the store and all its handles; `FULL`, `EXTRA`: each commit is flushed; `NORMAL`, `OFF`: one flush in each sync interval (1 second), and a crash of the process can also lose that interval |
 | `VACUUM` | rebuilds the file in place | compacts nothing in place; `VACUUM INTO` copies |
 | `sqlite_schema.rootpage` | root page number | the id of the object |
 | `sqlite_sequence` | a table that SQL can write | kept in the catalog; SQL reads it and cannot write it |
@@ -47,6 +49,7 @@ short lists; this document has the reasons.
   selects, window partitions and materialized sub-queries stay in memory.
 - **Locking:** `BEGIN EXCLUSIVE` does not block readers. A reader is a lock-free snapshot.
 - **`busy_timeout = 0`:** A writer waits for the writer slot. SQLite fails at once.
+- **`PRAGMA synchronous` inside a transaction:** It takes effect when the transaction ends. SQLite refuses it.
 - **Scan order:** An unordered scan can come out in index order when a narrower index covers it. SQLite does
   the same, but not always for the same statements.
 - **Index keys:** An index key has a size limit of about 1000 bytes. SQLite has no such limit.
@@ -109,6 +112,11 @@ The size words (small, medium, large) are estimates; no item was measured.
 | `sqlite3_status`, `db_status`, `stmt_status` | Most counters describe SQLite internals that libsql does not have (lookaside, page cache, VM steps). A 0 that looks like a measurement can mislead a monitor. | Return 0 for those. Real numbers exist for memory (the allocator) and for the store (libnosql statistics). |
 
 ### 3.2 Medium: a bounded engine change
+
+A durability mode with SQLite's promise for `synchronous = NORMAL` in WAL mode is also in this group: no flush
+at a commit, and nothing lost when only the process stops. libnosql keeps the newest meta page in memory under
+`Lazy` and `None`, so a stopped process loses the commits since the last sync. The start is a meta page written
+at each commit with no flush, with the manifest of a sealed commit to detect a meta whose data did not arrive.
 
 | Item | Reason it is missing | Where to start |
 |---|---|---|

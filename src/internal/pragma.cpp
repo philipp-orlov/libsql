@@ -394,8 +394,57 @@ PragmaResult runPragma(Session& s, const std::string& schema, const std::string&
         return r;
     }
     if (name == "synchronous") {
-        if (!value)
-            single(Value(std::int64_t(2)));
+        // FULL and EXTRA: each commit is flushed (Safe). NORMAL and OFF: commits are flushed
+        // together, one time in each sync interval (Lazy). A store opened with another mode
+        // (durable(false), NoMetaSync) keeps it.
+        nosql::Env* env = s.stores[storeIdx].env;
+        int mode = env ? int(env->durability()) : int(nosql::Durability::Safe);
+        {
+            std::lock_guard<std::mutex> lock(conn.pendingMutex);
+            for (const auto& p : conn.pendingDurability)
+                if (p.first == storeIdx)
+                    mode = p.second;
+        }
+        const bool changes = mode == int(nosql::Durability::Safe) || mode == int(nosql::Durability::Lazy);
+        if (value) {
+            if (!env || !changes || conn.queryOnly)
+                return r;
+            std::int64_t level;
+            if (value->type() == Type::Text) {
+                const std::string_view word = value->text();
+                level = equalsNoCase(word, "off") ? 0 : equalsNoCase(word, "normal") ? 1 : equalsNoCase(word, "extra") ? 3 : 2;
+            } else {
+                level = toInt64(*value);
+            }
+            const int want = int(level == 0 || level == 1 ? nosql::Durability::Lazy : nosql::Durability::Safe);
+            // The change needs the write slot. With no transaction open on the store it is made now;
+            // else when this statement's transaction has ended.
+            const nosql::Txn* open = s.stores[storeIdx].txn;
+            if (!open || !open->valid()) {
+                const std::int64_t busy = conn.busyTimeout.load();
+                try {
+                    env->setDurability(nosql::Durability(want), true,
+                                       busy > 0 ? std::chrono::milliseconds(busy) : std::chrono::milliseconds::max());
+                } catch (const nosql::Error& e) {
+                    if (e.code() != nosql::ErrorCode::InvalidArgument)  // a read-only store has none to set
+                        throw;
+                }
+                return r;
+            }
+            std::lock_guard<std::mutex> lock(conn.pendingMutex);
+            bool found = false;
+            for (auto& p : conn.pendingDurability) {
+                if (p.first == storeIdx) {
+                    p.second = want;
+                    found = true;
+                }
+            }
+            if (!found)
+                conn.pendingDurability.emplace_back(storeIdx, want);
+            conn.anyPendingDurability.store(true);
+            return r;
+        }
+        single(Value(std::int64_t(mode == int(nosql::Durability::Safe) ? 2 : mode == int(nosql::Durability::None) ? 0 : 1)));
         return r;
     }
     if (name == "page_size" || name == "page_count" || name == "freelist_count" || name == "max_page_count" ||
@@ -483,6 +532,9 @@ PragmaResult runPragma(Session& s, const std::string& schema, const std::string&
     if (name == "temp_store_directory" || name == "incremental_vacuum" || name == "shrink_memory")
         return r;
     if (name == "wal_checkpoint") {
+        // There is no log to copy. What a checkpoint promises is that the commits are on the disk.
+        if (nosql::Env* env = s.stores[storeIdx].env)
+            env->sync(false);  // does nothing in a read-only store
         r.columns = pragmaColumns(name);
         r.rows.push_back({Value(std::int64_t(0)), Value(std::int64_t(0)), Value(std::int64_t(0))});
         return r;

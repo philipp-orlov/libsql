@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <filesystem>
 
+#include "nosql/nosql.hpp"
 #include "sql_test.hpp"
 
 using namespace sql;
@@ -187,6 +188,68 @@ TEST(storage_arguments_are_checked)
 int main()
 {
     return tst::runAll("storage");
+}
+
+TEST(pragma_synchronous_sets_when_commits_reach_the_disk)
+{
+    tst::Scratch s("synchronous");
+    const auto durable = [](sql::Database& db) { return db.env().stats().durableTxn; };
+    const auto last = [](sql::Database& db) { return db.env().stats().lastTxn; };
+    {
+        sql::Database db = s.open();
+        CHECK_EQ(tst::only(db.exec("PRAGMA synchronous")), std::string("2"));
+        db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v)");
+        CHECK_EQ(durable(db), last(db));
+
+        // NORMAL: commits are not flushed one by one. A checkpoint puts them on the disk.
+        db.exec("PRAGMA synchronous = NORMAL");
+        CHECK_EQ(tst::only(db.exec("PRAGMA synchronous")), std::string("1"));
+        CHECK(db.env().durability() == nosql::Durability::Lazy);
+        const std::uint64_t before = durable(db);
+        for (int i = 0; i < 5; ++i)
+            db.exec("INSERT INTO t(v) VALUES (?)", {sql::Value(std::int64_t(i))});
+        CHECK_EQ(durable(db), before);
+        CHECK_EQ(last(db), before + 5);
+        db.exec("PRAGMA wal_checkpoint");
+        CHECK_EQ(durable(db), last(db));
+
+        // FULL: the change makes all durable, and each commit is flushed again.
+        db.exec("PRAGMA synchronous = FULL");
+        CHECK_EQ(durable(db), last(db));
+        db.exec("INSERT INTO t(v) VALUES (5)");
+        CHECK_EQ(durable(db), last(db));
+        CHECK_EQ(tst::only(db.exec("PRAGMA synchronous")), std::string("2"));
+
+        // In a batch, which is one transaction, and inside BEGIN: the change comes when the transaction ends.
+        db.exec("PRAGMA synchronous = OFF; INSERT INTO t(v) VALUES (6); INSERT INTO t(v) VALUES (7)");
+        CHECK(db.env().durability() == nosql::Durability::Lazy);
+        db.exec("BEGIN");
+        db.exec("INSERT INTO t(v) VALUES (8)");
+        db.exec("PRAGMA synchronous = 2");
+        CHECK_EQ(tst::only(db.exec("PRAGMA synchronous")), std::string("2"));
+        CHECK(db.env().durability() == nosql::Durability::Lazy);
+        db.exec("COMMIT");
+        CHECK(db.env().durability() == nosql::Durability::Safe);
+        CHECK_EQ(durable(db), last(db));
+        db.exec("PRAGMA synchronous = NORMAL");
+        db.exec("INSERT INTO t(v) VALUES (9)");
+    }
+    {
+        // Closing synced what NORMAL had not.
+        sql::Database db = s.open();
+        CHECK_EQ(tst::only(db.exec("SELECT count(*) FROM t")), std::string("10"));
+        CHECK_EQ(tst::only(db.exec("PRAGMA synchronous")), std::string("2"));
+        CHECK_EQ(tst::only(db.exec("PRAGMA integrity_check")), std::string("ok"));
+    }
+    {
+        // A store opened with durable(false) keeps its mode.
+        sql::Database db = sql::Database::configure().durable(false).open(s.file("fast.sqldb"));
+        CHECK_EQ(tst::only(db.exec("PRAGMA synchronous")), std::string("0"));
+        db.exec("PRAGMA synchronous = FULL");
+        db.exec("CREATE TABLE t(a)");
+        CHECK(db.env().durability() == nosql::Durability::None);
+        CHECK_EQ(tst::only(db.exec("PRAGMA synchronous")), std::string("0"));
+    }
 }
 
 TEST(vacuum_gives_the_free_tail_back)

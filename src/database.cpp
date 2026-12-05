@@ -404,9 +404,36 @@ struct TxnImpl
                 // release() also runs in the destructor, and a rollback has no way to fail
             }
         }
+        const bool ended = started;
         started = false;
         writer = false;
         session.beginAtomic = nullptr;
+        if (ended && db->conn.anyPendingDurability.load(std::memory_order_relaxed))
+            applyPendingDurability();
+    }
+
+    /// PRAGMA synchronous asked for another durability. The store changes here, where this
+    /// transaction holds nothing. A store whose write slot is not free keeps the request for
+    /// the next transaction that ends.
+    void applyPendingDurability() noexcept
+    {
+        ConnectionState& conn = db->conn;
+        std::lock_guard<std::mutex> lock(conn.pendingMutex);
+        const std::int64_t busy = conn.busyTimeout.load();
+        for (auto it = conn.pendingDurability.begin(); it != conn.pendingDurability.end();) {
+            bool done = true;
+            if (it->first < db->stores.size() && db->stores[it->first]) {
+                try {
+                    db->stores[it->first]->env.setDurability(nosql::Durability(it->second), true,
+                                                             std::chrono::milliseconds(busy > 0 ? busy : 1000));
+                } catch (const nosql::Error& e) {
+                    done = e.code() != nosql::ErrorCode::Busy;
+                } catch (...) {
+                }
+            }
+            it = done ? conn.pendingDurability.erase(it) : it + 1;
+        }
+        conn.anyPendingDurability.store(!conn.pendingDurability.empty());
     }
 
     ~TxnImpl() { release(); }

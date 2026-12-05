@@ -738,7 +738,19 @@ meta); with an older one, `None` leaves meta and data pages unordered on the
 device, so do not open a store that must survive a power cut with
 `durable(false)` there. `durability(mode)` takes any `nosql::Durability` value
 (`Safe`, `NoMetaSync`, `None`, `Lazy`, ...) and wins over `durable`;
-`syncInterval` is the interval of `Lazy`. The others are as libnosql documents
+`syncInterval` is the interval of `Lazy`.
+
+`PRAGMA synchronous` changes the durability of an open database, for all its
+handles. `FULL` and `EXTRA` are `Safe`. `NORMAL` and `OFF` are `Lazy` with a
+sync thread: commits are flushed together, one time in each `syncInterval`
+(1 second by default), and a crash of the process or of the machine can lose
+the commits of that last interval. The file always opens on a complete commit.
+This is not SQLite's promise for `NORMAL` in WAL mode, where a crash of the
+process alone loses nothing. `PRAGMA wal_checkpoint` puts every commit on the
+disk at once. Inside a transaction the pragma takes effect when the transaction
+ends. A database opened with `durable(false)` or `NoMetaSync` keeps its mode.
+
+The others are as libnosql documents
 them: the page size of a new store, the size a new file starts at and the least
 it grows by, the page buffers kept between transactions, and the most dirty
 bytes one write transaction may hold (more fails with
