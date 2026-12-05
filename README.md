@@ -181,6 +181,8 @@ Know these differences before you change a program over:
   for functions, `sqlite3_collation_needed`, and the status counters. A program that calls one of
   them does not compile or link. It never fails at run time for this reason.
 - The language differences are under [Where it differs from SQLite](#where-it-differs-from-sqlite).
+- [docs/libsql-vs-sqlite.md](docs/libsql-vs-sqlite.md) has every difference and every missing part, with
+  the reason and the place to start.
 
 ## The same memory after a month
 
