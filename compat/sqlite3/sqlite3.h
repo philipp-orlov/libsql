@@ -244,6 +244,230 @@ SQLITE_API char* sqlite3_vmprintf(const char* format, va_list args);
 SQLITE_API char* sqlite3_snprintf(int size, char* buffer, const char* format, ...);
 SQLITE_API char* sqlite3_vsnprintf(int size, char* buffer, const char* format, va_list args);
 
+/* ---- Functions and collations of the caller's ----------------------------------------------- */
+
+typedef struct sqlite3_context sqlite3_context;
+
+#define SQLITE_UTF8 1
+#define SQLITE_UTF16LE 2
+#define SQLITE_UTF16BE 3
+#define SQLITE_UTF16 4
+#define SQLITE_ANY 5
+#define SQLITE_UTF16_ALIGNED 8
+#define SQLITE_DETERMINISTIC 0x000000800
+#define SQLITE_DIRECTONLY 0x000080000
+#define SQLITE_SUBTYPE 0x000100000
+#define SQLITE_INNOCUOUS 0x000200000
+#define SQLITE_RESULT_SUBTYPE 0x001000000
+
+/* A function belongs to its connection. The text encoding selects how sqlite3_value_text16 and the
+ * 16-bit registration read text; SQLITE_DETERMINISTIC is the one flag with an effect. */
+SQLITE_API int sqlite3_create_function(sqlite3* db, const char* name, int arg_count, int text_rep, void* app,
+                                       void (*func)(sqlite3_context*, int, sqlite3_value**),
+                                       void (*step)(sqlite3_context*, int, sqlite3_value**),
+                                       void (*final)(sqlite3_context*));
+SQLITE_API int sqlite3_create_function_v2(sqlite3* db, const char* name, int arg_count, int text_rep, void* app,
+                                          void (*func)(sqlite3_context*, int, sqlite3_value**),
+                                          void (*step)(sqlite3_context*, int, sqlite3_value**),
+                                          void (*final)(sqlite3_context*), void (*destroy)(void*));
+SQLITE_API int sqlite3_create_function16(sqlite3* db, const void* name, int arg_count, int text_rep, void* app,
+                                         void (*func)(sqlite3_context*, int, sqlite3_value**),
+                                         void (*step)(sqlite3_context*, int, sqlite3_value**),
+                                         void (*final)(sqlite3_context*));
+SQLITE_API int sqlite3_create_window_function(sqlite3* db, const char* name, int arg_count, int text_rep, void* app,
+                                              void (*step)(sqlite3_context*, int, sqlite3_value**),
+                                              void (*final)(sqlite3_context*), void (*value)(sqlite3_context*),
+                                              void (*inverse)(sqlite3_context*, int, sqlite3_value**),
+                                              void (*destroy)(void*));
+
+SQLITE_API void* sqlite3_user_data(sqlite3_context* context);
+SQLITE_API sqlite3* sqlite3_context_db_handle(sqlite3_context* context);
+SQLITE_API void* sqlite3_aggregate_context(sqlite3_context* context, int bytes);
+/* Auxiliary data is never kept: get returns NULL and set calls the destructor at once, which SQLite allows. */
+SQLITE_API void* sqlite3_get_auxdata(sqlite3_context* context, int arg);
+SQLITE_API void sqlite3_set_auxdata(sqlite3_context* context, int arg, void* data, void (*destroy)(void*));
+
+SQLITE_API void sqlite3_result_null(sqlite3_context* context);
+SQLITE_API void sqlite3_result_int(sqlite3_context* context, int value);
+SQLITE_API void sqlite3_result_int64(sqlite3_context* context, sqlite3_int64 value);
+SQLITE_API void sqlite3_result_double(sqlite3_context* context, double value);
+SQLITE_API void sqlite3_result_text(sqlite3_context* context, const char* text, int bytes, void (*destroy)(void*));
+SQLITE_API void sqlite3_result_text64(sqlite3_context* context, const char* text, sqlite3_uint64 bytes,
+                                      void (*destroy)(void*), unsigned char encoding);
+SQLITE_API void sqlite3_result_text16(sqlite3_context* context, const void* text, int bytes, void (*destroy)(void*));
+SQLITE_API void sqlite3_result_text16le(sqlite3_context* context, const void* text, int bytes, void (*destroy)(void*));
+SQLITE_API void sqlite3_result_text16be(sqlite3_context* context, const void* text, int bytes, void (*destroy)(void*));
+SQLITE_API void sqlite3_result_blob(sqlite3_context* context, const void* data, int bytes, void (*destroy)(void*));
+SQLITE_API void sqlite3_result_blob64(sqlite3_context* context, const void* data, sqlite3_uint64 bytes,
+                                      void (*destroy)(void*));
+SQLITE_API void sqlite3_result_zeroblob(sqlite3_context* context, int bytes);
+SQLITE_API int sqlite3_result_zeroblob64(sqlite3_context* context, sqlite3_uint64 bytes);
+SQLITE_API void sqlite3_result_value(sqlite3_context* context, sqlite3_value* value);
+SQLITE_API void sqlite3_result_error(sqlite3_context* context, const char* message, int bytes);
+SQLITE_API void sqlite3_result_error16(sqlite3_context* context, const void* message, int bytes);
+SQLITE_API void sqlite3_result_error_code(sqlite3_context* context, int code);
+SQLITE_API void sqlite3_result_error_nomem(sqlite3_context* context);
+SQLITE_API void sqlite3_result_error_toobig(sqlite3_context* context);
+
+SQLITE_API int sqlite3_value_numeric_type(sqlite3_value* value);
+SQLITE_API int sqlite3_value_nochange(sqlite3_value* value);
+SQLITE_API int sqlite3_value_frombind(sqlite3_value* value);
+
+/* A collation belongs to the process: the last registration of a name serves every connection, and it goes when
+ * the connection that made it closes. It orders comparisons, ORDER BY, GROUP BY and DISTINCT. It cannot order a
+ * PRIMARY KEY, a UNIQUE constraint or an index: such a CREATE statement fails. */
+SQLITE_API int sqlite3_create_collation(sqlite3* db, const char* name, int text_rep, void* arg,
+                                        int (*compare)(void*, int, const void*, int, const void*));
+SQLITE_API int sqlite3_create_collation_v2(sqlite3* db, const char* name, int text_rep, void* arg,
+                                           int (*compare)(void*, int, const void*, int, const void*),
+                                           void (*destroy)(void*));
+SQLITE_API int sqlite3_create_collation16(sqlite3* db, const void* name, int text_rep, void* arg,
+                                          int (*compare)(void*, int, const void*, int, const void*));
+
+/* ---- Hooks, tracing and the busy handler ----------------------------------------------------- */
+
+#define SQLITE_DELETE 9
+#define SQLITE_INSERT 18
+#define SQLITE_UPDATE 23
+#define SQLITE_CONSTRAINT_COMMITHOOK (SQLITE_CONSTRAINT | (2 << 8))
+
+/* The update hook reports each row written to a rowid table. Each of the three returns the argument of the hook
+ * it replaces. */
+SQLITE_API void* sqlite3_update_hook(sqlite3* db, void (*hook)(void*, int, char const*, char const*, sqlite3_int64),
+                                     void* arg);
+SQLITE_API void* sqlite3_commit_hook(sqlite3* db, int (*hook)(void*), void* arg);
+SQLITE_API void* sqlite3_rollback_hook(sqlite3* db, void (*hook)(void*), void* arg);
+
+#define SQLITE_TRACE_STMT 0x01
+#define SQLITE_TRACE_PROFILE 0x02
+#define SQLITE_TRACE_ROW 0x04
+#define SQLITE_TRACE_CLOSE 0x08
+
+/* A statement runs whole at its first step, so SQLITE_TRACE_PROFILE follows that step and gives the time of the
+ * run. Statements that a trigger runs are not traced. */
+SQLITE_API int sqlite3_trace_v2(sqlite3* db, unsigned mask, int (*callback)(unsigned, void*, void*, void*), void* arg);
+SQLITE_API void* sqlite3_trace(sqlite3* db, void (*callback)(void*, const char*), void* arg);
+SQLITE_API void* sqlite3_profile(sqlite3* db, void (*callback)(void*, const char*, sqlite3_uint64), void* arg);
+SQLITE_API char* sqlite3_expanded_sql(sqlite3_stmt* stmt);
+
+/* The handler is asked when a statement outside a transaction finds the writer slot taken. A handler replaces
+ * the timeout of sqlite3_busy_timeout, and the reverse. */
+SQLITE_API int sqlite3_busy_handler(sqlite3* db, int (*handler)(void*, int), void* arg);
+
+/* ---- UTF-16 ---------------------------------------------------------------------------------- */
+
+/* Text is stored as UTF-8; these convert at the call. 16-bit text is in the byte order of the machine unless the
+ * name says otherwise. */
+SQLITE_API int sqlite3_open16(const void* filename, sqlite3** db);
+SQLITE_API int sqlite3_prepare16(sqlite3* db, const void* sql, int bytes, sqlite3_stmt** stmt, const void** tail);
+SQLITE_API int sqlite3_prepare16_v2(sqlite3* db, const void* sql, int bytes, sqlite3_stmt** stmt, const void** tail);
+SQLITE_API int sqlite3_prepare16_v3(sqlite3* db, const void* sql, int bytes, unsigned int flags, sqlite3_stmt** stmt,
+                                    const void** tail);
+SQLITE_API int sqlite3_complete16(const void* sql);
+SQLITE_API const void* sqlite3_errmsg16(sqlite3* db);
+SQLITE_API int sqlite3_bind_text16(sqlite3_stmt* stmt, int index, const void* text, int bytes, void (*destroy)(void*));
+SQLITE_API const void* sqlite3_column_name16(sqlite3_stmt* stmt, int column);
+SQLITE_API const void* sqlite3_column_decltype16(sqlite3_stmt* stmt, int column);
+SQLITE_API const void* sqlite3_column_text16(sqlite3_stmt* stmt, int column);
+SQLITE_API int sqlite3_column_bytes16(sqlite3_stmt* stmt, int column);
+SQLITE_API const void* sqlite3_value_text16(sqlite3_value* value);
+SQLITE_API const void* sqlite3_value_text16le(sqlite3_value* value);
+SQLITE_API const void* sqlite3_value_text16be(sqlite3_value* value);
+SQLITE_API int sqlite3_value_bytes16(sqlite3_value* value);
+
+/* ---- Blob I/O -------------------------------------------------------------------------------- */
+
+typedef struct sqlite3_blob sqlite3_blob;
+
+/* The handle holds a copy of the value. A read copies from it; a write changes the copy and stores the whole
+ * value again in one statement. The length of the value cannot change, as in SQLite. */
+SQLITE_API int sqlite3_blob_open(sqlite3* db, const char* schema, const char* table, const char* column,
+                                 sqlite3_int64 rowid, int flags, sqlite3_blob** blob);
+SQLITE_API int sqlite3_blob_reopen(sqlite3_blob* blob, sqlite3_int64 rowid);
+SQLITE_API int sqlite3_blob_close(sqlite3_blob* blob);
+SQLITE_API int sqlite3_blob_bytes(sqlite3_blob* blob);
+SQLITE_API int sqlite3_blob_read(sqlite3_blob* blob, void* out, int bytes, int offset);
+SQLITE_API int sqlite3_blob_write(sqlite3_blob* blob, const void* data, int bytes, int offset);
+
+/* ---- Backup ---------------------------------------------------------------------------------- */
+
+typedef struct sqlite3_backup sqlite3_backup;
+
+/* The first sqlite3_backup_step copies the whole source into the destination, in one transaction, whatever the
+ * page count asked for, and returns SQLITE_DONE. What the destination held before is dropped. Only "main" can
+ * be the source and the destination. */
+SQLITE_API sqlite3_backup* sqlite3_backup_init(sqlite3* dest, const char* dest_name, sqlite3* source,
+                                               const char* source_name);
+SQLITE_API int sqlite3_backup_step(sqlite3_backup* backup, int pages);
+SQLITE_API int sqlite3_backup_finish(sqlite3_backup* backup);
+SQLITE_API int sqlite3_backup_remaining(sqlite3_backup* backup);
+SQLITE_API int sqlite3_backup_pagecount(sqlite3_backup* backup);
+
+/* ---- The rest -------------------------------------------------------------------------------- */
+
+#define SQLITE_LIMIT_LENGTH 0
+#define SQLITE_LIMIT_SQL_LENGTH 1
+#define SQLITE_LIMIT_COLUMN 2
+#define SQLITE_LIMIT_EXPR_DEPTH 3
+#define SQLITE_LIMIT_COMPOUND_SELECT 4
+#define SQLITE_LIMIT_VDBE_OP 5
+#define SQLITE_LIMIT_FUNCTION_ARG 6
+#define SQLITE_LIMIT_ATTACHED 7
+#define SQLITE_LIMIT_LIKE_PATTERN_LENGTH 8
+#define SQLITE_LIMIT_VARIABLE_NUMBER 9
+#define SQLITE_LIMIT_TRIGGER_DEPTH 10
+#define SQLITE_LIMIT_WORKER_THREADS 11
+
+/* Keeps and returns the values, as SQLite does. libsql's own limits apply; these are not enforced. */
+SQLITE_API int sqlite3_limit(sqlite3* db, int id, int value);
+
+#define SQLITE_DBCONFIG_MAINDBNAME 1000
+#define SQLITE_DBCONFIG_LOOKASIDE 1001
+#define SQLITE_DBCONFIG_ENABLE_FKEY 1002
+#define SQLITE_DBCONFIG_ENABLE_TRIGGER 1003
+#define SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER 1004
+#define SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION 1005
+#define SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE 1006
+#define SQLITE_DBCONFIG_ENABLE_QPSG 1007
+#define SQLITE_DBCONFIG_TRIGGER_EQP 1008
+#define SQLITE_DBCONFIG_RESET_DATABASE 1009
+#define SQLITE_DBCONFIG_DEFENSIVE 1010
+#define SQLITE_DBCONFIG_WRITABLE_SCHEMA 1011
+#define SQLITE_DBCONFIG_LEGACY_ALTER_TABLE 1012
+#define SQLITE_DBCONFIG_DQS_DML 1013
+#define SQLITE_DBCONFIG_DQS_DDL 1014
+#define SQLITE_DBCONFIG_ENABLE_VIEW 1015
+#define SQLITE_DBCONFIG_LEGACY_FILE_FORMAT 1016
+#define SQLITE_DBCONFIG_TRUSTED_SCHEMA 1017
+#define SQLITE_DBCONFIG_STMT_SCANSTATUS 1018
+#define SQLITE_DBCONFIG_REVERSE_SCANORDER 1019
+
+/* SQLITE_DBCONFIG_ENABLE_FKEY sets and reports PRAGMA foreign_keys. ENABLE_TRIGGER and ENABLE_VIEW report 1,
+ * the other switches 0, and none of them changes anything. */
+SQLITE_API int sqlite3_db_config(sqlite3* db, int op, ...);
+
+SQLITE_API int sqlite3_table_column_metadata(sqlite3* db, const char* schema, const char* table, const char* column,
+                                             char const** data_type, char const** collation, int* not_null,
+                                             int* primary_key, int* autoincrement);
+
+#define SQLITE_TXN_NONE 0
+#define SQLITE_TXN_READ 1
+#define SQLITE_TXN_WRITE 2
+
+/* SQLITE_TXN_WRITE inside BEGIN ... COMMIT, else SQLITE_TXN_NONE. */
+SQLITE_API int sqlite3_txn_state(sqlite3* db, const char* schema);
+SQLITE_API int sqlite3_error_offset(sqlite3* db);
+SQLITE_API int sqlite3_system_errno(sqlite3* db);
+SQLITE_API int sqlite3_stricmp(const char* a, const char* b);
+SQLITE_API int sqlite3_strnicmp(const char* a, const char* b, int n);
+SQLITE_API void sqlite3_randomness(int bytes, void* out);
+/* libsql frees working memory by itself: these have nothing to release and report nothing in use. */
+SQLITE_API int sqlite3_release_memory(int bytes);
+SQLITE_API int sqlite3_db_release_memory(sqlite3* db);
+SQLITE_API sqlite3_int64 sqlite3_memory_used(void);
+SQLITE_API sqlite3_int64 sqlite3_memory_highwater(int reset);
+SQLITE_API sqlite3_int64 sqlite3_soft_heap_limit64(sqlite3_int64 bytes);
+
 #ifdef __cplusplus
 }
 #endif

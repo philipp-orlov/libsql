@@ -27,6 +27,7 @@ namespace {
 /// Records which schema snapshots a plan depends on.
 void pinSchemas(Program& p, Session& s)
 {
+    p.functionStamp = s.conn ? s.conn->functionStamp : 0;
     p.schemas.clear();
     p.schemaStamps.clear();
     for (std::size_t i = 0; i < s.stores.size(); ++i) {
@@ -927,7 +928,7 @@ bool planCurrent(const Program& p, Session& s)
 {
     if (!p.select && !p.exec)
         return false;
-    if (p.schemas.size() != s.stores.size())
+    if (p.schemas.size() != s.stores.size() || p.functionStamp != (s.conn ? s.conn->functionStamp : 0))
         return false;
     for (std::size_t i = 0; i < s.stores.size(); ++i) {
         // Pointers compared: a copy of the shared pointer would be two atomic counts for each run of a statement.

@@ -745,6 +745,9 @@ int accessRank(const SourceNode& s) noexcept;
 /// Per-connection settings and counters (PRAGMAs, changes()).
 struct ConnectionState
 {
+    ConnectionState() = default;
+    ~ConnectionState();  // func_user.cpp: takes this connection's function names out of the process's list
+
     bool foreignKeys = false;
     bool recursiveTriggers = false;
     bool caseSensitiveLike = false;
@@ -773,6 +776,16 @@ struct ConnectionState
     std::atomic<std::int64_t> lastInsertRowid{0};
     /// Triggers whose body is executing now, innermost last: without recursive_triggers none fires again.
     std::vector<const void*> runningTriggers;
+    /// Functions of the caller's. An entry stays for the life of the connection, because plans point at it; a
+    /// removed one has no `user`. A plan made under another functionStamp is made again before it runs.
+    std::vector<std::unique_ptr<UserFunctionDef>> functions;
+    std::uint64_t functionStamp = 0;
+    /// Called after each row written to a rowid table: 0 insert, 1 update, 2 delete.
+    std::function<void(int op, std::string_view schema, std::string_view table, std::int64_t rowid)> updateHook;
+    /// Called before a write transaction commits; false turns the commit into a rollback.
+    std::function<bool()> commitHook;
+    /// Called after a write transaction rolled back.
+    std::function<void()> rollbackHook;
 };
 
 /// One open store (main, temp or attached) inside a session.

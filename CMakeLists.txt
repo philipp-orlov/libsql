@@ -184,6 +184,7 @@ add_library(sql
     src/json.cpp
     src/internal/access.cpp
     src/internal/catalog.cpp
+    src/internal/collation.cpp
     src/internal/cnumeric.cpp
     src/internal/ddl.cpp
     src/internal/dml.cpp
@@ -196,6 +197,7 @@ add_library(sql
     src/internal/func_date.cpp
     src/internal/func_json.cpp
     src/internal/func_printf.cpp
+    src/internal/func_user.cpp
     src/internal/lexer.cpp
     src/internal/parser.cpp
     src/internal/plan_select.cpp
@@ -282,6 +284,8 @@ if(SQL_BUILD_SQLITE3_API)
     add_library(sql_sqlite3 SHARED src/sqlite3_api.cpp)
     target_link_libraries(sql_sqlite3 PRIVATE sql)
     target_include_directories(sql_sqlite3 PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/compat/sqlite3>)
+    # The backup sets AUTOINCREMENT counters through the catalog (src/internal).
+    target_include_directories(sql_sqlite3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_compile_definitions(sql_sqlite3 PRIVATE LIBSQL_SQLITE3_BUILD)
     set_target_properties(sql_sqlite3 PROPERTIES
         OUTPUT_NAME sqlite3

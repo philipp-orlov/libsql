@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -17,9 +18,14 @@
 #include "sql/error.hpp"
 #include "sql/value.hpp"
 
+namespace sql {
+class Aggregate;
+}
+
 namespace sql::internal {
 
 struct ConnectionState;
+struct FunctionDef;
 
 /// The longest text or blob a function may build (SQLITE_MAX_LENGTH is 1 GB).
 inline constexpr std::size_t kMaxValueBytes = std::size_t(1) << 30;
@@ -43,6 +49,8 @@ struct FuncContext
     /// once it has grown.
     std::string buf;
     std::string buf2;
+    /// The scalar function being called. Set by the caller before each call.
+    const FunctionDef* def = nullptr;
 
     /// Current statement time (see nowUsec).
     std::int64_t now();
@@ -84,6 +92,14 @@ enum FunctionFlag : unsigned
     kInvertible = 1u << 1,      ///< the aggregate implements inverse()
     kNeedsCollation = 1u << 2,  ///< reads ctx.collation
     kSubtypeAware = 1u << 3,    ///< reads or sets value subtypes (JSON)
+    kNoWindow = 1u << 4,        ///< an aggregate that gives its result once: not usable with OVER
+};
+
+/// A function of the caller's (Database::createFunction, createAggregate): one of the two is set.
+struct UserFunction
+{
+    std::function<void(Args argv, int argc, Value& out)> scalar;
+    std::function<std::unique_ptr<Aggregate>()> aggregate;
 };
 
 struct FunctionDef
@@ -95,6 +111,28 @@ struct FunctionDef
     ScalarFn scalar = nullptr;           ///< exactly one of scalar and aggregate is set
     AggregateFactory aggregate = nullptr;
 };
+
+/// A function of the caller's as a connection keeps it.
+struct UserFunctionDef : FunctionDef
+{
+    /// Null once the function was removed or replaced.
+    std::shared_ptr<const UserFunction> user;
+};
+
+/// The function `name` with `argc` arguments as this connection sees it: one of the caller's with exactly this
+/// argument count, then a built-in with exactly this count, then one of the caller's for any count, then a built-in.
+const FunctionDef* findFunction(const ConnectionState* conn, std::string_view name, int argc);
+/// True if some arity of `name` exists.
+bool hasFunction(const ConnectionState* conn, std::string_view name);
+/// A fresh state of the aggregate `def`.
+std::unique_ptr<AggregateState> makeAggregate(const FunctionDef& def);
+/// Adds a function of the caller's, in place of the one with the same name and argument count (-1: any count).
+void addUserFunction(ConnectionState& conn, std::string_view name, int argc, std::shared_ptr<const UserFunction> fn,
+                     unsigned flags);
+bool removeUserFunction(ConnectionState& conn, std::string_view name, int argc);
+/// True if a connection of this process has a function of the caller's with this name. The parser asks, because
+/// it does not know the connection.
+bool userFunctionName(std::string_view name);
 
 /// One scan of a table-valued function such as json_each.
 class TableFunctionCursor

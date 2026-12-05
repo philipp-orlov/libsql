@@ -17,7 +17,10 @@ server you run.
   pass against SQLite 3.45.1, and a differential fuzzer compares the two engines.
 - **In place of SQLite.** A program written for SQLite's C interface compiles with libsql's
   `sqlite3.h` and links with libsql's `libsqlite3`: `sqlite3_open`, `sqlite3_prepare_v2`,
-  `sqlite3_step` and 87 more functions, with SQLite's result codes and messages.
+  `sqlite3_step` and 169 more functions, with SQLite's result codes and messages. Your own SQL
+  functions, aggregates, window functions and collations work, in C and in C++.
+- **SQLite files in and out.** `sql app.db --import old.sqlite` loads an SQLite 3 database file, and
+  `--export` writes one that SQLite opens. The tool reads and writes the file format itself.
 - **The same memory after a month as after a minute.** At a fixed data size, live bytes, live heap
   blocks, the allocator's footprint and the file do not grow: zero, measured over 480,000 statements.
 - **A database manager in the browser, built in.** `sql catalog.db --listen 8080` serves it from
@@ -121,7 +124,7 @@ sqlite3_finalize(stmt);
 sqlite3_close(db);
 ```
 
-The library has 90 functions of SQLite:
+The library has 172 functions of SQLite:
 
 | | |
 |---|---|
@@ -130,27 +133,53 @@ The library has 90 functions of SQLite:
 | parameters | `bind_null`, `int`, `int64`, `double`, `text`, `text64`, `blob`, `blob64`, `zeroblob`, `value`; `bind_parameter_count`, `index`, `name`. `SQLITE_STATIC` text and blobs are not copied |
 | rows | `column_count`, `data_count`, `column_name`, `decltype`, `type`, `int`, `int64`, `double`, `text`, `blob`, `bytes`, `value`, with SQLite's conversions between the classes; `sqlite3_value_*`, `value_dup`, `value_free` |
 | errors | `errcode`, `extended_errcode`, `errmsg`, `errstr`, `extended_result_codes`; SQLite's primary codes, and its extended codes for constraints |
-| the rest | `malloc`, `realloc`, `free`, `mprintf`, `vmprintf`, `snprintf` (with `%q`, `%Q`, `%w`, `%z`), `complete`, `libversion`, `threadsafe`, `config`, `sleep`, and `wal_checkpoint`, which has nothing to do |
+| functions of your own | `create_function`, `create_function_v2`, `create_function16`, `create_window_function`: scalar, aggregate and window functions, any argument count, `SQLITE_DETERMINISTIC`, destructors; `user_data`, `context_db_handle`, `aggregate_context`; `result_null`, `int`, `int64`, `double`, `text`, `text64`, `text16`, `blob`, `blob64`, `zeroblob`, `value`, `error`, `error_code`, `error_nomem`, `error_toobig`; `value_numeric_type`. A function named `regexp` gives the `REGEXP` operator |
+| collations of your own | `create_collation`, `create_collation_v2`, `create_collation16`, for UTF-8 and UTF-16 comparisons |
+| hooks and tracing | `update_hook`, `commit_hook`, `rollback_hook`, `busy_handler`, `trace_v2` (statement, profile, row, close), `trace`, `profile`, `expanded_sql` |
+| UTF-16 | `open16`, `prepare16`, `prepare16_v2`, `prepare16_v3`, `complete16`, `errmsg16`, `bind_text16`, `column_text16`, `column_bytes16`, `column_name16`, `column_decltype16`, `value_text16`, `value_text16le`, `value_text16be`, `value_bytes16` |
+| blob I/O | `blob_open`, `blob_reopen`, `blob_read`, `blob_write`, `blob_bytes`, `blob_close` |
+| backup | `backup_init`, `backup_step`, `backup_finish`, `backup_remaining`, `backup_pagecount` |
+| the rest | `malloc`, `realloc`, `free`, `mprintf`, `vmprintf`, `snprintf` (with `%q`, `%Q`, `%w`, `%z`), `complete`, `libversion`, `threadsafe`, `config`, `db_config`, `limit`, `table_column_metadata`, `txn_state`, `stricmp`, `strnicmp`, `randomness`, `sleep`, and `wal_checkpoint`, which has nothing to do |
 
 A connection can be used from many threads, one call at a time; each has its own lock.
 
-`tests/sqlite3_api/test_sqlite3_api.c` is one C program of 277 checks. The build compiles it two
+`tests/sqlite3_api/test_sqlite3_api.c` is one C program of 484 checks. The build compiles it two
 times: against this library, and against SQLite 3.45.1 itself. Both runs must pass, so each check
 is behavior that the two share: results, conversions, error codes and error messages.
 
 Know these differences before you change a program over:
 
 - **The file is libsql's.** An SQLite database file is refused with `SQLITE_NOTADB`, not misread.
-  Move the data with a dump: `sqlite3 old.db .dump | sql new.db`.
+  The `sql` tool reads and writes SQLite's file format itself: `sql new.db --import old.sqlite` moves
+  a database in, and `sql new.db --export copy.sqlite` writes one that SQLite opens. See
+  [The `sql` tool](#the-sql-tool).
 - **A statement runs whole at its first `sqlite3_step`.** Its rows wait in memory for the steps
   that follow. A statement that returns millions of rows needs memory for them; `LIMIT` it, or use
   `Statement::each` of the C++ interface, which streams.
 - **`sqlite3_column_decltype` answers after the first step**, not before it.
 - **`sqlite3_busy_timeout(db, 0)` waits** for the writer; SQLite fails at once. Readers never wait.
-- **Not there:** functions and collations of your own (`sqlite3_create_function`,
-  `sqlite3_create_collation`), incremental blob I/O, the backup interface, the hooks and
-  `sqlite3_trace`, UTF-16 text, virtual tables and `sqlite3_load_extension`. A program that calls one
-  of them does not compile or link. It never fails at run time for this reason.
+- **A collation of your own orders comparisons, not stored keys.** `COLLATE mine` works in `ORDER BY`,
+  `GROUP BY`, `DISTINCT`, joins, comparisons and column definitions. A `PRIMARY KEY`, a `UNIQUE`
+  constraint or an index that would use it is refused at `CREATE`: stored keys must mean the same in
+  every process. Give such an index `COLLATE BINARY`. A collation belongs to the process, not to one
+  connection: the last registration of a name serves all connections.
+- **A function belongs to its connection**, as in SQLite. Text reaches it as UTF-8;
+  `sqlite3_get_auxdata` always returns NULL, which SQLite permits.
+- **`sqlite3_blob_*` works on a copy.** The handle holds the whole value. A write stores the whole
+  value again in one statement.
+- **`sqlite3_backup_step` copies everything at the first call,** in one transaction, and returns
+  `SQLITE_DONE`. Only `main` can be copied. What the destination held is dropped.
+- **The busy handler is asked outside transactions only.** Inside `BEGIN` a writer that lost its
+  place gets `SQLITE_BUSY` at once, because a new try cannot succeed.
+- **`sqlite3_trace_v2` reports the statements you run,** not the statements inside triggers. The
+  profile time is the time of the first step, where the statement runs.
+- **`sqlite3_limit` keeps the numbers and does not enforce them.** libsql's own limits apply.
+- **Two connections to one file in one process share one store.** The second `sqlite3_open` of a
+  file becomes a handle on the first.
+- **Not there:** virtual tables and `sqlite3_load_extension`, the authorizer and the progress
+  handler, `sqlite3_serialize`, the session and snapshot interfaces, pointer values and subtypes
+  for functions, `sqlite3_collation_needed`, and the status counters. A program that calls one of
+  them does not compile or link. It never fails at run time for this reason.
 - The language differences are under [Where it differs from SQLite](#where-it-differs-from-sqlite).
 
 ## The same memory after a month
@@ -601,6 +630,60 @@ false to stop; copy what you keep, the cells may borrow from the file), then
 `end(changes, lastInsertId)`. A warm call with a consumer that allocates
 nothing allocates nothing per row.
 
+## Your own functions, collations and hooks
+
+A program adds SQL functions to a database handle, and collations to the process.
+
+```cpp
+// A scalar function. Throw sql::Error to fail the statement.
+db.createFunction("slug", 1, [](const sql::Value* const* args, int, sql::Value& result) {
+    std::string s = args[0]->toText();
+    for (char& c : s)
+        c = std::isalnum(static_cast<unsigned char>(c)) ? char(std::tolower(c)) : '-';
+    result = sql::Value(s);
+}, {/*deterministic*/ true});
+db.exec("CREATE INDEX posts_slug ON posts(slug(title))");  // a deterministic function can be indexed
+
+// An aggregate: one object for each group. With {.., /*window*/ true} it also runs with OVER.
+struct Product : sql::Aggregate {
+    std::int64_t p = 1;
+    void step(const sql::Value* const* args, int) override { p *= args[0]->integer(); }
+    void result(sql::Value& out) override { out = sql::Value(p); }
+};
+db.createAggregate("product", 1, [] { return std::make_unique<Product>(); });
+
+// A collation: any total order of two texts.
+sql::Database::createCollation("bylength", [](std::string_view a, std::string_view b) {
+    return a.size() != b.size() ? (a.size() < b.size() ? -1 : 1) : a.compare(b);
+});
+db.exec("SELECT name FROM people ORDER BY name COLLATE bylength");
+
+// Hooks.
+db.setUpdateHook([](sql::RowChange change, std::string_view schema, std::string_view table, std::int64_t rowid) {});
+db.setCommitHook([] { return true; });  // false turns the commit into a rollback
+db.setRollbackHook([] {});
+```
+
+The rules:
+
+- **Functions belong to the handle.** A handle from `openReader()` or `openHandle()` has its own.
+  A function replaces a built-in or an earlier function with the same name and argument count; -1
+  takes any count. Statements prepared before see the change at their next run.
+  `removeFunction` takes one away. A function named `regexp` with two arguments gives the
+  `REGEXP` operator; `match` gives `MATCH`.
+- **Only a deterministic function** may appear in an index, a `CHECK` constraint or a generated
+  column. Register it before the first statement that touches such a table.
+- **Collations belong to the process.** `COLLATE name` works in comparisons, `ORDER BY`,
+  `GROUP BY`, `DISTINCT`, joins, `min`/`max` and column definitions. It cannot order a
+  `PRIMARY KEY`, a `UNIQUE` constraint or an index: the `CREATE` statement fails. Stored keys are
+  bytes that every process must read the same way, and a collation is a function of one process.
+- **A database opens before its collations exist.** A column declared `COLLATE name` gives
+  "no such collation sequence" when a statement compares it and `name` is not registered.
+- **A collation remembers the distinct texts it compared** for grouping and sorting, until it is
+  replaced or removed. Register a collation again to free that memory.
+- **The update hook** reports each row written to a rowid table, also rows that triggers write. It
+  must not use the database. The commit hook runs before a write transaction commits.
+
 ## The store underneath
 
 `Database::env()` returns the `nosql::Env` the tables live in, and
@@ -716,6 +799,8 @@ sql <database> [options]
   --mode M      output as table (default), csv or list
   --no-header   leave the column names out
   --readonly    open an existing database and refuse to write to it
+  --import FILE load the SQLite 3 database FILE into the database, before any -c or -f
+  --export FILE write the database as the SQLite 3 database FILE, after any -c or -f; FILE must not exist
   --listen PORT serve a web interface on PORT, after any -c or -f
   --host ADDR   with --listen, bind to ADDR (default 127.0.0.1; there is no login)
   --public DIR  with --listen, serve the files of DIR instead of the built-in page
@@ -739,6 +824,28 @@ $ sql catalog.db --mode table -c "SELECT title, price FROM book ORDER BY price"
 ```
 
 Exit status: 0 ok, 1 bad usage, 2 statement or store error.
+
+`--import` and `--export` move a database between libsql and SQLite 3:
+
+```
+sql catalog.db --import old.sqlite     # a libsql database from an SQLite file
+sql catalog.db --export copy.sqlite    # an SQLite file from a libsql database
+```
+
+The tool reads and writes SQLite's file format itself; it has no SQLite in it.
+
+- **Import** reads any page size, UTF-8 and UTF-16 text, rowid and `WITHOUT ROWID` tables and
+  overflow pages. It keeps rowids, `AUTOINCREMENT` counters, `user_version` and `application_id`.
+  It checks every page number, offset and length, so a damaged file gives an error. It stops when
+  a `-wal` file with changes or a hot journal is beside the file: checkpoint or close the database
+  with SQLite first. It skips virtual tables with a warning.
+- **Export** writes a file for which SQLite's `PRAGMA integrity_check` reports `ok`: one b-tree
+  for each table and each index, the automatic indexes of `UNIQUE` and `PRIMARY KEY` constraints
+  included. A `DATETIME` value becomes text. It does not overwrite a file.
+- The test `sqlite_file` checks both directions against SQLite 3.45.1 itself, and gives the
+  import truncated files, cycles of page pointers and random bytes.
+
+[tools/sql/README.md](tools/sql/README.md#sqlite-files) has the limits of both.
 
 `--listen PORT` serves a browser front end that works like DB Browser for
 SQLite: the structure of the database, a grid to browse and edit a table, the
@@ -1179,8 +1286,9 @@ Deliberately, and nowhere else:
   covers reads that index, as SQLite does.
 
 Not implemented: `CREATE VIRTUAL TABLE` and every module (FTS, R*Tree,
-`generate_series`, ...), `load_extension()`, a `REGEXP` function, SQLite's file
-format, and the parts of the `sqlite3_*` C interface that [In place of SQLite](#in-place-of-sqlite) lists. Each is reported as an error
+`generate_series`, ...), `load_extension()`, a built-in `REGEXP` function (register one
+named `regexp` and the operator works), SQLite's file format inside the library (the `sql`
+tool converts both ways), and the parts of the `sqlite3_*` C interface that [In place of SQLite](#in-place-of-sqlite) lists. Each is reported as an error
 ("no such module: fts5") rather than misread.
 
 ## Building

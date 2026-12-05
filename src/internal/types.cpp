@@ -83,7 +83,7 @@ std::optional<StrictType> strictTypeOfName(std::string_view t) noexcept
     return std::nullopt;
 }
 
-std::optional<Collation> collationOfName(std::string_view n) noexcept
+std::optional<Collation> collationOfName(std::string_view n)
 {
     if (equalsNoCase(n, "BINARY"))
         return Collation::Binary;
@@ -91,7 +91,7 @@ std::optional<Collation> collationOfName(std::string_view n) noexcept
         return Collation::NoCase;
     if (equalsNoCase(n, "RTRIM"))
         return Collation::RTrim;
-    return std::nullopt;
+    return customCollationOfName(n);
 }
 
 const char* toString(Collation c) noexcept
@@ -101,7 +101,7 @@ const char* toString(Collation c) noexcept
         case Collation::NoCase: return "NOCASE";
         case Collation::RTrim: return "RTRIM";
     }
-    return "BINARY";
+    return customCollationName(c);
 }
 
 // ------------------------------------------------------------- numbers ---
@@ -624,6 +624,8 @@ int compareIntReal(std::int64_t i, double r) noexcept
 
 int compareText(std::string_view a, std::string_view b, Collation c) noexcept
 {
+    if (isCustom(c))
+        return customCompare(a, b, c);
     switch (c) {
         case Collation::Binary: break;
         case Collation::NoCase: {

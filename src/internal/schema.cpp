@@ -18,6 +18,15 @@ namespace {
     throw Error(ErrorCode::InvalidArgument, what);
 }
 
+/// A stored key orders as bytes that must mean the same in every process. A collation of the caller's is a
+/// function of one process, so it cannot order a primary key, a UNIQUE constraint or an index.
+void storedKeyCollation(Collation c)
+{
+    if (isCustom(c))
+        invalid(std::string("the collation ") + toString(c) +
+                " cannot order a key or an index: it orders comparisons, ORDER BY, GROUP BY and DISTINCT only");
+}
+
 template <class T>
 const T* findByName(const std::vector<std::unique_ptr<T>>& v, std::string_view name) noexcept
 {
@@ -337,6 +346,8 @@ Table buildTable(const CreateTableStmt& s, std::string sql)
             t.columns[std::size_t(pk)].notNull = true;
         t.columns[std::size_t(pk)].primaryKey = true;
     }
+    for (const Collation c : t.pkCollation)
+        storedKeyCollation(c);
     return t;
 }
 
@@ -370,6 +381,8 @@ std::vector<Index> implicitIndexes(const Table& t, const CreateTableStmt& s)
     const bool pkCounts = t.hasRowid() && !t.primaryKey.empty() && t.rowidAlias < 0;
     auto add = [&](std::vector<IndexPart> parts, Conflict conflict) {
         ++ordinal;
+        for (const IndexPart& p : parts)
+            storedKeyCollation(p.collation);
         if (sameColumns(parts, t))
             return;
         for (const Index& ix : out) {
@@ -460,6 +473,7 @@ Index buildIndex(const CreateIndexStmt& s, const Table& t, std::string sql)
                 invalid("no such collation sequence: " + ic.collation);
             p.collation = *c;
         }
+        storedKeyCollation(p.collation);
         ix.parts.push_back(std::move(p));
     }
     if (s.where)

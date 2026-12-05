@@ -447,7 +447,7 @@ void Planner::resolve(ExprPtr& ep, Scope& scope, unsigned flags)
         case ExprKind::Like:
             if (LikeKind(e.op) == LikeKind::Regexp || LikeKind(e.op) == LikeKind::Match) {
                 const char* fname = LikeKind(e.op) == LikeKind::Regexp ? "regexp" : "match";
-                e.fn = FunctionRegistry::builtins().find(fname, 2);
+                e.fn = findFunction(session_.conn, fname, 2);
                 if (!e.fn)
                     error(std::string("no such function: ") + (LikeKind(e.op) == LikeKind::Regexp ? "REGEXP" : "MATCH"));
             }
@@ -526,6 +526,8 @@ void Planner::resolveColumn(ExprPtr& ep, Scope& scope, unsigned flags)
             e.hasAffinity = true;
             e.collation = found->collation[std::size_t(foundCol)];
             e.collationStrength = 1;
+            if (isCustom(e.collation) && !collationLive(e.collation))
+                error(std::string("no such collation sequence: ") + toString(e.collation));
             if (found->table && found->table->strict &&
                 found->table->columns[std::size_t(foundCol)].strictType == StrictType::Datetime)
                 e.strictDatetime = true;
@@ -575,14 +577,13 @@ void Planner::resolveColumn(ExprPtr& ep, Scope& scope, unsigned flags)
 void Planner::resolveFunction(ExprPtr& ep, Scope& scope, unsigned flags)
 {
     Expr& e = *ep;
-    const FunctionRegistry& reg = FunctionRegistry::builtins();
     const int argc = int(e.list.size());
-    const FunctionDef* def = reg.find(e.name, argc);
+    const FunctionDef* def = findFunction(session_.conn, e.name, argc);
     if (!def) {
         std::uint8_t code = 0;
         if (isWindowBuiltin(e.name, code))
             error("misuse of window function " + toLower(e.name) + "()");
-        if (reg.hasName(e.name))
+        if (hasFunction(session_.conn, e.name))
             error("wrong number of arguments to function " + e.name + "()");
         throw Error(ErrorCode::Unsupported, "no such function: " + e.name);
     }
@@ -671,13 +672,13 @@ void Planner::resolveWindow(Expr& e, Scope& scope, unsigned flags)
         if (e.filter)
             error("FILTER clause may only be used with aggregate window functions");
     } else {
-        const FunctionDef* def = FunctionRegistry::builtins().find(e.name, argc);
+        const FunctionDef* def = findFunction(session_.conn, e.name, argc);
         if (!def) {
-            if (FunctionRegistry::builtins().hasName(e.name))
+            if (hasFunction(session_.conn, e.name))
                 error("wrong number of arguments to function " + e.name + "()");
             throw Error(ErrorCode::Unsupported, "no such function: " + e.name);
         }
-        if (!def->aggregate)
+        if (!def->aggregate || (def->flags & kNoWindow))
             error(e.name + "() may not be used as a window function");
         if (e.distinct)
             error("DISTINCT is not supported for window functions");

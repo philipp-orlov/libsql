@@ -397,6 +397,13 @@ struct TxnImpl
             t.abort();
         if (started)
             db->liveTxns.fetch_sub(1);
+        if (started && writer && db->conn.rollbackHook) {
+            try {
+                db->conn.rollbackHook();
+            } catch (...) {
+                // release() also runs in the destructor, and a rollback has no way to fail
+            }
+        }
         started = false;
         writer = false;
         session.beginAtomic = nullptr;
@@ -608,6 +615,10 @@ void commit(TxnImpl& t)
         popLevel(t, true);
     if (!t.started)
         return;
+    if (t.writer && t.db->conn.commitHook && !t.db->conn.commitHook()) {
+        t.release();
+        throw Error(ErrorCode::ConstraintViolation, "the commit hook turned the commit into a rollback");
+    }
     for (std::size_t i = 0; i < t.roots.size(); ++i) {
         nosql::Txn& txn = t.roots[i];
         if (!txn.valid())
@@ -623,6 +634,7 @@ void commit(TxnImpl& t)
         if (t.catalogs[i])
             t.catalogs[i]->committed(id);
     }
+    t.writer = false;  // committed: release() must not report a rollback
     t.release();
 }
 
@@ -2096,6 +2108,82 @@ void Database::setBusyTimeout(std::chrono::milliseconds wait)
 {
     if (!remote_)
         internal::open(impl_).conn.busyTimeout.store(wait.count());
+}
+
+namespace {
+
+internal::DatabaseImpl& functionsOf(const std::shared_ptr<internal::DatabaseImpl>& impl, bool remote, std::string_view name,
+                                    int argCount)
+{
+    if (remote)
+        throw Error(ErrorCode::Unsupported, "a remote database runs no functions of the caller's");
+    internal::DatabaseImpl& d = internal::open(impl);
+    if (name.empty() || argCount < -1 || argCount > 127)
+        throw Error(ErrorCode::InvalidArgument, "a function needs a name and -1 to 127 arguments");
+    if (d.running > 0)
+        throw Error(ErrorCode::Busy, "unable to delete/modify user-function due to active statements");
+    return d;
+}
+
+}  // namespace
+
+void Database::createFunction(std::string_view name, int argCount, ScalarFunction fn, FunctionOptions options)
+{
+    internal::DatabaseImpl& d = functionsOf(impl_, bool(remote_), name, argCount);
+    if (!fn)
+        throw Error(ErrorCode::InvalidArgument, "createFunction needs a function");
+    auto user = std::make_shared<internal::UserFunction>();
+    user->scalar = std::move(fn);
+    internal::addUserFunction(d.conn, name, argCount, std::move(user), options.deterministic ? internal::kDeterministic : 0u);
+}
+
+void Database::createAggregate(std::string_view name, int argCount, AggregateFactory make, FunctionOptions options)
+{
+    internal::DatabaseImpl& d = functionsOf(impl_, bool(remote_), name, argCount);
+    if (!make)
+        throw Error(ErrorCode::InvalidArgument, "createAggregate needs a factory");
+    auto user = std::make_shared<internal::UserFunction>();
+    user->aggregate = std::move(make);
+    internal::addUserFunction(d.conn, name, argCount, std::move(user),
+                              (options.deterministic ? internal::kDeterministic : 0u) |
+                                  (options.window ? internal::kInvertible : internal::kNoWindow));
+}
+
+bool Database::removeFunction(std::string_view name, int argCount)
+{
+    return internal::removeUserFunction(functionsOf(impl_, bool(remote_), name, argCount).conn, name, argCount);
+}
+
+void Database::createCollation(std::string_view name, CollationFunction compare)
+{
+    internal::registerCollation(name, std::move(compare));
+}
+
+bool Database::removeCollation(std::string_view name)
+{
+    return internal::unregisterCollation(name);
+}
+
+void Database::setUpdateHook(UpdateHook hook)
+{
+    internal::ConnectionState& c = internal::open(impl_).conn;
+    if (!hook) {
+        c.updateHook = nullptr;
+        return;
+    }
+    c.updateHook = [hook = std::move(hook)](int op, std::string_view schema, std::string_view table, std::int64_t rowid) {
+        hook(RowChange(op), schema, table, rowid);
+    };
+}
+
+void Database::setCommitHook(std::function<bool()> hook)
+{
+    internal::open(impl_).conn.commitHook = std::move(hook);
+}
+
+void Database::setRollbackHook(std::function<void()> hook)
+{
+    internal::open(impl_).conn.rollbackHook = std::move(hook);
 }
 
 std::uint64_t Database::statementMemoryLimit() const

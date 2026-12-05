@@ -458,6 +458,7 @@ const Value& evalLike(const Expr& e, Ctx& c)
         const Value& x = eval(*e.lhs, c);
         const Value& y = eval(*e.rhs, c);
         const Value* argv[2] = {&y, &x};
+        c.fctx->def = e.fn;
         e.fn->scalar(*c.fctx, 2, argv, e.scratch);
         if (e.negated && !e.scratch.isNull())
             setTruth(e.scratch, !isTrue(e.scratch));
@@ -636,6 +637,7 @@ const Value& evalFunction(const Expr& e, Ctx& c)
     for (std::size_t i = 0; i < n; ++i)
         e.argv[i] = &eval(*e.list[i], c);
     c.fctx->collation = e.collation;
+    c.fctx->def = e.fn;
     e.fn->scalar(*c.fctx, int(n), e.argv.data(), e.scratch);
     return e.scratch;
 }

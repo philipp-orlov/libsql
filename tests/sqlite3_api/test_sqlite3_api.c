@@ -529,12 +529,534 @@ static void repeated(void)
     CHECK_INT(sqlite3_close(db), SQLITE_OK);
 }
 
+/* ---- what the caller adds: functions, collations, hooks ---- */
+
+static char* str(sqlite3* db, const char* sql)
+{
+    static char buffer[512];
+    sqlite3_stmt* s = NULL;
+    buffer[0] = 0;
+    if (sqlite3_prepare_v2(db, sql, -1, &s, NULL) == SQLITE_OK) {
+        while (sqlite3_step(s) == SQLITE_ROW) {
+            const char* t = (const char*)sqlite3_column_text(s, 0);
+            strncat(buffer, t ? t : "NULL", sizeof buffer - strlen(buffer) - 1);
+            strncat(buffer, ";", sizeof buffer - strlen(buffer) - 1);
+        }
+    }
+    sqlite3_finalize(s);
+    return buffer;
+}
+
+static int destroyed = 0;
+static void countDestroy(void* p)
+{
+    (void)p;
+    ++destroyed;
+}
+
+static void twice(sqlite3_context* c, int n, sqlite3_value** v)
+{
+    (void)n;
+    if (sqlite3_value_type(v[0]) == SQLITE_NULL)
+        sqlite3_result_null(c);
+    else if (sqlite3_value_type(v[0]) == SQLITE_FLOAT)
+        sqlite3_result_double(c, 2 * sqlite3_value_double(v[0]));
+    else
+        sqlite3_result_int64(c, 2 * sqlite3_value_int64(v[0]) + *(int*)sqlite3_user_data(c));
+}
+
+static void joined(sqlite3_context* c, int n, sqlite3_value** v)
+{
+    char* text = (char*)malloc(256);
+    int i;
+    text[0] = 0;
+    for (i = 0; i < n; ++i)
+        strncat(text, (const char*)sqlite3_value_text(v[i]), 255 - strlen(text));
+    sqlite3_result_text(c, text, -1, countFree);
+}
+
+static void refuse(sqlite3_context* c, int n, sqlite3_value** v)
+{
+    (void)n;
+    if (sqlite3_value_int(v[0]) == 1)
+        sqlite3_result_error(c, "one is refused", -1);
+    else if (sqlite3_value_int(v[0]) == 2)
+        sqlite3_result_error_code(c, SQLITE_FULL);
+    else if (sqlite3_value_int(v[0]) == 3)
+        sqlite3_result_error_toobig(c);
+    else
+        sqlite3_result_blob(c, "\1\2\3", 3, SQLITE_TRANSIENT);
+}
+
+static void kinds(sqlite3_context* c, int n, sqlite3_value** v)
+{
+    (void)n;
+    sqlite3_result_int(c, sqlite3_value_numeric_type(v[0]) * 10 + (sqlite3_context_db_handle(c) != NULL));
+}
+
+struct Product
+{
+    sqlite3_int64 product;
+    int rows;
+};
+
+static void productStep(sqlite3_context* c, int n, sqlite3_value** v)
+{
+    struct Product* p = (struct Product*)sqlite3_aggregate_context(c, sizeof *p);
+    (void)n;
+    if (p->rows++ == 0)
+        p->product = 1;
+    p->product *= sqlite3_value_int64(v[0]);
+}
+
+static void productInverse(sqlite3_context* c, int n, sqlite3_value** v)
+{
+    struct Product* p = (struct Product*)sqlite3_aggregate_context(c, sizeof *p);
+    (void)n;
+    --p->rows;
+    p->product /= sqlite3_value_int64(v[0]);
+}
+
+static void productValue(sqlite3_context* c)
+{
+    struct Product* p = (struct Product*)sqlite3_aggregate_context(c, 0);
+    if (p && p->rows)
+        sqlite3_result_int64(c, p->product);
+    else
+        sqlite3_result_null(c);
+}
+
+static void functions(sqlite3* db)
+{
+    static int bias = 1;
+    sqlite3_stmt* s = NULL;
+    CHECK(ok(db, "CREATE TABLE f (g INTEGER, a INTEGER); INSERT INTO f VALUES (1, 2), (1, 3), (2, 5), (2, 7)"));
+    CHECK_INT(sqlite3_create_function_v2(db, "twice", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, &bias, twice, NULL, NULL,
+                                         countDestroy), SQLITE_OK);
+    CHECK_INT(one(db, "SELECT twice(20)"), 41);
+    CHECK_INT(one(db, "SELECT sum(twice(a)) FROM f"), 38);
+    CHECK_STR(str(db, "SELECT twice(1.5)"), "3.0;");
+    CHECK_STR(str(db, "SELECT twice(NULL)"), "NULL;");
+    CHECK_STR(str(db, "SELECT a FROM f WHERE twice(a) > 10 ORDER BY twice(a) DESC"), "7;5;");
+    CHECK(sqlite3_prepare_v2(db, "SELECT twice(1, 2)", -1, &s, NULL) != SQLITE_OK);
+    CHECK(sqlite3_prepare_v2(db, "SELECT nobody(1)", -1, &s, NULL) != SQLITE_OK);
+    /* A new registration replaces the old one, whose destructor runs; a prepared statement sees the new one. */
+    CHECK_INT(sqlite3_prepare_v2(db, "SELECT twice(?)", -1, &s, NULL), SQLITE_OK);
+    sqlite3_bind_int(s, 1, 5);
+    CHECK_INT(sqlite3_step(s), SQLITE_ROW);
+    CHECK_INT(sqlite3_column_int(s, 0), 11);
+    sqlite3_reset(s);
+    destroyed = 0;
+    bias = 0;
+    CHECK_INT(sqlite3_create_function_v2(db, "twice", 1, SQLITE_UTF8, &bias, twice, NULL, NULL, countDestroy), SQLITE_OK);
+    CHECK_INT(destroyed, 1);
+    CHECK_INT(sqlite3_step(s), SQLITE_ROW);
+    CHECK_INT(sqlite3_column_int(s, 0), 10);
+    sqlite3_finalize(s);
+    /* Any number of arguments, and a result the library frees. */
+    freed = 0;
+    CHECK_INT(sqlite3_create_function(db, "joined", -1, SQLITE_UTF8, NULL, joined, NULL, NULL), SQLITE_OK);
+    CHECK_STR(str(db, "SELECT joined('a', 1, 'b')"), "a1b;");
+    CHECK_STR(str(db, "SELECT joined()"), ";");
+    CHECK_INT(freed, 2);
+    /* Errors. */
+    CHECK_INT(sqlite3_create_function(db, "refuse", 1, SQLITE_UTF8, NULL, refuse, NULL, NULL), SQLITE_OK);
+    CHECK_INT(sqlite3_prepare_v2(db, "SELECT refuse(?)", -1, &s, NULL), SQLITE_OK);
+    sqlite3_bind_int(s, 1, 1);
+    CHECK_INT(sqlite3_step(s), SQLITE_ERROR);
+    CHECK_STR(sqlite3_errmsg(db), "one is refused");
+    sqlite3_reset(s);
+    sqlite3_bind_int(s, 1, 2);
+    CHECK_INT(sqlite3_step(s), SQLITE_FULL);
+    sqlite3_reset(s);
+    sqlite3_bind_int(s, 1, 3);
+    CHECK_INT(sqlite3_step(s), SQLITE_TOOBIG);
+    sqlite3_reset(s);
+    sqlite3_bind_int(s, 1, 4);
+    CHECK_INT(sqlite3_step(s), SQLITE_ROW);
+    CHECK_INT(sqlite3_column_type(s, 0), SQLITE_BLOB);
+    CHECK_INT(sqlite3_column_bytes(s, 0), 3);
+    sqlite3_finalize(s);
+    CHECK_INT(sqlite3_create_function(db, "kinds", 1, SQLITE_UTF8, NULL, kinds, NULL, NULL), SQLITE_OK);
+    CHECK_STR(str(db, "SELECT kinds(1) || kinds('12') || kinds('1.5') || kinds('x') || kinds(NULL)"), "1111213151;");
+    /* Wrong combinations of callbacks. */
+    CHECK_INT(sqlite3_create_function(db, "bad", 1, SQLITE_UTF8, NULL, twice, productStep, NULL), SQLITE_MISUSE);
+    CHECK_INT(sqlite3_create_function(db, "bad", 1, SQLITE_UTF8, NULL, NULL, productStep, NULL), SQLITE_MISUSE);
+    CHECK_INT(sqlite3_create_function(db, "bad", 128, SQLITE_UTF8, NULL, twice, NULL, NULL), SQLITE_MISUSE);
+    /* An aggregate. */
+    CHECK_INT(sqlite3_create_function(db, "product", 1, SQLITE_UTF8, NULL, NULL, productStep, productValue), SQLITE_OK);
+    CHECK_INT(one(db, "SELECT product(a) FROM f"), 210);
+    CHECK_STR(str(db, "SELECT product(a) FROM f GROUP BY g ORDER BY g"), "6;35;");
+    CHECK_STR(str(db, "SELECT product(a) FROM f WHERE g = 9"), "NULL;");
+    CHECK(sqlite3_prepare_v2(db, "SELECT product(a) OVER (ORDER BY a) FROM f", -1, &s, NULL) != SQLITE_OK ||
+          sqlite3_step(s) != SQLITE_ROW);
+    sqlite3_finalize(s);
+    /* The same as a window function. */
+    CHECK_INT(sqlite3_create_window_function(db, "wproduct", 1, SQLITE_UTF8, NULL, productStep, productValue, productValue,
+                                             productInverse, NULL), SQLITE_OK);
+    CHECK_STR(str(db, "SELECT wproduct(a) OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM f"), "2;6;15;35;");
+    CHECK_STR(str(db, "SELECT wproduct(a) OVER (ORDER BY a) FROM f"), "2;6;30;210;");
+    CHECK_INT(one(db, "SELECT wproduct(a) FROM f"), 210);
+    /* Removal. */
+    CHECK_INT(sqlite3_create_function(db, "joined", -1, SQLITE_UTF8, NULL, NULL, NULL, NULL), SQLITE_OK);
+    CHECK(sqlite3_prepare_v2(db, "SELECT joined('a')", -1, &s, NULL) != SQLITE_OK);
+    CHECK(ok(db, "DROP TABLE f"));
+}
+
+static int byLength(void* arg, int n1, const void* a, int n2, const void* b)
+{
+    int c;
+    ++*(int*)arg;
+    if (n1 != n2)
+        return n1 - n2;
+    c = memcmp(a, b, (size_t)n1);
+    return c;
+}
+
+/* 16-bit units in the machine's order: compares the last unit of each text. */
+static int byLastUnit(void* arg, int n1, const void* a, int n2, const void* b)
+{
+    unsigned short x = 0, y = 0;
+    (void)arg;
+    if (n1 >= 2)
+        memcpy(&x, (const char*)a + n1 - 2, 2);
+    if (n2 >= 2)
+        memcpy(&y, (const char*)b + n2 - 2, 2);
+    return (int)x - (int)y;
+}
+
+static void collations(sqlite3* db)
+{
+    static int calls = 0;
+    sqlite3_stmt* s = NULL;
+    CHECK(ok(db, "CREATE TABLE c (a TEXT); INSERT INTO c VALUES ('ccc'), ('a'), ('bb'), ('dd'), (NULL)"));
+    CHECK(sqlite3_prepare_v2(db, "SELECT a FROM c ORDER BY a COLLATE bylength", -1, &s, NULL) != SQLITE_OK);
+    destroyed = 0;
+    CHECK_INT(sqlite3_create_collation_v2(db, "bylength", SQLITE_UTF8, &calls, byLength, countDestroy), SQLITE_OK);
+    CHECK_STR(str(db, "SELECT a FROM c ORDER BY a COLLATE bylength"), "NULL;a;bb;dd;ccc;");
+    CHECK_STR(str(db, "SELECT a FROM c ORDER BY a COLLATE BYLENGTH DESC"), "ccc;dd;bb;a;NULL;");
+    CHECK(calls > 0);
+    CHECK_INT(one(db, "SELECT 'ab' < 'b' COLLATE bylength"), 0);
+    CHECK_INT(one(db, "SELECT count(*) FROM c WHERE a > 'zz' COLLATE bylength"), 1);
+    CHECK_STR(str(db, "SELECT max(a COLLATE bylength) FROM c"), "ccc;");
+    CHECK_INT(one(db, "SELECT count(DISTINCT a COLLATE bylength) FROM c"), 4);
+    CHECK(ok(db, "CREATE TABLE c2 (a TEXT COLLATE bylength); INSERT INTO c2 SELECT a FROM c"));
+    CHECK_STR(str(db, "SELECT a FROM c2 ORDER BY a"), "NULL;a;bb;dd;ccc;");
+    CHECK_STR(str(db, "SELECT a FROM c2 WHERE a >= 'dd' ORDER BY a"), "dd;ccc;");
+    /* 16-bit text. */
+    CHECK_INT(sqlite3_create_collation(db, "lastunit", SQLITE_UTF16, NULL, byLastUnit), SQLITE_OK);
+    CHECK_STR(str(db, "SELECT a FROM c WHERE a IS NOT NULL ORDER BY a COLLATE lastunit, a"), "a;bb;ccc;dd;");
+    /* A new registration replaces the old one, and its destructor runs. */
+    CHECK_INT(destroyed, 0);
+    CHECK_INT(sqlite3_create_collation_v2(db, "bylength", SQLITE_UTF8, &calls, byLength, NULL), SQLITE_OK);
+    CHECK_INT(destroyed, 1);
+    CHECK_INT(sqlite3_create_collation(db, "bylength", SQLITE_UTF8, NULL, NULL), SQLITE_OK);
+    CHECK(sqlite3_prepare_v2(db, "SELECT a FROM c ORDER BY a COLLATE bylength", -1, &s, NULL) != SQLITE_OK);
+    CHECK(ok(db, "DROP TABLE c; DROP TABLE c2"));
+}
+
+static char hookLog[256];
+static void onUpdate(void* arg, int op, char const* schema, char const* table, sqlite3_int64 rowid)
+{
+    char line[64];
+    (void)arg;
+    snprintf(line, sizeof line, "%s%s.%s:%lld ", op == SQLITE_INSERT ? "I" : op == SQLITE_UPDATE ? "U" : "D", schema,
+             table, (long long)rowid);
+    strncat(hookLog, line, sizeof hookLog - strlen(hookLog) - 1);
+}
+
+static int commits = 0, rollbacks = 0, refuseCommit = 0;
+static int onCommit(void* arg)
+{
+    (void)arg;
+    ++commits;
+    return refuseCommit;
+}
+static void onRollback(void* arg)
+{
+    (void)arg;
+    ++rollbacks;
+}
+
+static void hooks(sqlite3* db)
+{
+    static int a = 1, b = 2;
+    CHECK(ok(db, "CREATE TABLE h (id INTEGER PRIMARY KEY, v)"));
+    CHECK(sqlite3_update_hook(db, onUpdate, &a) == NULL);
+    CHECK(ok(db, "INSERT INTO h VALUES (5, 'a'), (6, 'b'); UPDATE h SET v = 'c' WHERE id = 6; DELETE FROM h WHERE id = 5"));
+    CHECK_STR(hookLog, "Imain.h:5 Imain.h:6 Umain.h:6 Dmain.h:5 ");
+    CHECK(sqlite3_update_hook(db, NULL, &b) == &a);
+    CHECK(sqlite3_update_hook(db, NULL, NULL) == &b);
+    CHECK(ok(db, "INSERT INTO h VALUES (9, 'z')"));
+    CHECK_STR(hookLog, "Imain.h:5 Imain.h:6 Umain.h:6 Dmain.h:5 ");
+
+    CHECK(sqlite3_commit_hook(db, onCommit, &a) == NULL);
+    CHECK(sqlite3_rollback_hook(db, onRollback, &b) == NULL);
+    CHECK(ok(db, "INSERT INTO h VALUES (10, 'x')"));
+    CHECK_INT(commits, 1);
+    CHECK_INT(rollbacks, 0);
+    CHECK(ok(db, "BEGIN; INSERT INTO h VALUES (11, 'y'); ROLLBACK"));
+    CHECK_INT(commits, 1);
+    CHECK_INT(rollbacks, 1);
+    refuseCommit = 1;
+    sqlite3_extended_result_codes(db, 1);
+    CHECK_INT(sqlite3_exec(db, "INSERT INTO h VALUES (12, 'w')", NULL, NULL, NULL), SQLITE_CONSTRAINT_COMMITHOOK);
+    sqlite3_extended_result_codes(db, 0);
+    refuseCommit = 0;
+    CHECK_INT(commits, 2);
+    CHECK_INT(rollbacks, 2);
+    CHECK_INT(one(db, "SELECT count(*) FROM h"), 3);
+    CHECK(sqlite3_commit_hook(db, NULL, NULL) == &a);
+    CHECK(sqlite3_rollback_hook(db, NULL, NULL) == &b);
+    CHECK(ok(db, "DROP TABLE h"));
+}
+
+static int traced[4];
+static char tracedSql[128];
+static int onTrace(unsigned kind, void* arg, void* p, void* x)
+{
+    (void)arg;
+    if (kind == SQLITE_TRACE_STMT) {
+        ++traced[0];
+        snprintf(tracedSql, sizeof tracedSql, "%s", sqlite3_sql((sqlite3_stmt*)p));
+        (void)x;
+    } else if (kind == SQLITE_TRACE_PROFILE) {
+        ++traced[1];
+        if (*(sqlite3_int64*)x < 0)
+            traced[1] = -100;
+    } else if (kind == SQLITE_TRACE_ROW) {
+        ++traced[2];
+    } else if (kind == SQLITE_TRACE_CLOSE) {
+        ++traced[3];
+    }
+    return 0;
+}
+
+static void tracing(sqlite3* db)
+{
+    sqlite3_stmt* s = NULL;
+    char* text;
+    CHECK_INT(sqlite3_trace_v2(db, SQLITE_TRACE_STMT | SQLITE_TRACE_PROFILE | SQLITE_TRACE_ROW, onTrace, NULL), SQLITE_OK);
+    CHECK_INT(sqlite3_prepare_v2(db, "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3", -1, &s, NULL), SQLITE_OK);
+    CHECK_INT(traced[0], 0);
+    while (sqlite3_step(s) == SQLITE_ROW) {
+    }
+    sqlite3_reset(s);
+    CHECK_INT(traced[0], 1);
+    CHECK_INT(traced[1], 1);
+    CHECK_INT(traced[2], 3);
+    CHECK_STR(tracedSql, "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3");
+    sqlite3_finalize(s);
+    CHECK_INT(sqlite3_trace_v2(db, 0, NULL, NULL), SQLITE_OK);
+    CHECK_INT(one(db, "SELECT 1"), 1);
+    CHECK_INT(traced[0], 1);
+
+    CHECK_INT(sqlite3_prepare_v2(db, "SELECT ?, ?2, :name, '?' /* ? */, ?, ?5 -- ?", -1, &s, NULL), SQLITE_OK);
+    sqlite3_bind_int(s, 1, 7);
+    sqlite3_bind_text(s, 2, "it's", -1, SQLITE_STATIC);
+    sqlite3_bind_blob(s, 4, "\1\253", 2, SQLITE_STATIC);
+    sqlite3_bind_double(s, 5, 2.5);
+    text = sqlite3_expanded_sql(s);
+    CHECK_STR(text, "SELECT 7, 'it''s', NULL, '?' /* ? */, x'01ab', 2.5 -- ?");
+    sqlite3_free(text);
+    sqlite3_finalize(s);
+}
+
+static void utf16(sqlite3* db)
+{
+    /* "SELECT ?, 'é€𝄞' AS n; SELECT 2" in the machine's order. */
+    static const unsigned short sql[] = {'S', 'E', 'L', 'E', 'C', 'T', ' ', '?', ',', ' ', '\'', 0xe9, 0x20ac, 0xd834, 0xdd1e,
+                                         '\'', ' ', 'A', 'S', ' ', 'n', ';', ' ', 'S', 'E', 'L', 'E', 'C', 'T', ' ', '2', 0};
+    static const unsigned short bound[] = {0x4f60, 0x597d, 0};
+    static const unsigned short bad[] = {'S', 'E', 'L', 'E', 'C', 'T', ' ', 'F', 'R', 'O', 'M', 0};
+    sqlite3_stmt* s = NULL;
+    const void* tail = NULL;
+    const unsigned short* t;
+    CHECK_INT(sqlite3_prepare16_v2(db, sql, -1, &s, &tail), SQLITE_OK);
+    CHECK(tail == (const void*)(sql + 22));
+    CHECK_INT(sqlite3_bind_text16(s, 1, bound, -1, SQLITE_STATIC), SQLITE_OK);
+    CHECK_INT(sqlite3_step(s), SQLITE_ROW);
+    CHECK_STR(sqlite3_column_text(s, 0), "\xe4\xbd\xa0\xe5\xa5\xbd");
+    CHECK_INT(sqlite3_column_bytes(s, 0), 6);
+    t = (const unsigned short*)sqlite3_column_text16(s, 0);
+    CHECK(t && t[0] == 0x4f60 && t[1] == 0x597d && t[2] == 0);
+    CHECK_INT(sqlite3_column_bytes16(s, 0), 4);
+    t = (const unsigned short*)sqlite3_column_text16(s, 1);
+    CHECK(t && t[0] == 0xe9 && t[1] == 0x20ac && t[2] == 0xd834 && t[3] == 0xdd1e && t[4] == 0);
+    CHECK_INT(sqlite3_column_bytes16(s, 1), 8);
+    CHECK_STR(sqlite3_column_text(s, 1), "\xc3\xa9\xe2\x82\xac\xf0\x9d\x84\x9e");
+    t = (const unsigned short*)sqlite3_column_name16(s, 1);
+    CHECK(t && t[0] == 'n' && t[1] == 0);
+    sqlite3_finalize(s);
+    CHECK(sqlite3_prepare16_v2(db, bad, -1, &s, NULL) != SQLITE_OK);
+    t = (const unsigned short*)sqlite3_errmsg16(db);
+    CHECK(t && t[0] != 0);
+    CHECK_INT(sqlite3_complete16(sql), 0);
+}
+
+static void blobs(sqlite3* db)
+{
+    sqlite3_blob* b = NULL;
+    char buffer[8];
+    CHECK(ok(db, "CREATE TABLE bl (id INTEGER PRIMARY KEY, data); INSERT INTO bl VALUES (1, x'0001020304050607'), "
+                 "(2, 'abcdef'), (3, 42), (4, zeroblob(3))"));
+    CHECK_INT(sqlite3_blob_open(db, "main", "bl", "data", 1, 1, &b), SQLITE_OK);
+    CHECK_INT(sqlite3_blob_bytes(b), 8);
+    CHECK_INT(sqlite3_blob_read(b, buffer, 3, 2), SQLITE_OK);
+    CHECK(memcmp(buffer, "\2\3\4", 3) == 0);
+    CHECK_INT(sqlite3_blob_read(b, buffer, 3, 6), SQLITE_ERROR);
+    CHECK_INT(sqlite3_blob_write(b, "\xff\xfe", 2, 6), SQLITE_OK);
+    CHECK_INT(sqlite3_blob_write(b, "\xff\xfe", 2, 7), SQLITE_ERROR);
+    CHECK_STR(str(db, "SELECT hex(data) FROM bl WHERE id = 1"), "000102030405FFFE;");
+    CHECK_INT(sqlite3_blob_reopen(b, 2), SQLITE_OK);
+    CHECK_INT(sqlite3_blob_bytes(b), 6);
+    CHECK_INT(sqlite3_blob_write(b, "XY", 2, 0), SQLITE_OK);
+    CHECK_STR(str(db, "SELECT data || typeof(data) FROM bl WHERE id = 2"), "XYcdeftext;");
+    CHECK(sqlite3_blob_reopen(b, 3) != SQLITE_OK);
+    CHECK_INT(sqlite3_blob_read(b, buffer, 1, 0), SQLITE_ABORT);
+    CHECK_INT(sqlite3_blob_close(b), SQLITE_OK);
+    CHECK_INT(sqlite3_blob_open(db, "main", "bl", "data", 4, 0, &b), SQLITE_OK);
+    CHECK_INT(sqlite3_blob_write(b, "x", 1, 0), SQLITE_READONLY);
+    sqlite3_blob_close(b);
+    CHECK(sqlite3_blob_open(db, "main", "bl", "data", 99, 0, &b) != SQLITE_OK);
+    CHECK(b == NULL);
+    CHECK(sqlite3_blob_open(db, "main", "bl", "nothing", 1, 0, &b) != SQLITE_OK);
+    CHECK(ok(db, "DROP TABLE bl"));
+}
+
+static void backups(void)
+{
+    sqlite3* from = NULL;
+    sqlite3* to = NULL;
+    sqlite3_backup* b;
+    CHECK_INT(sqlite3_open(":memory:", &from), SQLITE_OK);
+    CHECK_INT(sqlite3_open(":memory:", &to), SQLITE_OK);
+    CHECK(ok(from, "CREATE TABLE p (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, n AS (length(name)));"
+                   "CREATE TABLE q (a, b); CREATE INDEX qa ON q(a); CREATE TABLE w (k TEXT PRIMARY KEY, v) WITHOUT ROWID;"
+                   "CREATE VIEW pv AS SELECT name FROM p; CREATE TRIGGER tq AFTER INSERT ON q BEGIN "
+                   "INSERT INTO p(name) VALUES (new.a); END;"
+                   "INSERT INTO p(name) VALUES ('one'), ('two'); INSERT INTO q VALUES ('three', x'00'), ('four', 1.5);"
+                   "DELETE FROM q WHERE a = 'three'; INSERT INTO q VALUES ('five', NULL);"
+                   "INSERT INTO w VALUES ('k1', 1), ('k2', 2); DELETE FROM p WHERE id = 5; PRAGMA user_version = 7"));
+    CHECK(ok(to, "CREATE TABLE old (x); INSERT INTO old VALUES (1); CREATE TABLE q (z)"));
+    b = sqlite3_backup_init(to, "main", from, "main");
+    CHECK(b != NULL);
+    if (b) {
+        CHECK_INT(sqlite3_backup_step(b, -1), SQLITE_DONE);
+        CHECK_INT(sqlite3_backup_remaining(b), 0);
+        CHECK_INT(sqlite3_backup_finish(b), SQLITE_OK);
+    }
+    CHECK_STR(str(to, "SELECT name || n FROM p ORDER BY id"), "one3;two3;three5;four4;");
+    CHECK_STR(str(to, "SELECT rowid || a FROM q ORDER BY rowid"), "2four;3five;");
+    CHECK_STR(str(to, "SELECT k || v FROM w ORDER BY k"), "k11;k22;");
+    CHECK_INT(one(to, "SELECT count(*) FROM pv"), 4);
+    CHECK_INT(one(to, "SELECT count(*) FROM sqlite_schema WHERE name = 'old'"), 0);
+    CHECK_INT(one(to, "PRAGMA user_version"), 7);
+    CHECK(ok(to, "INSERT INTO q VALUES ('six', 0)"));
+    CHECK_STR(str(to, "SELECT id || name FROM p ORDER BY id DESC LIMIT 1"), "6six;");
+    CHECK(sqlite3_backup_init(to, "main", to, "main") == NULL);
+    sqlite3_close(from);
+    sqlite3_close(to);
+}
+
+static int busyCalls = 0;
+static int onBusy(void* arg, int count)
+{
+    (void)arg;
+    ++busyCalls;
+    return count < 2;
+}
+
+static void rest(sqlite3* db, const char* dir)
+{
+    char path[1024];
+    sqlite3* a = NULL;
+    sqlite3* b = NULL;
+    const char* type = NULL;
+    const char* coll = NULL;
+    int notNull = -1, key = -1, autoinc = -1, on = -1;
+    CHECK_INT(sqlite3_limit(db, SQLITE_LIMIT_FUNCTION_ARG, -1), 127);
+    CHECK_INT(sqlite3_limit(db, SQLITE_LIMIT_COLUMN, 100), 2000);
+    CHECK_INT(sqlite3_limit(db, SQLITE_LIMIT_COLUMN, 2000), 100);
+    CHECK_INT(sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_FKEY, 1, &on), SQLITE_OK);
+    CHECK_INT(on, 1);
+    CHECK_INT(one(db, "PRAGMA foreign_keys"), 1);
+    CHECK_INT(sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_FKEY, 0, NULL), SQLITE_OK);
+    CHECK_INT(sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_FKEY, -1, &on), SQLITE_OK);
+    CHECK_INT(on, 0);
+    CHECK(ok(db, "CREATE TABLE m (id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(20) NOT NULL COLLATE NOCASE, x)"));
+    CHECK_INT(sqlite3_table_column_metadata(db, NULL, "m", "name", &type, &coll, &notNull, &key, &autoinc), SQLITE_OK);
+    CHECK_STR(type, "VARCHAR(20)");
+    CHECK_STR(coll, "NOCASE");
+    CHECK_INT(notNull, 1);
+    CHECK_INT(key, 0);
+    CHECK_INT(autoinc, 0);
+    CHECK_INT(sqlite3_table_column_metadata(db, "main", "m", "id", &type, &coll, &notNull, &key, &autoinc), SQLITE_OK);
+    CHECK_STR(type, "INTEGER");
+    CHECK_STR(coll, "BINARY");
+    CHECK_INT(key, 1);
+    CHECK_INT(autoinc, 1);
+    CHECK_INT(sqlite3_table_column_metadata(db, NULL, "m", "nothing", NULL, NULL, NULL, NULL, NULL), SQLITE_ERROR);
+    CHECK_INT(sqlite3_table_column_metadata(db, NULL, "nothing", NULL, NULL, NULL, NULL, NULL, NULL), SQLITE_ERROR);
+    CHECK_INT(sqlite3_table_column_metadata(db, NULL, "m", NULL, NULL, NULL, NULL, NULL, NULL), SQLITE_OK);
+    CHECK_INT(sqlite3_txn_state(db, NULL), SQLITE_TXN_NONE);
+    CHECK(ok(db, "BEGIN; INSERT INTO m(name) VALUES ('a')"));
+    CHECK_INT(sqlite3_txn_state(db, "main"), SQLITE_TXN_WRITE);
+    CHECK(ok(db, "COMMIT; DROP TABLE m"));
+    CHECK_INT(sqlite3_stricmp("Hello", "hELLO"), 0);
+    CHECK(sqlite3_stricmp("a", "b") < 0);
+    CHECK_INT(sqlite3_strnicmp("HELLO there", "hello WORLD", 5), 0);
+    CHECK_INT(sqlite3_error_offset(db), -1);
+
+    /* The busy handler: a second connection writes while the first holds the writer. */
+    snprintf(path, sizeof path, "%s/busy.db", dir);
+    remove(path);
+    CHECK_INT(sqlite3_open(path, &a), SQLITE_OK);
+    CHECK_INT(sqlite3_open(path, &b), SQLITE_OK);
+    CHECK(ok(a, "CREATE TABLE t (x)"));
+    CHECK(ok(a, "BEGIN IMMEDIATE; INSERT INTO t VALUES (1)"));
+    CHECK_INT(sqlite3_busy_handler(b, onBusy, NULL), SQLITE_OK);
+    CHECK_INT(sqlite3_exec(b, "INSERT INTO t VALUES (2)", NULL, NULL, NULL), SQLITE_BUSY);
+    CHECK_INT(busyCalls, 3);
+    CHECK(ok(a, "COMMIT"));
+    CHECK(ok(b, "INSERT INTO t VALUES (2)"));
+    CHECK_INT(one(a, "SELECT count(*) FROM t"), 2);
+    sqlite3_close(a);
+    CHECK(ok(b, "INSERT INTO t VALUES (3)"));
+    CHECK_INT(one(b, "SELECT count(*) FROM t"), 3);
+    sqlite3_close(b);
+}
+
+static void extensions(const char* dir)
+{
+    sqlite3* db = NULL;
+    static int bias = 0;
+    CHECK_INT(sqlite3_open(":memory:", &db), SQLITE_OK);
+    functions(db);
+    collations(db);
+    hooks(db);
+    tracing(db);
+    utf16(db);
+    blobs(db);
+    rest(db, dir);
+    /* Closing the connection runs the destructors of its functions and collations, and the close trace. */
+    destroyed = 0;
+    CHECK_INT(sqlite3_create_function_v2(db, "last", 0, SQLITE_UTF8, &bias, twice, NULL, NULL, countDestroy), SQLITE_OK);
+    CHECK_INT(sqlite3_create_collation_v2(db, "lastc", SQLITE_UTF8, &bias, byLength, countDestroy), SQLITE_OK);
+    CHECK_INT(sqlite3_trace_v2(db, SQLITE_TRACE_CLOSE, onTrace, NULL), SQLITE_OK);
+    CHECK_INT(sqlite3_close(db), SQLITE_OK);
+    CHECK_INT(destroyed, 3); /* these two and the function twice */
+    CHECK_INT(traced[3], 1);
+    backups();
+}
+
 int main(int argc, char** argv)
 {
     library();
     text();
     handles(argc > 1 ? argv[1] : ".");
     repeated();
+    extensions(argc > 1 ? argv[1] : ".");
     printf("%s: %d checks, %d failed\n", sqlite3_sourceid(), checks, failures);
     return failures ? 1 : 0;
 }

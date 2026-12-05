@@ -47,6 +47,7 @@ struct Program
     /// Schema snapshots the plan depends on, by store index.
     std::vector<std::shared_ptr<const Schema>> schemas;
     std::vector<std::uint64_t> schemaStamps;  ///< their stamps when planned
+    std::uint64_t functionStamp = 0;          ///< ConnectionState::functionStamp when planned
     std::unique_ptr<SelectPlan> select;  ///< SELECT statements
     std::unique_ptr<ExecPlan> exec;      ///< everything but SELECT
     bool active = false;                 ///< currently running (re-entrancy guard)

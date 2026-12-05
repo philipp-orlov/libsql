@@ -840,7 +840,7 @@ void initGroup(CorePlan& p, Group& g)
         if (a.state)
             a.state->reset();
         else
-            a.state = p.aggs[i].def->aggregate();
+            a.state = makeAggregate(*p.aggs[i].def);
         if (p.aggs[i].call->distinct) {
             if (a.distinct) {
                 a.distinct->releaseAbove(std::size_t(64) << 10);
@@ -1211,7 +1211,7 @@ private:
     {
         Expr& call = *info.call;
         if (!state_ || stateFor_ != info.def) {
-            state_ = info.def->aggregate();
+            state_ = makeAggregate(*info.def);
             stateFor_ = info.def;
         }
         state_->reset();

@@ -117,6 +117,12 @@ void appendBytes(std::string& out, const char* data, std::size_t size)
 
 void appendText(std::string& out, std::string_view s, Collation c)
 {
+    if (isCustom(c)) {
+        thread_local std::string label;
+        customKey(label, s, c);
+        appendBytes(out, label.data(), label.size());
+        return;
+    }
     switch (c) {
         case Collation::Binary: appendBytes(out, s.data(), s.size()); return;
         case Collation::RTrim:

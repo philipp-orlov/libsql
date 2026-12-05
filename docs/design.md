@@ -322,6 +322,29 @@ comparison uses one of three collations:
 - `NOCASE`, ASCII-only folding;
 - `RTRIM`, ignoring trailing spaces.
 
+A caller adds collations with `Database::createCollation` (`collation.cpp`). The `Collation`
+value of such a collation is 3 or more. A name keeps its value for the life of the process, so
+schemas and plans hold the number, and the registrations belong to the process.
+
+The engine sorts, groups and joins on keys that compare as bytes (§6), and a caller's collation
+is only a comparison function. Each such collation therefore keeps the texts it has seen in a
+map ordered by its own comparison, and gives each text a label: a byte string whose order among
+the labels is the order of the texts. `appendKey` writes the label in place of the text.
+
+- A label never changes. A new label always fits between its neighbors: texts that arrive in
+  order take 8-byte labels a fixed stride apart, and a text between two others takes the middle,
+  with one more byte when the gap is used up.
+- Texts that compare equal share a label, so `GROUP BY`, `DISTINCT` and hash joins work.
+- Labels live as long as the registration and are not stored. `buildTable`, `implicitIndexes`
+  and `buildIndex` refuse a caller's collation in a primary key, a UNIQUE constraint or an index.
+- The map holds each distinct text until the collation is replaced or removed. This is the
+  memory cost of the design.
+- While a schema loads, a name that nobody registered takes a value and compares as bytes
+  (`SchemaLoad`). The planner refuses a column with such a collation ("no such collation
+  sequence"), so the open succeeds and the caller can register the collation after it.
+- A replaced collation is freed when no comparison runs: a counter of running comparisons is
+  read after the slot stopped pointing at the old one.
+
 ### 4.1 Affinity
 
 `Affinity` is internal and follows SQLite's five-affinity model:
@@ -413,7 +436,17 @@ function pointer; it does not look names up at runtime. Flags include:
 - `kDeterministic`, required in generated columns, indexes and checks;
 - `kInvertible`, allowing aggregate window frames to slide with `inverse`;
 - `kNeedsCollation`, so the caller sets `FuncContext::collation`;
-- `kSubtypeAware`, for JSON subtype propagation.
+- `kSubtypeAware`, for JSON subtype propagation;
+- `kNoWindow`, for a caller's aggregate that gives its result once.
+
+A caller adds functions to a connection with `Database::createFunction` and `createAggregate`
+(`func_user.cpp`). `ConnectionState::functions` holds them as `UserFunctionDef`. The planner
+asks `findFunction`: a caller's function with exactly the argument count, then a built-in with
+exactly that count, then a caller's function for any count, then a built-in. An entry stays in
+memory for the life of the connection, because plans point at it; a removed entry loses its
+callable. Each change raises `ConnectionState::functionStamp`, and `planCurrent` plans a
+program again when its stamp differs. The parser accepts a call when a built-in or any
+connection's function has the name; the planner then checks this connection.
 
 `FuncContext` also stores:
 

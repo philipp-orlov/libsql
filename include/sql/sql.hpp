@@ -57,7 +57,7 @@ struct ColumnInfo
     Type type = Type::Null;
     std::string declaredType;  ///< as written in CREATE TABLE
     std::string affinity;      ///< INTEGER, REAL, NUMERIC, TEXT or BLOB
-    std::string collation;     ///< BINARY, NOCASE or RTRIM
+    std::string collation;     ///< BINARY, NOCASE, RTRIM or a collation of the caller's
     bool primaryKey = false;
     bool notNull = false;
     bool unique = false;
@@ -651,6 +651,57 @@ enum class MemoryProfile : std::uint8_t
     Throughput,  ///< one busy database that may use memory freely
 };
 
+// --------------------------------------- functions, collations and hooks ----
+
+/// A scalar SQL function of the caller's. It reads `count` arguments and writes `result`, which is NULL on
+/// entry. The arguments live for the call only. Throw sql::Error to fail the statement.
+using ScalarFunction = std::function<void(const Value* const* args, int count, Value& result)>;
+
+/// One run of an aggregate function of the caller's over one group of rows.
+class Aggregate
+{
+public:
+    virtual ~Aggregate() = default;
+    /// One row of the group.
+    virtual void step(const Value* const* args, int count) = 0;
+    /// The result for the rows seen; `result` is NULL on entry. A group with no rows gets this call with no step
+    /// before it. With FunctionOptions::window the call can come more than once.
+    virtual void result(Value& result) = 0;
+    /// Takes back a step made earlier with the same arguments. Called only with FunctionOptions::window, as a
+    /// window frame moves past a row.
+    virtual void inverse(const Value* const* args, int count)
+    {
+        (void)args;
+        (void)count;
+    }
+};
+
+/// Makes the state for one group.
+using AggregateFactory = std::function<std::unique_ptr<Aggregate>()>;
+
+struct FunctionOptions
+{
+    /// The same arguments always give the same result. Only such a function may appear in an index, a CHECK
+    /// constraint or a generated column.
+    bool deterministic = false;
+    /// The aggregate also works with OVER: result() can run more than once and inverse() is implemented.
+    bool window = false;
+};
+
+/// Negative, zero or positive as `a` sorts before, with or after `b`. It must be a total order, and the same one
+/// on every call.
+using CollationFunction = std::function<int(std::string_view a, std::string_view b)>;
+
+enum class RowChange
+{
+    Insert = 0,
+    Update,
+    Delete,
+};
+
+/// Called after each row a statement writes to a rowid table. It must not use the database.
+using UpdateHook = std::function<void(RowChange change, std::string_view schema, std::string_view table, std::int64_t rowid)>;
+
 /// The database: one libnosql store holding the catalog, the table data and
 /// the indexes.
 class Database
@@ -968,6 +1019,32 @@ public:
     /// Asks the statement running on this handle (from another thread) to stop
     /// with ErrorCode::Interrupted at its next row.
     void interrupt();
+
+    /// Adds the SQL function `name` to this handle, for `argCount` arguments (-1: any number, at most 127). It
+    /// takes the place of a built-in or an earlier function with the same name and argument count. Statements
+    /// prepared before see it at their next run. Handles from openReader() and openHandle() have their own
+    /// functions. Fails with ErrorCode::Busy while a statement of this handle runs.
+    void createFunction(std::string_view name, int argCount, ScalarFunction fn, FunctionOptions options = {});
+    /// The same for an aggregate function: `make` gives the state for one group.
+    void createAggregate(std::string_view name, int argCount, AggregateFactory make, FunctionOptions options = {});
+    /// Removes a function made by createFunction() or createAggregate(); false if there is none.
+    bool removeFunction(std::string_view name, int argCount);
+
+    /// Adds the collation `name`, or replaces it, for every connection of this process: `COLLATE name` then works
+    /// in comparisons, ORDER BY, GROUP BY, DISTINCT, joins and column definitions. It cannot order a PRIMARY KEY,
+    /// a UNIQUE constraint or an index, because stored keys must mean the same in every process. A collation
+    /// remembers each distinct text it grouped or sorted until it is replaced or removed. Safe from any thread.
+    static void createCollation(std::string_view name, CollationFunction compare);
+    /// Removes a collation made by createCollation(); false if there is none.
+    static bool removeCollation(std::string_view name);
+
+    /// Sets (or, with an empty function, clears) the function called after each row this handle writes.
+    void setUpdateHook(UpdateHook hook);
+    /// Sets the function called before a write transaction of this handle commits. When it returns false the
+    /// transaction rolls back and the commit fails with ErrorCode::ConstraintViolation.
+    void setCommitHook(std::function<bool()> hook);
+    /// Sets the function called after a write transaction of this handle rolled back.
+    void setRollbackHook(std::function<void()> hook);
 
     std::vector<std::string> tables() const;
     TableInfo table(std::string_view name) const;

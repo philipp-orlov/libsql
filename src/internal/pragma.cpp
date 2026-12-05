@@ -509,8 +509,11 @@ PragmaResult runPragma(Session& s, const std::string& schema, const std::string&
     if (name == "collation_list") {
         r.columns = pragmaColumns(name);
         const char* names[] = {"RTRIM", "NOCASE", "BINARY"};
+        std::int64_t seq = 0;
+        for (const std::string& custom : customCollationNames())
+            r.rows.push_back({Value(seq++), Value(custom)});
         for (std::int64_t i = 0; i < 3; ++i)
-            r.rows.push_back({Value(i), Value(names[i])});
+            r.rows.push_back({Value(seq++), Value(names[i])});
         return r;
     }
     if (name == "pragma_list") {
@@ -529,6 +532,13 @@ PragmaResult runPragma(Session& s, const std::string& schema, const std::string&
     }
     if (name == "function_list") {
         r.columns = pragmaColumns(name);
+        if (s.conn) {
+            for (const auto& f : s.conn->functions)
+                if (f->user)
+                    r.rows.push_back({Value(f->name), Value(std::int64_t(0)), Value(!f->aggregate ? "s" : (f->flags & kNoWindow) ? "a" : "w"),
+                                      Value("utf8"), Value(std::int64_t(f->maxArgs)),
+                                      Value(std::int64_t((f->flags & kDeterministic) ? 0x800 : 0))});
+        }
         for (const FunctionDef& f : FunctionRegistry::builtins().all())
             r.rows.push_back({Value(f.name), Value(std::int64_t(1)), Value(f.aggregate ? "a" : "s"),
                               Value("utf8"), Value(std::int64_t(f.maxArgs < 0 ? -1 : f.maxArgs)),

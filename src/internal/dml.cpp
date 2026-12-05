@@ -1246,6 +1246,8 @@ bool Writer::insert(TablePlan& tp, Ctx& c, Conflict mode, std::vector<UpsertPlan
             c.slots[tp.oldBase + i].setNull();
         fire(tp, c, TriggerTime::After, TriggerEvent::Insert, nullptr);
     }
+    if (c.session->conn && c.session->conn->updateHook && t.hasRowid())
+        c.session->conn->updateHook(0, c.session->stores[tp.store].name, t.name, rowid);
     return true;
 }
 
@@ -1359,6 +1361,8 @@ bool Writer::update(TablePlan& tp, Ctx& c, Conflict mode, const std::string& old
                 counter -= countChildren(fc, c, tp.newBase, tp);
         }
     }
+    if (c.session->conn && c.session->conn->updateHook && t.hasRowid())
+        c.session->conn->updateHook(1, c.session->stores[tp.store].name, t.name, row[rs].integer());
     if (fireTriggers && !tp.triggers.empty())
         fire(tp, c, TriggerTime::After, TriggerEvent::Update, changed);
     return true;
@@ -1397,6 +1401,9 @@ bool Writer::remove(TablePlan& tp, Ctx& c, const std::string& key, bool fireTrig
     cat.rows(t).erase(sliceOf(key));
     if (t.hasRowid())
         cat.rowidRemoved(t, c.slots[tp.oldBase + t.columns.size()].integer());
+    if (c.session->conn && c.session->conn->updateHook && t.hasRowid())
+        c.session->conn->updateHook(2, c.session->stores[tp.store].name, t.name,
+                                    c.slots[tp.oldBase + t.columns.size()].integer());
     if (fkEnabled(c))
         fkParentActions(tp, c, true, nullptr);
     if (fkEnabled(c))

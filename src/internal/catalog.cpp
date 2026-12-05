@@ -113,6 +113,7 @@ std::shared_ptr<const Schema> loadSchema(nosql::Txn& txn)
     auto s = std::make_shared<Schema>();
     if (!txn.hasDb(nosql::Slice(kMetaDb)))
         return s;
+    const SchemaLoad loading;  // a collation the caller has not registered yet does not stop the open
     nosql::Db db = txn.db(nosql::Slice(kMetaDb));
     // libsql 0.1 kept 't', 'i' and 'r' records here; this format never does.
     for (const char legacy : {'t', 'i', 'r'}) {

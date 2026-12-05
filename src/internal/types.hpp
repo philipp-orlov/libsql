@@ -11,9 +11,11 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "sql/value.hpp"
 
@@ -55,8 +57,39 @@ enum class Collation : std::uint8_t
     RTrim,
 };
 
-std::optional<Collation> collationOfName(std::string_view name) noexcept;
+/// A built-in collation, or a registered one of the caller's (see below).
+std::optional<Collation> collationOfName(std::string_view name);
 const char* toString(Collation) noexcept;
+
+// Collations of the caller's (collation.cpp) take the values from 3. A name keeps its value for the life of the
+// process, and the registrations are the process's: every connection sees them.
+
+inline bool isCustom(Collation c) noexcept { return std::uint8_t(c) >= 3; }
+
+/// Negative, zero or positive as `a` sorts before, with or after `b`. It must be a total order that does not change.
+using CollationFn = std::function<int(std::string_view a, std::string_view b)>;
+
+/// Adds a collation or replaces the one of this name. The built-in names cannot be replaced.
+void registerCollation(std::string_view name, CollationFn fn);
+bool unregisterCollation(std::string_view name) noexcept;
+std::optional<Collation> customCollationOfName(std::string_view name);
+/// False for a name a schema uses and nobody registered (yet): it compares as bytes.
+bool collationLive(Collation c) noexcept;
+const char* customCollationName(Collation c) noexcept;
+std::vector<std::string> customCollationNames();
+int customCompare(std::string_view a, std::string_view b, Collation c) noexcept;
+/// Writes to `out` bytes that order as `s` does under `c`. They are good while the collation stays registered.
+void customKey(std::string& out, std::string_view s, Collation c);
+
+/// While one is alive on this thread, collationOfName() keeps a name nobody registered instead of refusing it: a
+/// store whose schema uses a collation must open before the caller can register it.
+struct SchemaLoad
+{
+    SchemaLoad() noexcept;
+    ~SchemaLoad();
+    SchemaLoad(const SchemaLoad&) = delete;
+    SchemaLoad& operator=(const SchemaLoad&) = delete;
+};
 
 // ------------------------------------------------------------- numbers ---
 

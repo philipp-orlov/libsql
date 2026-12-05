@@ -3,7 +3,7 @@ target_link_libraries(sql_testmain PUBLIC sql)
 target_include_directories(sql_testmain PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 
-foreach(name types ddl dml query join index group prepare consume handles blobs composite json limits locale reader soak sqlite alloc_budget storage)
+foreach(name types ddl dml query join index group prepare consume handles blobs composite json limits locale reader soak sqlite alloc_budget storage extend)
     add_executable(test_${name} test_${name}.cpp)
     target_link_libraries(test_${name} PRIVATE sql_testmain)
     add_test(NAME ${name} COMMAND test_${name})

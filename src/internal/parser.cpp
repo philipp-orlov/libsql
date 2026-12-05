@@ -138,9 +138,9 @@ std::string Expr::describe() const
 
 namespace {
 
-
-/// Names a call may use: the registry's, the window functions', and the
-/// functions REGEXP/MATCH stand for (which fail later unless provided).
+/// Names a call may use: the registry's, the window functions', the functions REGEXP/MATCH stand for (which fail
+/// later unless provided), and the names of the caller's functions on any connection (the planner then looks at
+/// this connection's).
 bool knownFunction(std::string_view name)
 {
     static const char* kWindow[] = {"row_number", "rank", "dense_rank", "percent_rank", "cume_dist",
@@ -149,7 +149,7 @@ bool knownFunction(std::string_view name)
         if (equalsNoCase(name, w))
             return true;
     }
-    return FunctionRegistry::builtins().hasName(name);
+    return FunctionRegistry::builtins().hasName(name) || userFunctionName(name);
 }
 
 constexpr std::size_t kMaxNesting = 200;
