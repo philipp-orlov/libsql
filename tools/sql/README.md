@@ -32,6 +32,8 @@ The top bar shows which database the page edits and whether it is read-write or 
 | `--host ADDR` | Address to bind to. The default is `127.0.0.1`. |
 | `--public DIR` | Serve `index.html` and the other files of DIR instead of the page built into the binary. |
 | `--readonly` | Open the database read-only. The front end turns editing off. |
+| `--import FILE` | Load the SQLite 3 database FILE into the database, before any `-c` or `-f`. See [SQLite files](#sqlite-files). |
+| `--export FILE` | Write the database as the SQLite 3 database FILE, after any `-c` or `-f`. FILE must not exist. |
 | `--token T` | With `--listen`: the database needs T. With a `ws://` URL: the token to present. |
 | `--auth VALUE` | With a `ws://` URL: sent as the `Authorization` header, e.g. `"Bearer abc"`. |
 | `--reports DIR` | With `--listen`: keep report definitions (one JSON file each) in DIR. The default is `<database file>.reports`. |
@@ -39,6 +41,66 @@ The top bar shows which database the page edits and whether it is read-write or 
 | `--tls-cert F`, `--tls-key F` | With `--listen`: serve https and wss on PORT with this certificate and key (PEM). Needs OpenSSL at build time. |
 | `--ca FILE` | With a `wss://` URL: trust the certificates in FILE instead of the system's. |
 | `--insecure` | With a `wss://` URL: accept any certificate. For tests only. |
+
+## SQLite files
+
+`--import` and `--export` read and write the database file format of SQLite 3. The tool does this itself: it
+has no SQLite in it.
+
+```
+sql catalog.db --import old.sqlite          # a new libsql database from a SQLite file
+sql catalog.db --export copy.sqlite         # a SQLite file from a libsql database
+sql catalog.db --import old.sqlite -c "SELECT count(*) FROM orders"
+```
+
+With one of the two options and no `-c`, `-f` or `-i`, the tool does the work and stops. The exit status is 2
+when the import or the export fails. A warning on stderr names each object that was skipped.
+
+### Import
+
+The import makes each table from its `CREATE TABLE` statement and loads its rows. Then it makes the indexes, the
+views and the triggers, so no trigger fires during the load. Rows keep their rowids. The AUTOINCREMENT counters
+(`sqlite_sequence`), `user_version` and `application_id` come along.
+
+- The file must be in file format 3.x: any page size, UTF-8 or UTF-16 text, schema formats 1 to 4.
+- **WAL and journal:** The import reads the database file only. When a `-wal` file with changes or a
+  `-journal` file of an open or interrupted transaction is beside the file, the import stops. Checkpoint or
+  close the database with SQLite first.
+- The import adds to the database. A table of the file whose name the database has already stops the import.
+- The import loads 10000 rows, or 32 MiB of text and blobs, in one transaction. An import that fails keeps the tables and rows loaded so far:
+  import into a new database, and delete it after a failure.
+- A damaged file gives an error message. The import checks every page number, offset and length that it reads.
+- A table or a row that libsql refuses stops the import. The cause is usually one of the differences listed in
+  [Where it differs from SQLite](../../README.md#where-it-differs-from-sqlite): a string in double quotes in
+  the `CREATE TABLE` statement, or a NULL in a primary key column.
+- These are skipped, each with a warning:
+  - virtual tables (FTS, R*Tree) and their shadow tables, which are the tables named `<virtual table>_<suffix>`;
+  - an index, view or trigger that libsql refuses. An index key in libsql has a size limit of about 1000 bytes.
+- `sqlite_stat1` and the other statistics tables are not loaded.
+- `PRAGMA foreign_keys` is off during the load, because a child row can come before its parent row.
+
+### Export
+
+The export writes a file with pages of 4096 bytes, UTF-8 text and schema format 4. `PRAGMA integrity_check` of
+SQLite reports `ok` for it. Each table and each index is a b-tree of its own, built from sorted rows. The
+indexes that SQLite makes for `UNIQUE` and `PRIMARY KEY` constraints (`sqlite_autoindex_<table>_<n>`) are there
+too. The file has no free pages.
+
+- The export does not overwrite: it stops when FILE exists. It writes `FILE.tmp` and renames it to FILE at the
+  end, so a failed export leaves no FILE.
+- The export writes the committed state of the database, from one snapshot.
+- **Memory:** The export sorts the entries of one index, or the rows of one WITHOUT ROWID table, in memory. It
+  needs memory for the largest of them. The rows of the other tables are not kept in memory.
+- A `DATETIME` value becomes text (`2024-01-02 03:04:05`), because SQLite has no such storage class.
+- The CREATE statements go into `sqlite_schema` as libsql holds them.
+- These are skipped, each with a warning, because SQLite would report the file as malformed:
+  - a `STRICT` table with a `DATETIME` column, and its indexes and triggers;
+  - a view or trigger that uses `FOR JSON`;
+  - an index with an expression or a `WHERE` condition on a table that holds `DATETIME` values (SQLite would
+    compute the expression from the text);
+  - a table whose columns are named `rowid`, `_rowid_` and `oid` all three.
+- Not checked by the export: a view, trigger, generated column or index expression that calls a function SQLite
+  does not have. SQLite reports that when it opens the file or uses the object.
 
 ## Reports
 
@@ -224,6 +286,11 @@ of the repository, so a build of the tool needs no Node.js.
 
 `ctest` (with `SQL_BUILD_TESTS=ON`) runs:
 
+- `sqlite_file` (with `SQL_BUILD_CONFORMANCE`, which builds the real SQLite 3.45.1): SQLite opens an exported
+  file, its `integrity_check` says `ok`, and every table and index gives the rows libsql has; an import of files
+  that SQLite wrote (page sizes 512 to 65536, UTF-16, reserved bytes, auto-vacuum, WAL mode, `ALTER TABLE ADD
+  COLUMN`) gives the rows SQLite reads; a file that was imported and exported again holds the same rows; and
+  truncated files, cycles of page pointers and random bytes give an error, not a crash.
 - `web_server`: the server on a loopback socket: the route, its token, origin and `Host` checks, read-only
   sessions, a moved route, the built-in page and `--public`, and that no JSON API answers.
 - `ui_reports_unit` (when Node.js and the UI's packages are there): the report engine without a browser: the font reader and subsetter, the PDF
@@ -242,6 +309,7 @@ of the repository, so a build of the tool needs no Node.js.
 
 ```
 src/sql_tool.cpp     command line
+src/sqlite_file.cpp  SQLite 3 database files: the reader and the writer behind --import and --export
 src/web_server.cpp   libhttp routes, the SQL socket on one worker, front end delivery, the report routes
 src/reports.cpp      the report files on disk
 include/             headers of the web part

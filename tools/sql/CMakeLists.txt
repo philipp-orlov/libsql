@@ -1,5 +1,6 @@
 # The sql command line tool and, with SQL_TOOL_WEB, its browser front end:
 #   src/sql_tool.cpp       the command line (prompt, -c, -f, --listen)
+#   src/sqlite_file.cpp    SQLite 3 database files, read and written without SQLite: --import and --export (library sqlitefile)
 #   src/web_server.cpp     the HTTP server behind --listen: the page, the SQL WebSocket route and the report files (library sqlweb)
 #   src/reports.cpp        the report definitions on disk (one JSON file each)
 #   fonts/                 the report font (Liberation Sans, SIL OFL), embedded for the designer and the PDF export
@@ -11,10 +12,30 @@ option(SQL_TOOL_WEB "Build the sql tool's web interface (--listen; needs libhttp
 set(SQL_HTTP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../deps/libhttp"
     CACHE PATH "Source directory of libhttp, when it is not already part of the build")
 
+add_library(sqlitefile STATIC src/sqlite_file.cpp)
+target_include_directories(sqlitefile PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
+target_link_libraries(sqlitefile PUBLIC sql)
+if(MSVC)
+    target_compile_options(sqlitefile PRIVATE /W4 /permissive-)
+else()
+    target_compile_options(sqlitefile PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 add_executable(sql_cli src/sql_tool.cpp)
-target_link_libraries(sql_cli PRIVATE sql)
+target_link_libraries(sql_cli PRIVATE sql sqlitefile)
 set_target_properties(sql_cli PROPERTIES OUTPUT_NAME sql)
 install(TARGETS sql_cli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+# --import and --export against the real SQLite: the oracle of the conformance harness (added after this directory).
+if(SQL_BUILD_TESTS AND SQL_BUILD_CONFORMANCE)
+    add_executable(test_sqlite_file tests/test_sqlite_file.cpp)
+    target_link_libraries(test_sqlite_file PRIVATE sqlitefile sql_testmain sqlite3_oracle)
+    if(UNIX)
+        target_link_libraries(test_sqlite_file PRIVATE m)
+    endif()
+    add_test(NAME sqlite_file COMMAND test_sqlite_file)
+    set_tests_properties(sqlite_file PROPERTIES TIMEOUT 900)  # the sanitizer build needs 6 minutes
+endif()
 
 if(SQL_TOOL_WEB AND NOT SQL_WITH_REMOTE)
     message(WARNING "the sql tool's web interface serves the remote layer: with SQL_WITH_REMOTE=OFF it is built without --listen.")

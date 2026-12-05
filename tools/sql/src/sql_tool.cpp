@@ -8,6 +8,7 @@
 // With no -c and no -f it reads statements from stdin, which makes it both a
 // prompt to poke at a database with and a pipe to feed a schema through.
 // With --listen it serves a browser front end for the database instead.
+// With --import and --export it reads and writes SQLite 3 database files.
 
 #include <algorithm>
 #include <cctype>
@@ -30,6 +31,7 @@
 #endif
 
 #include "sql/sql.hpp"
+#include "sqlite_file.hpp"
 
 #ifdef SQL_TOOL_WEB
 #include "web_server.hpp"
@@ -54,6 +56,8 @@ constexpr const char* kUsage =
     "  --mode M      output as table (default), csv or list\n"
     "  --no-header   leave the column names out\n"
     "  --readonly    open an existing database and refuse to write to it\n"
+    "  --import FILE load the SQLite 3 database FILE into the database, before any -c or -f\n"
+    "  --export FILE write the database as the SQLite 3 database FILE, after any -c or -f; FILE must not exist\n"
     "  --listen PORT serve a web interface on PORT, after any -c or -f\n"
     "  --host ADDR   with --listen, bind to ADDR (default 127.0.0.1; use --token when it is not loopback)\n"
     "  --public DIR  with --listen, serve the files of DIR instead of the built-in page\n"
@@ -357,6 +361,24 @@ bool run(Database& db, const Settings& settings, const std::string& text)
     }
 }
 
+/// Imports the SQLite file into db, or exports db to it. An empty name does nothing. Returns false on error.
+bool convert(Database& db, const std::string& sqliteFile, bool import)
+{
+    if (sqliteFile.empty())
+        return true;
+    const auto warn = [](const std::string& text) { std::fprintf(stderr, "sql: warning: %s\n", text.c_str()); };
+    try {
+        if (import)
+            sqlitefile::importFile(db, sqliteFile, warn);
+        else
+            sqlitefile::exportFile(db, sqliteFile, warn);
+        return true;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "sql: %s\n", e.what());
+        return false;
+    }
+}
+
 bool readAll(const char* path, std::string& out)
 {
     std::FILE* f = std::fopen(path, "rb");
@@ -453,6 +475,7 @@ int main(int argc, char** argv)
     std::string publicDir;
     std::string token, authorization, socketPath = "/api/v1/ws/sql", unixSocket, reportsDir;
     std::string tlsCertificate, tlsKey, caFile;
+    std::string importFile, exportFile;
     bool insecure = false;
     long statementTimeoutSeconds = 300;
 
@@ -498,6 +521,10 @@ int main(int argc, char** argv)
             settings.headers = false;
         } else if (arg == "--readonly") {
             readOnly = true;
+        } else if (arg == "--import") {
+            importFile = value("--import");
+        } else if (arg == "--export") {
+            exportFile = value("--export");
         } else if (arg == "--listen") {
             const std::string_view text = value("--listen");
             const auto parsed = std::from_chars(text.data(), text.data() + text.size(), listenPort);
@@ -576,6 +603,10 @@ int main(int argc, char** argv)
         std::fprintf(stderr, "sql: --listen serves a database file; %s is a remote database\n", path.c_str());
         return kUsageError;
     }
+    if (remote && !(importFile.empty() && exportFile.empty())) {
+        std::fprintf(stderr, "sql: --import and --export need a database file; %s is a remote database\n", path.c_str());
+        return kUsageError;
+    }
     Database db;
     try {
         if (remote) {
@@ -591,10 +622,14 @@ int main(int argc, char** argv)
     }
 
     int status = kOk;
+    if (!convert(db, importFile, true))
+        return kStatementError;
     for (const std::string& batch : batches) {
         if (!run(db, settings, batch))
             status = kStatementError;
     }
+    if (!convert(db, exportFile, false))
+        return kStatementError;
 #ifdef SQL_TOOL_WEB
     if (listenPort != 0) {
         sqlweb::WebOptions options;
@@ -616,7 +651,7 @@ int main(int argc, char** argv)
         return served != kOk ? served : status;
     }
 #endif
-    if (batches.empty() || interactive)
+    if ((batches.empty() && importFile.empty() && exportFile.empty()) || interactive)
         prompt(db, settings);
     return status;
 }
