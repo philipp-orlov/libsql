@@ -598,6 +598,22 @@ amalgamation with LTO; the PGO tree compiles it with `-fprofile-use`, no
 profile and no LTO, which makes it 10-20% slower, so its own SQLite figures
 are not used. A plain build is ahead on 23 of the 27, a PGO build on all 27.
 
+On 2026-12-05 the store's read path and small commits were made faster (libnosql `docs/design.md`,
+"Read path and small commits"). On a Cortex-X925 core (GCC 13.3, plain Release, one pinned core) the
+same benchmark gives, before and after, with SQLite 3.45.1 beside them:
+
+| workload | before | after | SQLite |
+|---|---:|---:|---:|
+| `SELECT ... WHERE id = ?`, prepared, own transaction | 684 ns | 568 ns | 997 ns |
+| `SELECT ... WHERE id = ?` prepared and run once each | 590 ns | 514 ns | 1,925 ns |
+| `SELECT id FROM item WHERE name = ?` | 801 ns | 724 ns | 985 ns |
+| `count(*)` of ~200 rows through an index | 709 ns | 626 ns | 3,982 ns |
+| `UPDATE ... WHERE id = ?`, one transaction each | 2,845 ns | 2,637 ns | 4,611 ns |
+| a trivial statement run once | 559 ns | 466 ns | 1,482 ns |
+
+The other rows did not change by more than the noise of 3 repetitions. A plain build is ahead of
+SQLite on all 24 shared-database workloads on this host.
+
 That table predates the work listed under "Measured again" below, which changed
 most of the read paths; it stays as the record of the Xeon and of what PGO adds.
 
