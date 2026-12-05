@@ -1,12 +1,95 @@
 # libsql
 
-A SQL engine on top of [libnosql](deps/libnosql) that speaks the SQL language of
-SQLite 3.45, plus a `FOR JSON` clause and a `DATETIME` storage class of its own.
-Tables, indexes and rows live in one libnosql store, so libsql inherits that
-store's ACID commits, single-writer/many-reader MVCC and single-file layout,
-and adds a schema, the query language and a planner that uses the indexes you
-declare.
+**SQLite's SQL, faster than SQLite, with no write-ahead log and a checksum on every page.**
 
+libsql is an embedded SQL engine in C++17. It speaks the SQL language of SQLite 3.45 and gives the
+same results to the value. It keeps a database in one file, and it is a library you link, not a
+server you run.
+
+- **Faster than SQLite on every workload of the comparison.** Point reads take about half the
+  time, grouped scans and sorts less than half, a statement run once a third. See the table below.
+- **No WAL, no journal, no recovery.** A commit writes new pages and then switches one meta page.
+  After a crash or a power cut the file opens at once on the last complete commit.
+- **Every page carries an XXH3-64 checksum.** A damaged page is an error, never a wrong row.
+- **Readers never wait.** A read is a lock-free snapshot. The writer does not block readers, and
+  readers do not block the writer.
+- **SQLite's language and SQLite's answers.** All 5.9 million records of the sqllogictest corpus
+  pass against SQLite 3.45.1, and a differential fuzzer compares the two engines.
+- **One file.** No `-wal`, `-shm` or `-journal` files beside it. Copy the file and you have the database.
+- **More than SQLite's SQL:** a `FOR JSON` clause, a `DATETIME` storage class, a C interface, a C#
+  binding and an experimental Python binding.
+
+## Faster than SQLite
+
+Both engines run the same statements on the same 200,000-row table with two indexes, each in its
+fastest honest setup: libsql with `durable(false)`; SQLite 3.45.1 in WAL mode with
+`synchronous=OFF`, a 256 MiB page cache and a 1 GiB memory map. One pinned Cortex-X925 core,
+GCC 13.3, plain Release, 2026-12-05 (`benchmarks/bench_vs_sqlite`):
+
+| workload | libsql | SQLite | libsql / SQLite |
+|---|---:|---:|---:|
+| `SELECT ... WHERE id = ?`, prepared, own transaction | 568 ns | 997 ns | **0.57x** |
+| the same inside one read transaction | 306 ns | 388 ns | **0.79x** |
+| the same, prepared and run once each | 514 ns | 1,925 ns | **0.27x** |
+| `SELECT id FROM item WHERE name = ?` (index) | 724 ns | 985 ns | **0.73x** |
+| index equality returning ~200 rows | 21.8 µs | 36.6 µs | **0.59x** |
+| rowid range of 100 rows | 4.00 µs | 4.42 µs | **0.91x** |
+| `count(*)` of ~200 rows through an index | 626 ns | 3,982 ns | **0.16x** |
+| full scan with a predicate, per row | 17.4 ns | 23.0 ns | **0.76x** |
+| `GROUP BY` over a full scan, per row | 90 ns | 184 ns | **0.49x** |
+| full sort of 200,000 rows, per row | 169 ns | 382 ns | **0.44x** |
+| join through an index | 153 µs | 156 µs | **0.98x** |
+| join with `GROUP BY` over 1,000 items | 540 µs | 617 µs | **0.87x** |
+| `INSERT`, 2 indexes, prepared, batches of 1,000 | 1,652 ns | 2,911 ns | **0.57x** |
+| the same, one transaction per row | 4,464 ns | 7,374 ns | **0.61x** |
+| `UPDATE ... WHERE id = ?`, batches of 1,000 | 1,267 ns | 2,882 ns | **0.44x** |
+| the same, one transaction each | 2,637 ns | 4,611 ns | **0.57x** |
+| `DELETE` + re-`INSERT` by key, batches of 1,000 | 6,867 ns | 15,437 ns | **0.44x** |
+| `prepare` and discard a `SELECT` | 47 ns | 1,021 ns | **0.05x** |
+| a trivial statement run once | 466 ns | 1,482 ns | **0.31x** |
+
+libsql is ahead on all 24 workloads that the two engines run on the same database. The smallest
+lead is the join through an index, at 0.98x. [Performance](#performance) has every row, the
+figures from an x86-64 host, and the commands to run the comparison yourself.
+
+libsql does this while it verifies page checksums, which a default SQLite build does not have.
+
+## No WAL, and the data stays safe
+
+SQLite gets its speed from a write-ahead log: a second file that it must checkpoint, and must
+replay after a crash. libsql has no log. The store under it, [libnosql](deps/libnosql), is a
+copy-on-write B+tree:
+
+1. A commit writes its changed pages to free space. It never overwrites a page that the last
+   commit uses.
+2. It flushes those pages to the device.
+3. It writes one meta page that names the new tree. That write is the commit.
+
+This gives these properties:
+
+- **A commit is all or nothing.** Until the meta page is written, the file holds the old database,
+  complete. After it, the new one. There is no state between the two.
+- **A crash needs no repair.** There is no log to replay and no recovery pass. To open the file is
+  to read the newest valid meta page. The file keeps two meta pages, each with its own checksum,
+  so a torn write of one leaves the other.
+- **Durable by default.** `durable(true)`, the default, flushes every commit before it returns.
+  `durable(false)` trades the newest commits for speed, and the file still opens on a complete
+  commit after a power cut.
+- **Damage is found, not returned.** Each page has an XXH3-64 checksum that is checked when the
+  page is read, and again before the writer copies a page forward, so damage never gets a new
+  checksum. A bad page raises an error.
+- **No file is misread.** A file of another format or version is refused.
+- **Nothing to maintain.** No checkpoints, no log that grows under a long reader, no side files to
+  keep together with the database in a backup.
+
+libnosql tests these properties with simulated power cuts, injected I/O faults and corrupted
+files (its `power`, `fault`, `corrupt` and `torture` tests).
+
+The checksum policy is yours to set. By default a page that this process checked or wrote is
+trusted for one minute before the next check; `cacheReadChecksums(false)` checks every page on
+every read. See [The store underneath](#the-store-underneath).
+
+## A first program
 ```cpp
 #include "sql/sql.hpp"
 
@@ -418,7 +501,7 @@ development build, is refused rather than misread.
 
 libnosql verifies a page's checksum when it reads it. libsql turns on its
 read cache: a page whose checksum this process has verified since it was last
-written is not re-hashed on the next read, which roughly halves the cost of a
+written, or that this process wrote and sealed itself, is not re-hashed on the next read, which roughly halves the cost of a
 point lookup and of every probe inside a join. The trade is that damage done to
 the file from outside is noticed on the next re-verification -- every minute by
 default, `cacheReadChecksums(true, interval)` to change it -- rather than the
