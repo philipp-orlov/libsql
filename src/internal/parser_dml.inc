@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Philipp Orlov
+// SPDX-License-Identifier: Apache-2.0
+
 // Included inside class Parser (parser.cpp): INSERT, UPDATE, DELETE.
 
     Conflict conflictAction()

@@ -148,8 +148,10 @@ network is trusted. On loopback only this page's own origin may open the socket.
 
 ## SQL Server clients
 
-A build for the Transact-SQL dialect (`-DSQL_DIALECT=mssql`) serves the database over TDS, the protocol of SQL
-Server. Microsoft.Data.SqlClient and python-tds connect to it (the clients that were tested). Each connection has its own session:
+A build for the Transact-SQL dialect (`-DSQL_DIALECT=mssql`) serves the database over TDS. The server is
+compatible with SQL Server clients; it is not an implementation of SQL Server. The tested clients are
+Microsoft.Data.SqlClient, python-tds, and on Windows System.Data.SqlClient (.NET Framework 4.8) and sqlcmd (ODBC
+Driver 17). Each connection has its own session:
 its own transactions, temporary tables and variables.
 
 ```

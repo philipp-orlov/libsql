@@ -1,8 +1,8 @@
 // Copyright (c) 2026 Philipp Orlov
 // SPDX-License-Identifier: Apache-2.0
 
-// libsql -- a database served over TDS, the protocol of Microsoft SQL Server (docs/mssql.md, "The TDS server").
-// Clients of SQL Server connect to it (Microsoft.Data.SqlClient and python-tds are tested). A build for the
+// libsql -- a database served over TDS (docs/mssql.md, "The TDS server"), compatible with SQL Server clients
+// (Microsoft.Data.SqlClient, python-tds, System.Data.SqlClient and sqlcmd are tested). A build for the
 // Transact-SQL dialect (SQL_DIALECT=mssql) only.
 //
 //     sql::Database db("app.sqldb");

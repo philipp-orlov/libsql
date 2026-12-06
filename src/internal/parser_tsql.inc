@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Philipp Orlov
+// SPDX-License-Identifier: Apache-2.0
+
 // Included inside class Parser (parser.cpp): the Transact-SQL dialect (SQL_DIALECT=mssql).
 //
 // A batch becomes a flat list of statements. The control statements (IF, WHILE, TRY, RETURN, ...) become steps

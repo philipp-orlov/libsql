@@ -203,9 +203,10 @@ END
 
 ## The TDS server
 
-The `sql` tool of a `mssql` build serves a database over TDS, the protocol of SQL Server. Programs that use a
-client of SQL Server connect to it. Microsoft.Data.SqlClient and python-tds are tested; ODBC, JDBC and sqlcmd use
-the same protocol, but nobody has tried them yet. The C++ class is
+The `sql` tool of a `mssql` build serves a database over TDS. The server is compatible with SQL Server clients; it
+is not an implementation of SQL Server. Microsoft.Data.SqlClient, python-tds, System.Data.SqlClient (.NET Framework
+4.8, Windows) and sqlcmd (ODBC Driver 17, Windows) are tested; JDBC uses the same protocol, but nobody has tried it
+yet. [tds-sources.md](tds-sources.md) lists the parts of the specification that the code follows. The C++ class is
 `sql::tds::Server` (`include/sql/tds/server.hpp`) in the library `sql_tds`. CMake builds it only for
 `SQL_DIALECT=mssql`.
 
@@ -300,6 +301,7 @@ the four kinds of encryption) and python-tds 1.17 were run against the server by
 | `0x1F` | An integer, not a binary value. Write a blob as `X'1F'`. |
 | Batch without `BEGIN TRANSACTION` | The whole batch is one transaction: an error that no `CATCH` takes undoes all of it. |
 | A failed statement in a transaction | Undoes only that statement, as SQL Server does with `XACT_ABORT OFF`. |
+| Concurrent writers | One transaction writes at a time; readers never wait. A batch that can write, or that calls a procedure that can write, waits for the writer slot at its first statement. A transaction that reads in one request and writes in a later one fails with "database is locked" when another transaction wrote in between: run it again. SQL Server waits on its locks in this case. |
 | Table variables | In a batch or a procedure, a table variable is a temporary table: `ROLLBACK` undoes its changes, and a procedure that calls itself cannot declare one. In a function, see the section on functions. |
 | Cursors | Static: the cursor reads all rows at `OPEN`. A cursor belongs to its batch or routine. `WHERE CURRENT OF` is not read. |
 | `MERGE` | Runs as separate statements: the `BY SOURCE` clauses, then the `MATCHED` clauses, then the `INSERT`. Two rows of the source that match one row of the target give no error. `OUTPUT` and `$action` are not read. `@@ROWCOUNT` is the count of the last of these statements. |
@@ -319,12 +321,12 @@ In the order of the plan:
 1. `UPDATE` and `DELETE` of a table variable in a function.
 2. `OUTPUT` in `MERGE`, an outer join to the target of `UPDATE ... FROM`, `APPLY` with a subquery.
 3. Comparison without case for letters outside ASCII.
-4. `PIVOT`, `TOP ... PERCENT`, `WITH TIES`, `FOR XML`, `FOR JSON`, sequences (`NEXT VALUE FOR`).
+4. `PIVOT`, `TOP ... PERCENT`, `WITH TIES`, `FOR XML`, sequences (`NEXT VALUE FOR`).
 5. `INSTEAD OF` triggers, cursor variables, `sp_help` and the other system procedures.
 6. Exact `DECIMAL` arithmetic, and `DATETIMEOFFSET` with its zone.
 7. In the TDS server: bulk load, server cursors, table-valued parameters, and the declared types of expressions
    (`CAST`, `CONVERT`).
-8. The `sql` tool: its demo database is a file of the SQLite dialect.
+8. A transaction that reads in one request and writes in a later one: wait for the other writer, not fail.
 
 ## How it works
 

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Philipp Orlov
+// SPDX-License-Identifier: Apache-2.0
+
 // Included inside class Parser (parser.cpp): SELECT and its clauses.
 
     /// May the current token be read as an alias? Quoted names and strings

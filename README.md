@@ -1,10 +1,20 @@
 # libsql
 
-**SQLite's SQL, faster than SQLite, with no write-ahead log and a checksum on every page.**
+**A new SQL database engine that speaks the dialects of more than one vendor. It is faster than
+SQLite, has no write-ahead log, and puts a checksum on every page.**
 
-libsql is an embedded SQL engine in C++17. It speaks the SQL language of SQLite 3.45 and gives the
-same results to the value. It keeps a database in one file, and it is a library you link, not a
-server you run.
+libsql is not a fork of SQLite. It is a new database engine, written from the start in C++17: its
+parser, planner, executor and storage are its own, and it contains no SQLite code. One engine reads
+more than one SQL dialect. You select the dialect when you build it:
+
+| Dialect | What you get |
+|---|---|
+| SQLite (default) | The SQL language of SQLite 3.45, with the same results to the value, and SQLite's C interface. Programs written for SQLite move over without a change. |
+| Transact-SQL (`-DSQL_DIALECT=mssql`) | Stored procedures, functions, triggers, cursors, `MERGE`, `TRY ... CATCH`, and a server that is compatible with SQL Server clients: .NET, ODBC, sqlcmd and python-tds connect to it as they connect to SQL Server. |
+
+The storage, the planner and the C++ interface are the same for each dialect, so every dialect gets
+the speed and the safety below. libsql keeps a database in one file. It is a library that you link
+into your program, and the `sql` tool also serves a database to other programs over the network.
 
 - **Faster than SQLite on every workload of the comparison.** Point reads take about half the
   time, grouped scans and sorts less than half, a statement run once a third. See the table below.
@@ -19,6 +29,9 @@ server you run.
   `sqlite3.h` and links with libsql's `libsqlite3`: `sqlite3_open`, `sqlite3_prepare_v2`,
   `sqlite3_step` and 169 more functions, with SQLite's result codes and messages. Your own SQL
   functions, aggregates, window functions and collations work, in C and in C++.
+- **Transact-SQL in one file.** A `mssql` build runs batches, stored procedures and functions of
+  Transact-SQL in your program. `sql app.sqldb --tds 1433` serves the same file to SQL Server
+  clients, with TLS, logins, prepared statements and transactions. Your program needs no database server.
 - **SQLite files in and out.** `sql app.db --import old.sqlite` loads an SQLite 3 database file, and
   `--export` writes one that SQLite opens. The tool reads and writes the file format itself.
 - **The same memory after a month as after a minute.** At a fixed data size, live bytes, live heap
@@ -1333,9 +1346,14 @@ with `CROSS APPLY`, `MERGE`, `UPDATE ... FROM`, `FORMAT`, and the catalog views 
 `INFORMATION_SCHEMA`), triggers with `inserted` and `deleted`, `OPENJSON` and `GOTO`. A text compares without regard to case, as in SQL Server. `Database::execAll` gives all
 result sets of a batch.
 
+The `sql` tool of this build serves a database over TDS (`--tds PORT`). The server is compatible with SQL Server
+clients: Microsoft.Data.SqlClient, System.Data.SqlClient, sqlcmd and python-tds are tested, also with TLS. Each
+connection has its own session. A batch that can write waits for the writer slot at its first statement, so
+concurrent writers take turns and do not fail.
+
 A database file belongs to the dialect that made it: a build for another dialect refuses it.
 [docs/mssql.md](docs/mssql.md) lists what the build reads, where it differs from SQL Server (types, dates,
-transactions), what is left (exact decimals, `PIVOT`, the TDS protocol), and how to add a dialect.
+transactions), what is left (exact decimals, `PIVOT`, bulk load), and how to add a dialect.
 
 ## Building
 
@@ -1369,7 +1387,7 @@ A profile-guided build is 5-40% faster than a plain one (see Performance);
 by object paths.
 
 On Windows, build with clang-cl and Ninja 1.10 or later. All tests pass there
-(2026-12-02), except the browser tests of the web page. Obey these rules on
+(2026-12-02; the Transact-SQL build 2026-12-06), except the browser tests of the web page. Obey these rules on
 Windows:
 
 1. Give each thread that runs deep statements an 8 MB stack. libsql's own
@@ -1388,3 +1406,5 @@ toolchain the code is written for; nothing beyond C++17 is used.
 ## License
 
 Apache License 2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+libsql is not affiliated with or endorsed by Microsoft. "SQL Server" and "T-SQL" are trademarks of Microsoft.
