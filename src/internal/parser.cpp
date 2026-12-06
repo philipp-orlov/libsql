@@ -215,6 +215,8 @@ public:
     Parser(const Parser&) = delete;
     Parser& operator=(const Parser&) = delete;
 
+    void bodyKind(const BodyKind& kind) { body_ = kind; }
+
     ParsedBatch all()
     {
         if (kMssql)
@@ -345,6 +347,8 @@ private:
         // A table variable is a temporary table.
         if (kMssql && cur().kind == Tok::Parameter) {
             const auto it = tableVars_.find(toLower(cur().text));
+            if (it == tableVars_.end() && !body_.returnTable.empty() && toLower(cur().text) == body_.returnTable)
+                throw Error(ErrorCode::Unsupported, "the table that a function returns takes only INSERT");
             if (it == tableVars_.end())
                 failWith("Must declare the table variable \"" + cur().text + "\".");
             ++at_;
@@ -357,6 +361,13 @@ private:
         nm = name();
         if (acceptPunct(".")) {
             schema = std::move(nm);
+            // database.schema.name and database..name: the database part has no effect.
+            if (kMssql && acceptPunct(".")) {
+                schema.clear();
+            } else if (kMssql && cur().kind == Tok::Identifier && peek().isPunct(".")) {
+                schema = name();
+                ++at_;
+            }
             at = cur().offset;
             nm = name();
         }
@@ -699,13 +710,16 @@ private:
     std::unordered_map<std::string, std::string> tableVars_;  ///< @name, in lower case: the temporary table
     std::unordered_map<std::string, std::size_t> cursors_;    ///< name, in lower case: the statement of its SELECT
     std::string outputInto_;                                  ///< OUTPUT ... INTO: the INSERT that takes the rows
+    BodyKind body_;                                           ///< the text is the body of a table-valued function
 };
 
 }  // namespace
 
-ParsedBatch parse(std::string_view text)
+ParsedBatch parse(std::string_view text, const BodyKind* body)
 {
     Parser p(text);
+    if (body)
+        p.bodyKind(*body);
     return p.all();
 }
 

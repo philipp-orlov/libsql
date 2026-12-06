@@ -40,6 +40,7 @@ struct ScriptReturn
 {
     bool returned = false;
     Value value;
+    std::vector<std::vector<Value>> rows;  ///< the table of a table-valued function
 };
 
 void runScript(ScriptEnv& env, Batch& b, std::vector<Value>& vars, ScriptReturn& ret);
@@ -211,7 +212,7 @@ std::shared_ptr<CompiledRoutine> compiledRoutine(ScriptEnv& env, Session& s, std
     c->name = r->name;
     c->def = parseRoutine(r->sql);
     c->body = r->sql.substr(c->def.bodyBegin, c->def.bodyEnd - c->def.bodyBegin);
-    auto first = std::make_unique<Batch>(c->body, db.options.arenaBlock);
+    auto first = std::make_unique<Batch>(c->body, db.options.arenaBlock, &c->def.body);
     for (const RoutineParam& p : c->def.params) {
         int at = -1;
         for (std::size_t i = 0; i < first->parameterNames.size(); ++i)
@@ -240,7 +241,7 @@ struct BodyLease
     BodyLease(std::shared_ptr<CompiledRoutine> r, std::size_t arenaBlock) : routine(std::move(r))
     {
         if (routine->idle.empty()) {
-            body = std::make_unique<Batch>(routine->body, arenaBlock);
+            body = std::make_unique<Batch>(routine->body, arenaBlock, &routine->def.body);
         } else {
             body = std::move(routine->idle.back());
             routine->idle.pop_back();
@@ -691,6 +692,22 @@ void runFrame(ScriptEnv& env, Batch& b, std::vector<Value>& vars, ScriptReturn& 
                     break;
                 }
                 case ScriptStep::Kind::CursorDeallocate: frame.cursors.erase(step->target); break;
+                case ScriptStep::Kind::Hidden: runHidden(env, step->text); break;
+                case ScriptStep::Kind::Collect:
+                    for (std::size_t k = 0; k < r.size(); ++k) {
+                        std::vector<Value> made(step->end);
+                        for (std::size_t i = 0; i < columns; ++i) {
+                            const std::size_t to = step->slots.empty() ? i : i < step->slots.size() ? step->slots[i] : made.size();
+                            if (to >= made.size())
+                                throw Error(ErrorCode::Runtime, "Column name or number of supplied values does not match "
+                                                                "table definition.");
+                            made[to] = r.at(k).at(i);
+                            made[to].own();
+                        }
+                        ret.rows.push_back(std::move(made));
+                    }
+                    ts.rowCount = std::int64_t(r.size());
+                    break;
                 case ScriptStep::Kind::TryBegin: tries.push_back(Try{pc, step->end, step->target}); break;
                 case ScriptStep::Kind::TryEnd:
                     if (!tries.empty() && tries.back().end == pc)
@@ -720,12 +737,13 @@ void runFrame(ScriptEnv& env, Batch& b, std::vector<Value>& vars, ScriptReturn& 
 /// Runs a batch the way Database::exec does: the result is the last result set, or, with none, the result of the
 /// last statement. In \`fixed\`, the batch runs in that transaction.
 Result execScript(const std::shared_ptr<DatabaseImpl>& dbp, TxnImpl* fixed, Batch& b, const std::vector<Value>& params,
-                  const RowVisitor* each, ResultConsumer* consumer)
+                  const RowVisitor* each, ResultConsumer* consumer, std::vector<Result>* all = nullptr)
 {
     ScriptEnv env;
     env.dbp = dbp;
     env.fixed = fixed;
     env.each = each;
+    env.collect = all;
     std::vector<Value> vars(params);
     vars.resize(b.parameters);
     ScriptReturn ret;
@@ -752,7 +770,9 @@ Result execScript(const std::shared_ptr<DatabaseImpl>& dbp, TxnImpl* fixed, Batc
 }
 
 /// A function of the database, called from a statement: its body runs in the transaction of that statement.
-void callRoutineFunction(DatabaseImpl& db, const std::string& name, Args argv, int argc, Value& out)
+/// Runs a function of the database for the statement that calls it. `table`: the rows of a table-valued function.
+void callRoutineFunction(DatabaseImpl& db, const std::string& name, Args argv, int argc, Value& out,
+                         std::vector<std::vector<Value>>* table = nullptr)
 {
     ConnectionState::Tsql& ts = db.conn.tsql;
     TxnImpl* t = static_cast<TxnImpl*>(ts.txn);
@@ -798,8 +818,93 @@ void callRoutineFunction(DatabaseImpl& db, const std::string& name, Args argv, i
         const Nested nested(env, ts);
         runScript(env, *lease.body, local, ret);
     }
-    out = std::move(ret.value);
-    bindAs(out, r->def.returnType);
+    if (!table) {
+        out = std::move(ret.value);
+        bindAs(out, r->def.returnType);
+    } else if (r->def.body.inlineTable) {
+        const std::size_t columns = env.rows.columns().size();
+        for (std::size_t k = 0; k < env.rows.size(); ++k) {
+            std::vector<Value> made(columns);
+            for (std::size_t i = 0; i < columns; ++i) {
+                made[i] = env.rows.at(k).at(i);
+                made[i].own();
+            }
+            table->push_back(std::move(made));
+        }
+    } else {
+        *table = std::move(ret.rows);
+    }
+}
+
+/// One scan of a table-valued function of the database: the function runs at the open.
+class RoutineCursor final : public TableFunctionCursor
+{
+public:
+    RoutineCursor(DatabaseImpl& db, std::string name) : db_(db), name_(std::move(name)) {}
+    void open(FuncContext&, int argc, Args argv) override
+    {
+        rows_.clear();
+        at_ = 0;
+        Value none;
+        callRoutineFunction(db_, name_, argv, argc, none, &rows_);
+    }
+    bool eof() const override { return at_ >= rows_.size(); }
+    void next(FuncContext&) override { ++at_; }
+    void column(FuncContext&, int i, Value& out) override
+    {
+        if (std::size_t(i) < rows_[at_].size())
+            out = rows_[at_][std::size_t(i)];
+        else
+            out.setNull();
+    }
+    std::int64_t rowid() const override { return std::int64_t(at_) + 1; }
+
+private:
+    DatabaseImpl& db_;
+    std::string name_;
+    std::vector<std::vector<Value>> rows_;
+    std::size_t at_ = 0;
+};
+
+/// The planner's lookup for a function in FROM.
+const TableFunctionDef* routineTableFunction(Session& s, std::string_view name)
+{
+    ConnectionState& conn = *s.conn;
+    DatabaseImpl* db = static_cast<DatabaseImpl*>(conn.tsql.owner);
+    const Routine* r = !db || s.stores.empty() || !s.stores[0].catalog ? nullptr : s.catalog(0).findRoutine(name);
+    if (!r || !r->function)
+        return nullptr;
+    const std::string key = toLower(name);
+    auto& slot = db->tableRoutines[key];
+    if (slot.second && slot.first == r->id)
+        return slot.second;
+    ScriptEnv env;
+    env.dbp = std::shared_ptr<DatabaseImpl>(std::shared_ptr<DatabaseImpl>(), db);
+    const std::shared_ptr<CompiledRoutine> c = compiledRoutine(env, s, name, true);
+    if (!c || !c->def.table)
+        return nullptr;
+    auto def = std::make_unique<TableFunctionDef>();
+    def->name = key;
+    if (c->def.body.inlineTable) {
+        // The names of the columns are the names that the SELECT gives.
+        BodyLease lease(c, db->options.arenaBlock);
+        Batch& body = *lease.body;
+        if (body.meta.empty())
+            throw Error(ErrorCode::Runtime, "the function " + c->name + " has no SELECT");
+        const std::size_t k = body.meta.size() - 1;
+        ensurePlanned(body, k, s);
+        if (!body.programs[k]->select)
+            throw Error(ErrorCode::Runtime, "the function " + c->name + " has no SELECT");
+        def->columns = body.programs[k]->select->names;
+    } else {
+        def->columns = c->def.body.returnColumns;
+    }
+    def->hiddenStart = int(def->columns.size());
+    def->minArgs = def->maxArgs = int(c->def.params.size());
+    def->makeFn = [db, key] { return std::unique_ptr<TableFunctionCursor>(new RoutineCursor(*db, key)); };
+    slot = {r->id, def.get()};
+    db->tableDefs.push_back(std::move(def));
+    return slot.second;
 }
 
 /// The planner's lookup: a function of the database becomes a function of the connection at its first use.
@@ -810,7 +915,10 @@ const FunctionDef* routineFunction(Session& s, std::string_view name, int argc)
     const Routine* r = !db || s.stores.empty() || !s.stores[0].catalog ? nullptr : s.catalog(0).findRoutine(name);
     if (!r || !r->function)
         return nullptr;
-    if (int(parseRoutine(r->sql).params.size()) != argc)
+    const RoutineDef def = parseRoutine(r->sql);
+    if (def.table)
+        throw Error(ErrorCode::Runtime, "the table-valued function " + r->name + " is used as a scalar function");
+    if (int(def.params.size()) != argc)
         throw Error(ErrorCode::Runtime, "wrong number of arguments to function " + r->name + "()");
     auto fn = std::make_shared<UserFunction>();
     fn->scalar = [db, key = toLower(name)](Args argv, int count, Value& out) { callRoutineFunction(*db, key, argv, count, out); };

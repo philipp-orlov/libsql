@@ -157,6 +157,8 @@ struct TableFunctionDef
     int minArgs = 0;
     int maxArgs = 0;
     std::unique_ptr<TableFunctionCursor> (*make)() = nullptr;
+    /// In place of `make`, for a function that a connection defines (a table-valued function of the database).
+    std::function<std::unique_ptr<TableFunctionCursor>()> makeFn = nullptr;
 };
 
 class FunctionRegistry

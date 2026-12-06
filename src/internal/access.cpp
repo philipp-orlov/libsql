@@ -1232,7 +1232,7 @@ void openSource(SourceNode& s, Ctx& c)
         case SourceNode::Kind::Rows: runSubquery(*s.rows, c); return;
         case SourceNode::Kind::Function: {
             if (!s.fnCursor)
-                s.fnCursor = s.function->make();
+                s.fnCursor = s.function->makeFn ? s.function->makeFn() : s.function->make();
             s.argv.resize(s.args.size());
             for (std::size_t i = 0; i < s.args.size(); ++i)
                 s.argv[i] = &eval(*s.args[i], c);

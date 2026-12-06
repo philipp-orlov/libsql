@@ -2154,7 +2154,9 @@ store errors.
 requires a 64-bit C++17 target. Options include:
 
 - `SQL_DIALECT` (`sqlite` by default, or `mssql`): the dialect that the parser reads. [`mssql.md`](mssql.md)
-  gives the Transact-SQL forms, the batch runner (`src/tsql_script.inc`) and the stored routines;
+  gives the Transact-SQL forms, the batch runner (`src/tsql_script.inc`), the stored routines, and the steps to
+  add a dialect. `src/internal/dialect.hpp` has the dialect of the build and its properties. The format record of
+  the catalog keeps the dialect, and a build for another dialect refuses the store;
 - `SQL_BUILD_TESTS` (default on);
 - `SQL_BUILD_EXAMPLES` (default on);
 - `SQL_BUILD_TOOLS` (default on);

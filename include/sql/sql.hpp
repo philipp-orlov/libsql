@@ -952,6 +952,11 @@ public:
     /// with BEGIN stays open across calls until COMMIT or ROLLBACK.
     Result exec(std::string_view text, const Params& params = {});
     Result exec(std::string_view text, const NamedParams& params);
+    /// Runs like exec, and returns every result set of the batch in order: the rows of each SELECT, also of the
+    /// SELECTs in the stored procedures that the batch calls (a build for the Transact-SQL dialect). A build for
+    /// the SQLite dialect, and a remote database, give one result: that of exec.
+    std::vector<Result> execAll(std::string_view text, const Params& params = {});
+    std::vector<Result> execAll(std::string_view text, const NamedParams& params);
     /// Runs like exec(text, params): the same statements, transactions and
     /// errors. But the rows of the last statement go to `consumer` as they are
     /// produced instead of into a Result, so a writer can encode them into its

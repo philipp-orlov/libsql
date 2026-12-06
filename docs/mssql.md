@@ -6,17 +6,20 @@ libsql reads one SQL dialect in a build. The CMake value `SQL_DIALECT` selects i
 |---|---|
 | `sqlite` (default) | The language of SQLite. |
 | `mssql` | Transact-SQL, the language of Microsoft SQL Server, with stored procedures and functions. |
+| `postgresql` | Reserved. The build stops with a message: the parser for it is not written. |
 
 1. Configure the build: `cmake -S . -B build-mssql -DSQL_DIALECT=mssql`.
 2. Build it: `cmake --build build-mssql`.
 3. Run the tests: `ctest --test-dir build-mssql`.
 
-The storage, the planner, the executor and the C++ interface are the same in the two builds. A database file is the
-same too, but a file with stored procedures or functions needs a `mssql` build to run them.
+The storage, the planner, the executor and the C++ interface are the same in the two builds.
+
+WARNING: A database file belongs to the dialect that made it. A build for another dialect refuses the file with
+an error, because the dialect decides how a text column compares, and thus the keys of its indexes.
 
 The `mssql` build reads Transact-SQL in addition to the SQLite forms that do not conflict with it. Thus `LIMIT`,
 `||`, `RETURNING`, `PRAGMA`, `SAVEPOINT` and the SQLite triggers stay. This document lists what the build
-reads, where it differs from SQL Server, and what is left.
+reads, where it differs from SQL Server, what is left, and how to add a dialect.
 
 ## Queries and data
 
@@ -25,34 +28,49 @@ reads, where it differs from SQL Server, and what is left.
 | `SELECT TOP n`, `TOP (expression)` | In the first `SELECT` of a statement. |
 | `ORDER BY ... OFFSET n ROWS FETCH NEXT m ROWS ONLY` | |
 | `SELECT ... INTO table` | Makes the table. `#name` makes a temporary table. |
-| `[name]`, `dbo.name`, `N'text'` | `dbo` is the one schema. |
-| `#name`, `##name` | Temporary tables of the connection. |
+| `[name]`, `dbo.name`, `database.dbo.name`, `database..name`, `N'text'` | `dbo` is the one schema. The database part has no effect. |
+| `#name`, `##name` | Temporary tables of the connection. A procedure drops the ones that it made when it ends. |
 | `a + b` on two strings | Joins them. |
 | `!<`, `!>` | The same as `>=` and `<=`. |
 | `WITH (NOLOCK)` and other table hints, `OPTION (...)` | Read, with no effect. |
+| `(SELECT ...) AS s (a, b)`, `(VALUES ...) AS s (a, b)` | The names of the columns of a derived table. |
+| `CROSS APPLY f(...)`, `OUTER APPLY f(...)` | With a function on the right. The function reads the row on the left. |
 | `INSERT [INTO]`, `DELETE [FROM]`, `TRUNCATE TABLE` | |
-| `OUTPUT inserted.*`, `OUTPUT deleted.*` | The rows of `INSERT`, `UPDATE` (`inserted` only) and `DELETE`. |
+| `INSERT ... EXEC procedure` | All result sets of the procedure go to the table. |
+| `UPDATE a SET ... FROM t AS a JOIN u ON ...`, `DELETE a FROM t AS a JOIN u ON ...` | The target can be a table or an alias of the `FROM` list. |
+| `UPDATE TOP (n)`, `DELETE TOP (n)` | |
+| `MERGE ... USING ... ON ... WHEN [NOT] MATCHED [BY SOURCE] [AND ...] THEN ...` | See the differences. |
+| `OUTPUT inserted.*`, `OUTPUT deleted.*`, `OUTPUT ... INTO table` | The rows of `INSERT`, `UPDATE` (`inserted` only) and `DELETE`. |
 | `UPDATE t SET a += 1`, `SET t.a = 1` | Also `-=`, `*=`, `/=`, `%=`. |
 | `IDENTITY`, `IDENTITY(1, 1)` | See the differences. |
 | `PRIMARY KEY CLUSTERED`, `CREATE NONCLUSTERED INDEX ... INCLUDE (...)`, `ON [PRIMARY]`, `WITH (...)` | Read; the storage options have no effect. |
 | `DEFAULT GETDATE()`, `column AS (expression)` | |
-| `CAST`, `TRY_CAST`, `CONVERT(type, value)`, `TRY_CONVERT` | See the types. The style of `CONVERT` has no effect. |
+| `CAST`, `TRY_CAST`, `CONVERT(type, value [, style])`, `TRY_CONVERT` | See the types and the styles. |
 | `STRING_AGG(x, ',') WITHIN GROUP (ORDER BY ...)` | |
 
 ### Functions
 
 In addition to the functions of the SQLite build:
 
-- Strings: `LEN`, `DATALENGTH`, `CHARINDEX`, `LEFT`, `RIGHT`, `REPLICATE`, `SPACE`, `STUFF`, `REVERSE`,
-  `QUOTENAME`, `ASCII`, `NCHAR`.
-- Values: `ISNULL`, `ISNUMERIC`, `CHOOSE`, `SQUARE`, `NEWID`, `RAND`, `COUNT_BIG`.
+- Strings: `LEN`, `DATALENGTH`, `CHARINDEX`, `PATINDEX`, `LEFT`, `RIGHT`, `REPLICATE`, `SPACE`, `STUFF`,
+  `REVERSE`, `QUOTENAME`, `ASCII`, `NCHAR`, `STR`, `TRANSLATE`, `FORMAT`, and the table function
+  `STRING_SPLIT`.
+- Values: `ISNULL`, `ISNUMERIC`, `CHOOSE`, `SQUARE`, `LOG` (natural, or with a base), `ATN2`, `NEWID`, `RAND`,
+  `COUNT_BIG`, `JSON_VALUE`, `JSON_QUERY`, `ISJSON`.
 - Dates: `GETDATE`, `SYSDATETIME`, `GETUTCDATE`, `SYSUTCDATETIME`, `DATEADD`, `DATEDIFF`, `DATEDIFF_BIG`,
-  `DATEPART`, `DATENAME`, `YEAR`, `MONTH`, `DAY`, `EOMONTH`.
+  `DATEPART`, `DATENAME`, `YEAR`, `MONTH`, `DAY`, `EOMONTH`, `ISDATE`, `DATEFROMPARTS`, `DATETIMEFROMPARTS`.
 - The connection: `@@ROWCOUNT`, `ROWCOUNT_BIG`, `@@IDENTITY`, `SCOPE_IDENTITY`, `@@TRANCOUNT`, `XACT_STATE`,
-  `@@ERROR`, `@@NESTLEVEL`, `@@VERSION`, `@@SPID`, `@@FETCH_STATUS`, `OBJECT_ID`, `DB_NAME`, `USER_NAME`,
-  `SUSER_SNAME`, `SCHEMA_NAME`.
+  `@@ERROR`, `@@NESTLEVEL`, `@@FETCH_STATUS`, `@@VERSION`, `@@SPID`, `@@SERVERNAME`, `OBJECT_ID`, `DB_NAME`,
+  `USER_NAME`, `SUSER_SNAME`, `SCHEMA_NAME`, `HOST_NAME`, `APP_NAME`, `CURRENT_USER`, `SYSTEM_USER`,
+  `SESSION_USER`.
 - Errors: `ERROR_NUMBER`, `ERROR_MESSAGE`, `ERROR_SEVERITY`, `ERROR_STATE`. `ERROR_LINE` and
   `ERROR_PROCEDURE` give NULL.
+
+`FORMAT` reads the usual .NET formats: `N2`, `F1`, `C`, `D5`, `P1`, `X`, patterns such as `#,##0.00`, and date
+patterns such as `yyyy-MM-dd HH:mm:ss` and `dddd, MMMM d, yyyy`. The culture is always US English.
+
+`CONVERT` reads these styles for a date: 0, 1 to 8, 10 to 12, 14, 20, 21, 23, 25, 126, 127, and the same with the
+century (101, 103, 112, 120, ...). With a date type as the target, the styles 3, 4 and 5 read the day first.
 
 ### Types
 
@@ -67,11 +85,18 @@ The engine stores integers, floating-point numbers, texts and blobs. Each Transa
 | `MONEY`, `SMALLMONEY` | Number | Rounds to 4 digits. |
 | `FLOAT`, `REAL` | Floating-point number | |
 | `CHAR(n)`, `VARCHAR(n)`, `NCHAR(n)`, `NVARCHAR(n)`, `TEXT`, `NTEXT` | Text (UTF-8) | Cuts to `n` characters. |
-| `DATE` | Text `YYYY-MM-DD` | |
-| `DATETIME`, `DATETIME2`, `SMALLDATETIME` | Text `YYYY-MM-DD HH:MM:SS.fff` | |
+| `DATE` | Text `YYYY-MM-DD` | Reads ISO text, `20240704` and `07/04/2024`. |
+| `DATETIME`, `DATETIME2`, `SMALLDATETIME` | Text `YYYY-MM-DD HH:MM:SS.fff` | The same. |
 | `TIME` | Text `HH:MM:SS` | |
 | `UNIQUEIDENTIFIER` | Text | |
 | `BINARY`, `VARBINARY`, `IMAGE` | Blob | |
+
+### Catalog views
+
+These views show the main database: `sys.objects`, `sys.tables`, `sys.views`, `sys.procedures`, `sys.triggers`,
+`sys.columns`, `sys.indexes`, `sys.schemas`, `sys.sql_modules`, `INFORMATION_SCHEMA.TABLES`,
+`INFORMATION_SCHEMA.COLUMNS`, `INFORMATION_SCHEMA.VIEWS` and `INFORMATION_SCHEMA.ROUTINES`. Each has the columns
+that scripts read most (name, `object_id`, type, and the like), not all columns of SQL Server.
 
 ## Batches
 
@@ -80,7 +105,10 @@ no `;` between them.
 
 - Variables: `DECLARE @a INT = 1, @b NVARCHAR(20)`, `SET @a = ...`, `SET @a += 1`, `SELECT @a = column FROM ...`.
   The names ignore case.
+- Table variables: `DECLARE @t TABLE (columns)`. Use the variable where a table name goes.
 - Control: `BEGIN ... END`, `IF ... ELSE`, `WHILE`, `BREAK`, `CONTINUE`, `RETURN`.
+- Cursors: `DECLARE c CURSOR ... FOR SELECT ...`, `OPEN`, `FETCH NEXT | PRIOR | FIRST | LAST | ABSOLUTE n |
+  RELATIVE n FROM c INTO @a, @b`, `CLOSE`, `DEALLOCATE`, `@@FETCH_STATUS`.
 - Errors: `BEGIN TRY ... END TRY BEGIN CATCH ... END CATCH`, `THROW number, message, state`, `THROW`,
   `RAISERROR(message, severity, state, arguments)`.
 - Messages: `PRINT`, and `RAISERROR` below severity 11. `Database::setMessageHook` sets the function that gets them.
@@ -94,8 +122,9 @@ no `;` between them.
 A name with `@` that the batch does not declare is a parameter that the caller binds. Thus one text can use bound
 parameters and variables together.
 
-The result of a batch is its last result set. When no statement gave a result set, it is the result of the last
-statement. A row function (`Statement::each`) gets the rows of each result set.
+`Database::exec` gives the last result set of a batch. When no statement gave a result set, it gives the result of
+the last statement. `Database::execAll` gives all result sets in order, also those of the procedures that the batch
+calls. A row function (`Statement::each`) gets the rows of each result set.
 
 ## Stored procedures
 
@@ -127,68 +156,108 @@ BEGIN
     RETURN @Price * @Qty
 END
 GO
-SELECT Id, dbo.Total(Price, Qty) FROM Items WHERE dbo.Total(Price, Qty) >= 10
+CREATE FUNCTION dbo.OrdersOf (@Customer VARCHAR(20)) RETURNS TABLE AS
+RETURN (SELECT Id, dbo.Total(Price, Qty) AS Total FROM Orders WHERE Customer = @Customer)
+GO
+SELECT c.Name, o.Total FROM Customers c CROSS APPLY dbo.OrdersOf(c.Name) o WHERE o.Total >= 10
 ```
 
-- Scalar functions: `CREATE FUNCTION`, `CREATE OR ALTER`, `ALTER`, `DROP FUNCTION [IF EXISTS]`.
-- The body can have variables, control flow and queries. It can call functions and itself.
+- Scalar functions, inline table-valued functions (`RETURNS TABLE AS RETURN (SELECT ...)`) and table-valued
+  functions with a body (`RETURNS @t TABLE (columns) AS BEGIN ... RETURN END`).
+- `CREATE FUNCTION`, `CREATE OR ALTER`, `ALTER`, `DROP FUNCTION [IF EXISTS]`.
+- The body can have variables, control flow, cursors and queries. It can call functions and itself.
 - A function reads the data that the statement that calls it sees. It cannot change the database or control a
-  transaction.
-- Call a function as `dbo.name(...)` or `name(...)`.
+  transaction. Thus a function cannot declare a table variable.
+- In a function with a body, the table that it returns takes `INSERT` only. The body cannot read it.
+- Call a scalar function as `dbo.name(...)` or `name(...)`. Use a table-valued function in `FROM` or after `APPLY`.
 
 ## Differences from SQL Server
 
 | Subject | libsql |
 |---|---|
-| String comparison | Compares bytes: `'a' = 'A'` is false. SQL Server's default collation ignores case. Use `COLLATE NOCASE`. |
+| String comparison | A text ignores the case of the ASCII letters (`'a' = 'A'`), as SQL Server's default collation does. It does not ignore the case of other letters, or accents. `COLLATE BINARY` on a column or an expression compares bytes. The collation names of SQL Server are not known. |
 | Trailing spaces | `'a' = 'a '` is false. |
+| `REPLACE`, `LIKE` | `LIKE` ignores the case of ASCII letters. `REPLACE` does not. |
 | Types | A column keeps a value of another type when it cannot convert it without loss (the type affinity of SQLite). `DECIMAL` is a floating-point number, not an exact decimal. A column does not cut a text to its length. |
 | `IDENTITY` | The column must be the primary key. It becomes a 64-bit integer key; seed and increment are 1. |
-| Division by zero | Gives NULL, not an error. |
-| Date texts | The ISO forms (`2024-07-04`, `2024-07-04 10:20:30`). `20240704` and `07/04/2024` are not dates. |
+| Division by zero | Error 8134, as in SQL Server. The session options that change this have no effect. |
+| Date texts | A date is a text. The date functions and `CAST` read ISO text, `20240704` and `07/04/2024`. A comparison of a date column with `'20240704'` compares texts: convert the text first. |
 | `0x1F` | An integer, not a binary value. Write a blob as `X'1F'`. |
 | Batch without `BEGIN TRANSACTION` | The whole batch is one transaction: an error that no `CATCH` takes undoes all of it. |
 | A failed statement in a transaction | Undoes only that statement, as SQL Server does with `XACT_ABORT OFF`. |
-| Result sets | The caller gets the last result set of a batch, not all of them. |
+| Table variables | A table variable is a temporary table: `ROLLBACK` undoes its changes. A routine that calls itself cannot declare one. |
+| Cursors | Static: the cursor reads all rows at `OPEN`. A cursor belongs to its batch or routine. `FETCH` needs `INTO`. `WHERE CURRENT OF` is not read. |
+| `MERGE` | Runs as separate statements: the `BY SOURCE` clauses, then the `MATCHED` clauses, then the `INSERT`. Two rows of the source that match one row of the target give no error. `OUTPUT` and `$action` are not read. `@@ROWCOUNT` is the count of the last of these statements. |
+| `UPDATE`/`DELETE ... FROM` | An outer join to the target is not read. |
+| `APPLY` | Takes a function, not a subquery. |
 | Unknown function | The error shows when the statement runs, not when it is prepared. |
-| `UPDATE ... FROM` | The form of SQLite: the target table is not in the `FROM` list again. |
 | Triggers | The form of SQLite (`CREATE TRIGGER ... BEGIN ... END` with `NEW` and `OLD`). |
 | Schemas | `dbo` only. |
-| Error numbers | 2627 (key), 515 (NOT NULL), 547 (CHECK, foreign key), 208 (table), 207 (column), 102 (syntax); 50000 for the others. |
+| Error numbers | 2627 (key), 515 (NOT NULL), 547 (CHECK, foreign key), 208 (table), 207 (column), 102 (syntax), 8134 (division by zero); 50000 for the others. |
 
 ## What is left
 
 In the order that I would do it:
 
-1. Table-valued functions (`RETURNS TABLE`, `RETURNS @t TABLE`) and table variables (`DECLARE @t TABLE`).
-2. Cursors (`DECLARE CURSOR`, `OPEN`, `FETCH`, `CLOSE`, `DEALLOCATE`).
-3. `MERGE`, `INSERT ... EXEC`, `OUTPUT ... INTO`, `OUTPUT deleted` in `UPDATE`, `UPDATE` and `DELETE` with `TOP` or
-   with the Transact-SQL `FROM` form.
-4. Transact-SQL triggers (`AFTER INSERT AS ...` with the `inserted` and `deleted` tables).
-5. Case-insensitive comparison as the default of a database.
-6. `CROSS APPLY` and `OUTER APPLY`, `PIVOT`, `TOP ... PERCENT`, `WITH TIES`, `FOR XML`.
-7. The catalog views (`sys.objects`, `INFORMATION_SCHEMA`), `sp_help` and the other system procedures.
-8. `FORMAT`, `PATINDEX`, `STR`, `ISDATE`, `TRY_PARSE`, the styles of `CONVERT`, `GOTO`, `WAITFOR`.
-9. Exact `DECIMAL` arithmetic, and `DATETIMEOFFSET` with its zone.
-10. All result sets of a batch for the caller, and the TDS protocol for SQL Server's client programs.
-11. The `sql` tool: it runs in a `mssql` build, but its `.schema` and `--import` paths do not show procedures.
+1. Transact-SQL triggers (`AFTER INSERT, UPDATE AS ...` with the `inserted` and `deleted` tables). The executor must
+   give the old rows of an `UPDATE` to the script runner for this.
+2. Table variables and reads of the returned table in functions. A function runs in the transaction of a statement
+   that reads, so it has no place to write now.
+3. `OUTPUT deleted` in `UPDATE`, `OUTPUT` in `MERGE`, an outer join to the target of `UPDATE ... FROM`, `APPLY` with
+   a subquery.
+4. Comparison without trailing spaces, and without case for letters outside ASCII.
+5. `PIVOT`, `TOP ... PERCENT`, `WITH TIES`, `FOR XML`, `OPENJSON`, sequences (`NEXT VALUE FOR`).
+6. `GOTO`, `WAITFOR`, `FETCH` without `INTO`, cursor variables, `sp_help` and the other system procedures.
+7. Exact `DECIMAL` arithmetic, and `DATETIMEOFFSET` with its zone.
+8. The TDS protocol, for the client programs of SQL Server.
+9. The `sql` tool: it runs in a `mssql` build and lists procedures in `sqlite_schema`, but its prompt does not
+   know `GO`, and its demo database is a file of the SQLite dialect.
 
 ## How it works
 
-- **Parser.** One parser reads the two dialects. A constant of the build (`kMssql`) selects the Transact-SQL forms,
-  so the SQLite build has no cost from them. Most Transact-SQL forms become the tree that the SQLite form makes:
-  `TOP` is a limit, `ISNULL` is `ifnull`, `OUTPUT` is `RETURNING`, `CONVERT` is a cast.
+- **Parser.** One parser reads the two dialects. A constant of the build selects the Transact-SQL forms, so the
+  SQLite build has no cost from them. Most Transact-SQL forms become the tree that the SQLite form makes: `TOP` is
+  a limit, `ISNULL` is `ifnull`, `OUTPUT` is `RETURNING`, `CONVERT` is a cast, `MERGE` is two to four statements.
 - **Batch.** The parser turns the control statements into a flat list of steps with jumps. A step that needs a value
   is a hidden `SELECT` of that value. A variable is a parameter slot of the batch, so each statement reads variables
   as it reads bound parameters, and the planner and the executor did not change.
 - **Routines.** The catalog keeps the `CREATE` text under the key `'R' + name`. A procedure or a function is a batch
-  of its own with slots of its own. A function of the database becomes a function of the connection at its first
-  use, and its body runs in the transaction of the statement that calls it.
+  of its own with slots of its own. A scalar function of the database becomes a function of the connection at its
+  first use; a table-valued function becomes a table function, as `json_each` is. The body runs in the transaction
+  of the statement that calls it.
+- **Table variables.** A table variable is a temporary table. Its name has the hash of the batch text, so two
+  routines that declare the same name get two tables. The table stays for the connection and is emptied at each
+  declaration, so a call of a routine changes no schema after the first.
 
 Measured on one fast core, release build, 2026-12-05:
 
 | Operation | Time |
 |---|---|
-| One step of a loop (`SET @i += 1`, a `WHILE` test) | 120 ns |
-| One `INSERT` in a `WHILE` loop of a procedure, with its two steps | 430 ns |
-| One call of a scalar function with one statement, from a query | 240 ns |
+| One step of a loop (`SET @i += 1`, a `WHILE` test) | 125 ns |
+| One `INSERT` in a `WHILE` loop of a procedure, with its two steps | 540 ns |
+| One call of a scalar function with one statement, from a query | 260 ns |
+| One call of an inline table-valued function, from `CROSS APPLY` | 290 ns |
+| One row of a cursor loop (`FETCH`, a `SET`, the `WHILE` test) | 330 ns |
+| One `INSERT` into a table variable in a loop | 700 ns |
+
+## Adding a dialect
+
+The dialect is a value of the build, and the code asks for its properties. To add a dialect such as PostgreSQL:
+
+1. Add the name to `SQL_DIALECTS` in `CMakeLists.txt`. The build then defines `SQL_DIALECT_<NAME>`.
+2. Give the dialect its value in `enum class Dialect` (`src/internal/dialect.hpp`). `Postgresql` has one. Do not
+   change a value: the database file keeps it.
+3. Set the properties of the dialect in the same file: `kScripts` (batches with control flow, and stored routines),
+   `kTextIgnoresCase`, `kDivideByZeroFails`, `kPlusJoinsText`, `kStoredFunctions`. Add a property when the new
+   dialect differs in a new way; do not test for the dialect in the engine.
+4. Give the parser the statement loop of the dialect in `Parser::all` (`src/internal/parser.cpp`), and put its
+   forms in a file of its own, as `parser_tsql.inc` is. Turn each form into the tree that exists for it.
+5. Put the functions of the dialect in a file of their own, as `func_tsql.cpp` is, and register them in
+   `FunctionRegistry::builtins`.
+6. Use the script runner (`src/tsql_script.inc`) for a procedural language. It runs a flat list of steps
+   (`ScriptStep` in `src/internal/ast.hpp`), so a parser for PL/pgSQL needs only to make those steps. The state of
+   a batch is in `ConnectionState::Tsql`.
+7. Add a test file for the dialect to `tests/CMakeLists.txt`, as `test_tsql.cpp` is.
+
+What a new dialect does not touch: the storage, the catalog format, the planner, the executor and the C++
+interface.

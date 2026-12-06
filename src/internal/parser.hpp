@@ -32,10 +32,20 @@ struct RoutineParam
     bool output = false;
 };
 
+/// What the body of a table-valued function is (Transact-SQL).
+struct BodyKind
+{
+    bool inlineTable = false;                ///< RETURNS TABLE AS RETURN (select): the body gives the rows
+    std::string returnTable;                 ///< RETURNS @name TABLE (...): the name, in lower case
+    std::vector<std::string> returnColumns;  ///< the columns of that table
+};
+
 /// The head of a CREATE PROCEDURE or CREATE FUNCTION text, and where its body is.
 struct RoutineDef
 {
     bool function = false;
+    bool table = false;  ///< a table-valued function
+    BodyKind body;
     bool orAlter = false;
     bool mustExist = false;
     std::string schema, name;
@@ -48,7 +58,8 @@ struct RoutineDef
 RoutineDef parseRoutine(std::string_view text);
 
 /// Parses every `;`-separated statement in `text`. Throws SyntaxError.
-ParsedBatch parse(std::string_view text);
+/// `body`: the text is the body of a table-valued function.
+ParsedBatch parse(std::string_view text, const BodyKind* body = nullptr);
 
 /// Parses exactly one statement (used for stored schema SQL).
 StatementNode parseOne(std::string_view text);

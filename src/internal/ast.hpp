@@ -655,6 +655,8 @@ struct ScriptStep
         CursorFetch,       ///< `end` is the direction; the row goes to `slots`
         CursorClose,
         CursorDeallocate,
+        Collect,           ///< the rows go to the table that the function returns: column i is its column slots[i]
+        Hidden,            ///< runs `text`
     };
     static constexpr std::uint32_t kNoSlot = 0xFFFFFFFFu;
 

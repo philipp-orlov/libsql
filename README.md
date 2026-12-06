@@ -1309,7 +1309,7 @@ tool converts both ways), and the parts of the `sqlite3_*` C interface that [In 
 
 A build with `-DSQL_DIALECT=mssql` reads Transact-SQL, the language of Microsoft SQL Server, in place of the
 language of SQLite: `TOP`, `[names]`, `IDENTITY`, `ISNULL`, `CONVERT`, `DATEADD`, `OUTPUT`; batches with variables,
-`IF`, `WHILE`, `TRY ... CATCH`, `THROW` and transactions; stored procedures with `OUTPUT` parameters; and scalar
+`IF`, `WHILE`, `TRY ... CATCH`, `THROW` and transactions; stored procedures with `OUTPUT` parameters; and
 functions that queries call. The storage, the planner and the C++ interface are the same.
 
 ```sql
@@ -1328,9 +1328,14 @@ BEGIN CATCH
 END CATCH
 ```
 
-`db.exec("EXEC Transfer 1, 2, 40")` runs it. [docs/mssql.md](docs/mssql.md) lists what the build reads, where it
-differs from SQL Server (string comparison, types, result sets), and what is left (table-valued functions, cursors,
-`MERGE`).
+`db.exec("EXEC Transfer 1, 2, 40")` runs it. The build also reads cursors, table variables, table-valued functions
+with `CROSS APPLY`, `MERGE`, `UPDATE ... FROM`, `FORMAT`, and the catalog views (`sys.objects`,
+`INFORMATION_SCHEMA`). A text compares without regard to case, as in SQL Server. `Database::execAll` gives all
+result sets of a batch.
+
+A database file belongs to the dialect that made it: a build for another dialect refuses it.
+[docs/mssql.md](docs/mssql.md) lists what the build reads, where it differs from SQL Server (types, dates,
+transactions), what is left (Transact-SQL triggers), and how to add a dialect.
 
 ## Building
 

@@ -293,6 +293,7 @@
         for (;;) {
             JoinType join = JoinType::Inner;
             bool natural = false;
+            bool apply = false;
             if (acceptPunct(",")) {
                 join = JoinType::Inner;
             } else {
@@ -313,7 +314,15 @@
                 } else if (acceptKeyword("CROSS")) {
                     join = JoinType::Cross;
                 }
-                if (!acceptKeyword("JOIN")) {
+                // CROSS APPLY f(a.x) and OUTER APPLY f(a.x): a join to a function that reads the row on the left.
+                if (kMssql && at_ == mark + 1 && join == JoinType::Cross && cur().isKeyword("APPLY")) {
+                    ++at_;
+                    apply = true;
+                } else if (kMssql && at_ == mark && cur().isKeyword("OUTER") && peek().isKeyword("APPLY")) {
+                    at_ += 2;
+                    join = JoinType::Left;
+                    apply = true;
+                } else if (!acceptKeyword("JOIN")) {
                     if (at_ != mark)
                         fail();
                     break;
@@ -322,6 +331,12 @@
             FromItem item = fromItem();
             item.join = join;
             item.natural = natural;
+            if (apply) {
+                if (item.kind != FromItem::Kind::Function)
+                    throw Error(ErrorCode::Unsupported, "APPLY takes only a function");
+                if (join == JoinType::Left)
+                    item.on = literal(Value(std::int64_t(1)), cur().offset);
+            }
             if (cur().isKeyword("ON") && !peek().isKeyword("CONFLICT")) {
                 ++at_;
                 item.on = expr();
@@ -369,6 +384,8 @@
             item.alias = name();
         else if (atAlias())
             item.alias = alias();
+        if (kMssql && item.kind == FromItem::Kind::Subquery && !item.alias.empty() && cur().isPunct("("))
+            derivedColumns(item);
         if (kMssql && cur().isKeyword("WITH") && peek().isPunct("(")) {
             ++at_;
             skipParenthesized();

@@ -173,6 +173,8 @@ struct Batch
     bool script = false;       ///< the batch has steps or transaction control: the script runner runs it
     std::size_t required = 0;  ///< the parameters the caller binds: the slots up to the last that is no variable
 
+    BodyKind bodyKind;         ///< the text is the body of a table-valued function
+
     std::size_t arenaBlock = 4096;  ///< for the statements' parse arenas
 
     /// Parses with this batch's arena block size, restoring the thread's.
@@ -188,9 +190,11 @@ struct Batch
         return f();
     }
 
-    Batch(std::string_view sql, std::size_t block) : text(sql), arenaBlock(block)
+    Batch(std::string_view sql, std::size_t block, const BodyKind* body = nullptr) : text(sql), arenaBlock(block)
     {
-        ParsedBatch parsed = parsing([&] { return parse(text); });
+        if (body)
+            bodyKind = *body;
+        ParsedBatch parsed = parsing([&] { return parse(text, &bodyKind); });
         parameterNames = std::move(parsed.parameterNames);
         parameters = parameterNames.size();
         required = parameters;
@@ -226,7 +230,7 @@ struct Batch
     {
         if (fresh[k])
             return std::move(fresh[k]);
-        ParsedBatch again = parsing([&] { return parse(text); });
+        ParsedBatch again = parsing([&] { return parse(text, &bodyKind); });
         return std::make_unique<StatementNode>(std::move(again.statements[k]));
     }
 };
@@ -370,6 +374,10 @@ struct DatabaseImpl
     StatementPool statements;
     /// Transact-SQL: the stored procedures and functions made ready to run, by lowercase name.
     std::unordered_map<std::string, std::shared_ptr<CompiledRoutine>> routines;
+    /// The table-valued functions that a statement used, by name in lower case, with the id of the routine. A plan
+    /// keeps a pointer to the definition, so a definition stays until the connection closes.
+    std::unordered_map<std::string, std::pair<std::uint64_t, const TableFunctionDef*>> tableRoutines;
+    std::vector<std::unique_ptr<TableFunctionDef>> tableDefs;
     /// Finished transactions waiting to be reused.
     std::mutex poolMutex;
     std::vector<std::shared_ptr<TxnImpl>> pool;
@@ -724,6 +732,7 @@ void checkWritable(DatabaseImpl& db, const StatementMeta& m, const TxnImpl* t)
 }
 
 const FunctionDef* routineFunction(Session& s, std::string_view name, int argc);
+const TableFunctionDef* routineTableFunction(Session& s, std::string_view name);
 
 /// Runs statement k of `b` in `t`. With `atomic`, a writing statement runs in
 /// a nested level of its own so that a failure undoes it alone; DML opens
@@ -753,6 +762,7 @@ Result runOne(Batch& b, std::size_t k, TxnImpl& t, const std::vector<Value>& par
         // The planner asks the connection for the functions of the database.
         db.conn.tsql.owner = &db;
         db.conn.tsql.findFunction = &routineFunction;
+        db.conn.tsql.findTableFunction = &routineTableFunction;
     }
     ensurePlanned(b, k, t.session);
     Program& p = *b.programs[k];
@@ -2064,6 +2074,33 @@ Result Database::exec(std::string_view text, const NamedParams& params)
     internal::DatabaseImpl& db = internal::open(impl_);
     const std::shared_ptr<internal::Batch> b = db.cached(text);
     return internal::execBatch(impl_, *b, internal::bindNamed(*b, params));
+}
+
+std::vector<Result> Database::execAll(std::string_view text, const Params& params)
+{
+    std::vector<Result> all;
+    if (remote_ || !internal::kScripts) {
+        all.push_back(exec(text, params));
+        return all;
+    }
+    internal::DatabaseImpl& db = internal::open(impl_);
+    const std::shared_ptr<internal::Batch> b = db.cached(text);
+    internal::checkCount(*b, params);
+    (void)internal::execScript(impl_, nullptr, *b, params, nullptr, nullptr, &all);
+    return all;
+}
+
+std::vector<Result> Database::execAll(std::string_view text, const NamedParams& params)
+{
+    std::vector<Result> all;
+    if (remote_ || !internal::kScripts) {
+        all.push_back(exec(text, params));
+        return all;
+    }
+    internal::DatabaseImpl& db = internal::open(impl_);
+    const std::shared_ptr<internal::Batch> b = db.cached(text);
+    (void)internal::execScript(impl_, nullptr, *b, internal::bindNamed(*b, params), nullptr, nullptr, &all);
+    return all;
 }
 
 std::uint64_t Database::exec(std::string_view text, const Params& params, ResultConsumer& consumer)

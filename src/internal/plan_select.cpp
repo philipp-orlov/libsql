@@ -225,6 +225,9 @@ const Table* Planner::findTable(std::string_view schema, std::string_view name, 
 {
     if (!schema.empty()) {
         const int i = session_.storeIndex(schema);
+        // The catalog views of SQL Server are no store (see planSchemaTable).
+        if (i < 0 && kMssql && (equalsNoCase(schema, "sys") || equalsNoCase(schema, "information_schema")))
+            return nullptr;
         if (i < 0)
             throw Error(ErrorCode::NoSuchTable, "unknown database " + std::string(schema));
         store = std::size_t(i);
@@ -317,7 +320,8 @@ void Planner::setSourceFromSelect(SourceNode& src, SelectPlan& sp)
         seen.insert(toLower(n));
         src.columns.push_back(n);
         src.affinity.push_back(sp.hasAffinity[i] ? sp.affinity[i] : Affinity::Blob);
-        src.collation.push_back(sp.collation[i]);
+        // A column that is an expression with no collation of its own compares as the dialect's texts do.
+        src.collation.push_back(i < sp.collationStrength.size() && sp.collationStrength[i] ? sp.collation[i] : kDefaultCollation);
         src.hidden.push_back(false);
     }
     src.width = sp.columns;
@@ -1016,6 +1020,8 @@ void Planner::addSource(FromItem& item, CorePlan& core, Scope& scope)
             return;
         }
         const TableFunctionDef* fn = FunctionRegistry::builtins().findTable(item.name);
+        if (!fn && session_.conn && session_.conn->tsql.findTableFunction)
+            fn = session_.conn->tsql.findTableFunction(session_, item.name);
         if (!fn)
             throw Error(ErrorCode::NoSuchTable, "no such table: " + item.name);
         if (int(item.args.size()) > fn->maxArgs)
@@ -1029,7 +1035,7 @@ void Planner::addSource(FromItem& item, CorePlan& core, Scope& scope)
         for (std::size_t i = 0; i < fn->columns.size(); ++i) {
             src.columns.push_back(fn->columns[i]);
             src.affinity.push_back(Affinity::Blob);
-            src.collation.push_back(Collation::Binary);
+            src.collation.push_back(kDefaultCollation);
             src.hidden.push_back(int(i) >= fn->hiddenStart);
         }
         src.width = fn->columns.size();

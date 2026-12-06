@@ -796,6 +796,8 @@ void schemaRows(Session& s, std::size_t i, RowStore& out)
         items.push_back({v->id, "view", v->name, v->name, v->sql});
     for (const auto& t : sc.triggers)
         items.push_back({t->id, "trigger", t->name, t->table, t->sql});
+    for (const auto& r : sc.routines)
+        items.push_back({r->id, r->function ? "function" : "procedure", r->name, r->name, r->sql});
     std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.id < b.id; });
     for (const Item& it : items) {
         Value* row = out.append();
@@ -826,8 +828,172 @@ std::unique_ptr<SelectPlan> shapeOf(const std::vector<std::string>& names)
 
 }  // namespace
 
+// The catalog views of SQL Server that programs read most: sys.objects and its relatives, and INFORMATION_SCHEMA.
+// They show the main database.
+
+struct CatalogView
+{
+    const char* schema;
+    const char* name;
+    std::vector<std::string> columns;
+    void (*rows)(const Schema&, RowStore&);
+};
+
+Value* catalogRow(RowStore& out, std::initializer_list<Value> values)
+{
+    Value* row = out.append();
+    std::size_t i = 0;
+    for (const Value& v : values)
+        row[i++] = v;
+    return row;
+}
+
+const char* routineType(const Routine& r, bool description)
+{
+    if (!r.function)
+        return description ? "SQL_STORED_PROCEDURE" : "P";
+    const RoutineDef d = parseRoutine(r.sql);
+    if (!d.table)
+        return description ? "SQL_SCALAR_FUNCTION" : "FN";
+    return d.body.inlineTable ? (description ? "SQL_INLINE_TABLE_VALUED_FUNCTION" : "IF")
+                              : (description ? "SQL_TABLE_VALUED_FUNCTION" : "TF");
+}
+
+void objectRows(const Schema& sc, RowStore& out, char only)
+{
+    const auto add = [&](std::uint64_t id, const std::string& name, const char* type, const char* description,
+                         std::uint64_t parent) {
+        if (only && type[0] != only)
+            return;
+        catalogRow(out, {Value(name), Value(std::int64_t(id)), Value(std::int64_t(1)), Value(std::int64_t(parent)), Value(type),
+                         Value(description)});
+    };
+    for (const auto& t : sc.tables)
+        add(t->id, t->name, "U", "USER_TABLE", 0);
+    for (const auto& v : sc.views)
+        add(v->id, v->name, "V", "VIEW", 0);
+    for (const auto& r : sc.routines)
+        add(r->id, r->name, routineType(*r, false), routineType(*r, true), 0);
+    for (const auto& g : sc.triggers) {
+        const Table* t = sc.findTable(g->table);
+        add(g->id, g->name, "TR", "SQL_TRIGGER", t ? t->id : 0);
+    }
+}
+
+/// The name of a declared type without its length, in lower case, and the length of a character type (-1: none).
+std::string typeName(const std::string& declared, std::int64_t& length)
+{
+    length = -1;
+    const std::size_t paren = declared.find('(');
+    std::string name = toLower(declared.substr(0, paren));
+    while (!name.empty() && name.back() == ' ')
+        name.pop_back();
+    if (paren != std::string::npos && name.find("char") != std::string::npos)
+        length = equalsNoCase(declared.substr(paren + 1, 3), "max") ? -1 : std::atoll(declared.c_str() + paren + 1);
+    return name;
+}
+
+const std::vector<CatalogView>& catalogViews()
+{
+    static const std::vector<CatalogView> views = {
+        {"sys", "objects", {"name", "object_id", "schema_id", "parent_object_id", "type", "type_desc"},
+         [](const Schema& sc, RowStore& out) { objectRows(sc, out, 0); }},
+        {"sys", "tables", {"name", "object_id", "schema_id", "parent_object_id", "type", "type_desc"},
+         [](const Schema& sc, RowStore& out) { objectRows(sc, out, 'U'); }},
+        {"sys", "views", {"name", "object_id", "schema_id", "parent_object_id", "type", "type_desc"},
+         [](const Schema& sc, RowStore& out) { objectRows(sc, out, 'V'); }},
+        {"sys", "procedures", {"name", "object_id", "schema_id", "parent_object_id", "type", "type_desc"},
+         [](const Schema& sc, RowStore& out) { objectRows(sc, out, 'P'); }},
+        {"sys", "triggers", {"name", "object_id", "schema_id", "parent_id", "type", "type_desc"},
+         [](const Schema& sc, RowStore& out) { objectRows(sc, out, 'T'); }},
+        {"sys", "schemas", {"name", "schema_id"},
+         [](const Schema&, RowStore& out) { catalogRow(out, {Value("dbo"), Value(std::int64_t(1))}); }},
+        {"sys", "columns", {"object_id", "name", "column_id", "is_nullable", "is_identity", "is_computed"},
+         [](const Schema& sc, RowStore& out) {
+             for (const auto& t : sc.tables) {
+                 for (std::size_t i = 0; i < t->columns.size(); ++i) {
+                     const Column& c = t->columns[i];
+                     catalogRow(out, {Value(std::int64_t(t->id)), Value(c.name), Value(std::int64_t(i + 1)),
+                                      Value(std::int64_t(c.notNull || c.primaryKey ? 0 : 1)),
+                                      Value(std::int64_t(t->autoincrement && t->rowidAlias == int(i) ? 1 : 0)),
+                                      Value(std::int64_t(c.generated ? 1 : 0))});
+                 }
+             }
+         }},
+        {"sys", "indexes", {"object_id", "name", "index_id", "is_unique", "is_primary_key"},
+         [](const Schema& sc, RowStore& out) {
+             for (const auto& t : sc.tables) {
+                 std::int64_t n = 1;
+                 for (const Index* ix : t->indexes)
+                     catalogRow(out, {Value(std::int64_t(t->id)), Value(ix->name), Value(++n),
+                                      Value(std::int64_t(ix->unique ? 1 : 0)), Value(std::int64_t(ix->origin == 2 ? 1 : 0))});
+             }
+         }},
+        {"sys", "sql_modules", {"object_id", "definition"},
+         [](const Schema& sc, RowStore& out) {
+             for (const auto& v : sc.views)
+                 catalogRow(out, {Value(std::int64_t(v->id)), Value(v->sql)});
+             for (const auto& r : sc.routines)
+                 catalogRow(out, {Value(std::int64_t(r->id)), Value(r->sql)});
+             for (const auto& g : sc.triggers)
+                 catalogRow(out, {Value(std::int64_t(g->id)), Value(g->sql)});
+         }},
+        {"information_schema", "tables", {"TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME", "TABLE_TYPE"},
+         [](const Schema& sc, RowStore& out) {
+             for (const auto& t : sc.tables)
+                 catalogRow(out, {Value("main"), Value("dbo"), Value(t->name), Value("BASE TABLE")});
+             for (const auto& v : sc.views)
+                 catalogRow(out, {Value("main"), Value("dbo"), Value(v->name), Value("VIEW")});
+         }},
+        {"information_schema", "columns",
+         {"TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME", "COLUMN_NAME", "ORDINAL_POSITION", "COLUMN_DEFAULT", "IS_NULLABLE",
+          "DATA_TYPE", "CHARACTER_MAXIMUM_LENGTH"},
+         [](const Schema& sc, RowStore& out) {
+             for (const auto& t : sc.tables) {
+                 for (std::size_t i = 0; i < t->columns.size(); ++i) {
+                     const Column& c = t->columns[i];
+                     std::int64_t length = -1;
+                     const std::string type = typeName(c.declType, length);
+                     catalogRow(out, {Value("main"), Value("dbo"), Value(t->name), Value(c.name), Value(std::int64_t(i + 1)),
+                                      c.hasDefault ? Value(c.defaultSql) : Value(), Value(c.notNull || c.primaryKey ? "NO" : "YES"),
+                                      Value(type),
+                                      length < 0 ? Value() : Value(length)});
+                 }
+             }
+         }},
+        {"information_schema", "views", {"TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME", "VIEW_DEFINITION"},
+         [](const Schema& sc, RowStore& out) {
+             for (const auto& v : sc.views)
+                 catalogRow(out, {Value("main"), Value("dbo"), Value(v->name), Value(v->sql)});
+         }},
+        {"information_schema", "routines",
+         {"ROUTINE_CATALOG", "ROUTINE_SCHEMA", "ROUTINE_NAME", "ROUTINE_TYPE", "ROUTINE_DEFINITION"},
+         [](const Schema& sc, RowStore& out) {
+             for (const auto& r : sc.routines)
+                 catalogRow(out, {Value("main"), Value("dbo"), Value(r->name), Value(r->function ? "FUNCTION" : "PROCEDURE"),
+                                  Value(r->sql)});
+         }},
+    };
+    return views;
+}
+
 SubqueryPlan* Planner::planSchemaTable(std::string_view schema, std::string_view name)
 {
+    if (kMssql && (equalsNoCase(schema, "sys") || equalsNoCase(schema, "information_schema"))) {
+        for (const CatalogView& v : catalogViews()) {
+            if (!equalsNoCase(schema, v.schema) || !equalsNoCase(name, v.name))
+                continue;
+            SubqueryPlan* sub = newSubquery(SubqueryPlan::Kind::Rows);
+            sub->select = shapeOf(v.columns);
+            sub->width = v.columns.size();
+            sub->generator = [rows = v.rows](Ctx& c, RowStore& out) {
+                if (!c.session->stores.empty() && c.session->stores[0].catalog)
+                    rows(c.session->catalog(0).schema(), out);
+            };
+            return sub;
+        }
+        return nullptr;
+    }
     int store = -1;
     const bool master = equalsNoCase(name, "sqlite_schema") || equalsNoCase(name, "sqlite_master");
     const bool tempMaster = equalsNoCase(name, "sqlite_temp_schema") || equalsNoCase(name, "sqlite_temp_master");

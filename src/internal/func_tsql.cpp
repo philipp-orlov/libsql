@@ -1096,6 +1096,45 @@ void fnConstText(FuncContext&, int, Args, Value& out)
     out.setText("libsql");
 }
 
+/// STRING_SPLIT(text, separator): one row for each part, in the column value.
+class SplitCursor final : public TableFunctionCursor
+{
+public:
+    void open(FuncContext&, int argc, Args argv) override
+    {
+        parts_.clear();
+        at_ = 0;
+        if (argc < 2 || argv[0]->isNull() || argv[1]->isNull())
+            return;
+        std::string a, b;
+        const std::string_view s = textOf(*argv[0], a), sep = textOf(*argv[1], b);
+        if (sep.empty())
+            throw Error(ErrorCode::Runtime, "Procedure expects parameter 'separator' of type 'nchar(1)/nvarchar(1)'.");
+        std::size_t from = 0;
+        for (;;) {
+            const std::size_t hit = s.find(sep, from);
+            parts_.emplace_back(s.substr(from, hit == std::string_view::npos ? std::string_view::npos : hit - from));
+            if (hit == std::string_view::npos)
+                break;
+            from = hit + sep.size();
+        }
+    }
+    bool eof() const override { return at_ >= parts_.size(); }
+    void next(FuncContext&) override { ++at_; }
+    void column(FuncContext&, int i, Value& out) override
+    {
+        if (i == 0)
+            out.setText(parts_[at_]);
+        else
+            out.setInteger(std::int64_t(at_) + 1);
+    }
+    std::int64_t rowid() const override { return std::int64_t(at_) + 1; }
+
+private:
+    std::vector<std::string> parts_;
+    std::size_t at_ = 0;
+};
+
 void add(FunctionRegistry& r, const char* name, int minArgs, int maxArgs, ScalarFn fn, unsigned flags = kDeterministic)
 {
     FunctionDef d;
@@ -1128,6 +1167,14 @@ void registerTsqlFunctions(FunctionRegistry& r)
     add(r, "newid", 0, 0, fnNewid, 0);
     add(r, "rand", 0, 1, fnRand, 0);
 
+    TableFunctionDef split;
+    split.name = "string_split";
+    split.columns = {"value", "ordinal"};
+    split.hiddenStart = 2;
+    split.minArgs = 2;
+    split.maxArgs = 3;
+    split.make = [] { return std::unique_ptr<TableFunctionCursor>(new SplitCursor()); };
+    r.addTable(std::move(split));
     add(r, "patindex", 2, 2, fnPatindex);
     add(r, "str", 1, 3, fnStr);
     add(r, "translate", 3, 3, fnTranslate);

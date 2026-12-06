@@ -827,6 +827,8 @@ struct ConnectionState
         void* owner = nullptr;  ///< the DatabaseImpl
         /// Finds a function of the database for the planner, as a function of this connection.
         const FunctionDef* (*findFunction)(Session&, std::string_view name, int argc) = nullptr;
+        /// The same for a table-valued function in FROM.
+        const TableFunctionDef* (*findTableFunction)(Session&, std::string_view name) = nullptr;
     } tsql;
 };
 

@@ -476,6 +476,126 @@ TEST(formatsAndStyles)
              "[  123.46]|*****|2*(3+4)|2|3|2024-02-29|dbo|5");
 }
 
+TEST(tableValuedFunctions)
+{
+    tst::Scratch scratch("tsql-tvf");
+    {
+        Database db = scratch.open();
+        db.exec("CREATE TABLE Orders (Id INT PRIMARY KEY, Customer VARCHAR(20), Amount DECIMAL(10, 2))");
+        db.exec("INSERT INTO Orders VALUES (1, 'ann', 10), (2, 'ann', 25), (3, 'bob', 7), (4, 'cid', 100)");
+        // An inline function: the columns are the columns of its SELECT.
+        db.exec("CREATE FUNCTION dbo.OrdersOf (@c VARCHAR(20), @min DECIMAL(10, 2)) RETURNS TABLE AS\n"
+                "RETURN (SELECT Id, Amount AS Total FROM Orders WHERE Customer = @c AND Amount >= @min)");
+        CHECK_EQ(flatten(db.exec("SELECT * FROM dbo.OrdersOf('ANN', 5) ORDER BY Id")), "1|10;2|25");
+        CHECK_EQ(flatten(db.exec("SELECT o.Total, x.Id FROM OrdersOf('ann', 20) AS o JOIN Orders x ON x.Id = o.Id")), "25|2");
+        // A function with a body: it fills the table that it returns.
+        db.exec("CREATE FUNCTION Split2 (@s VARCHAR(100), @sep CHAR(1)) RETURNS @parts TABLE (pos INT, item VARCHAR(100)) AS\n"
+                "BEGIN\n"
+                "    DECLARE @i INT = 1, @at INT\n"
+                "    WHILE LEN(@s) > 0\n"
+                "    BEGIN\n"
+                "        SET @at = CHARINDEX(@sep, @s)\n"
+                "        IF @at = 0 BEGIN INSERT INTO @parts VALUES (@i, @s); BREAK END\n"
+                "        INSERT @parts (item, pos) SELECT LEFT(@s, @at - 1), @i\n"
+                "        SET @s = SUBSTRING(@s, @at + 1, 100)\n"
+                "        SET @i += 1\n"
+                "    END\n"
+                "    RETURN\n"
+                "END");
+        CHECK_EQ(flatten(db.exec("SELECT pos, item FROM dbo.Split2('a,bb,ccc', ',') ORDER BY pos DESC")), "3|ccc;2|bb;1|a");
+        CHECK_EQ(only(db.exec("SELECT COUNT(*) FROM Split2('x y z', ' ') s JOIN Split2('z y', ' ') t ON t.item = s.item")), "2");
+        // APPLY: the function reads the row on the left.
+        CHECK_EQ(flatten(db.exec("SELECT c.Customer, o.Id FROM (SELECT DISTINCT Customer FROM Orders) c "
+                                 "CROSS APPLY dbo.OrdersOf(c.Customer, 8) o ORDER BY o.Id")),
+                 "ann|1;ann|2;cid|4");
+        CHECK_EQ(flatten(db.exec("SELECT c.Customer, o.Id FROM (SELECT DISTINCT Customer FROM Orders) c "
+                                 "OUTER APPLY dbo.OrdersOf(c.Customer, 20) o ORDER BY c.Customer")),
+                 "ann|2;bob|NULL;cid|4");
+        CHECK_EQ(flatten(db.exec("SELECT o.Id, s.value FROM Orders o CROSS APPLY STRING_SPLIT('x,y', ',') s WHERE o.Id = 1")),
+                 "1|x;1|y");
+        // The function goes on after a change of the schema, and after ALTER.
+        db.exec("CREATE TABLE Other (a INT)");
+        CHECK_EQ(only(db.exec("SELECT COUNT(*) FROM OrdersOf('ann', 0)")), "2");
+        CHECK_EQ(only(db.exec("SELECT COUNT(*) FROM Split2('1-2-3-4', '-')")), "4");
+        db.exec("ALTER FUNCTION OrdersOf (@c VARCHAR(20), @min DECIMAL(10, 2)) RETURNS TABLE AS RETURN SELECT Id FROM Orders "
+                "WHERE Customer = @c");
+        CHECK_EQ(flatten(db.exec("SELECT * FROM OrdersOf('bob', 0)")), "3");
+        CHECK_THROWS(db.exec("SELECT dbo.OrdersOf('a', 1)"), ErrorCode::Runtime);
+        CHECK_THROWS(db.exec("SELECT * FROM OrdersOf('a')"), ErrorCode::InvalidArgument);
+    }
+    Database db = scratch.open();
+    CHECK_EQ(flatten(db.exec("SELECT item FROM Split2('p|q', '|') ORDER BY pos")), "p;q");
+    db.exec("DROP FUNCTION OrdersOf");
+    CHECK_THROWS(db.exec("SELECT * FROM OrdersOf('bob', 0)"), ErrorCode::NoSuchTable);
+}
+
+TEST(mergeStatement)
+{
+    tst::Scratch scratch("tsql-merge");
+    Database db = scratch.open();
+    db.exec("CREATE TABLE Stock (Sku VARCHAR(10) PRIMARY KEY, Qty INT, Note VARCHAR(20))");
+    db.exec("INSERT INTO Stock VALUES ('a', 5, ''), ('b', 1, ''), ('c', 9, '')");
+    db.exec("CREATE TABLE Delta (Sku VARCHAR(10), Change INT)");
+    db.exec("INSERT INTO Delta VALUES ('A', 3), ('b', -1), ('d', 7)");
+    db.exec("MERGE INTO Stock AS t USING Delta AS s ON t.Sku = s.Sku\n"
+            "WHEN MATCHED AND t.Qty + s.Change <= 0 THEN DELETE\n"
+            "WHEN MATCHED THEN UPDATE SET t.Qty = t.Qty + s.Change, Note = 'upd'\n"
+            "WHEN NOT MATCHED BY TARGET THEN INSERT (Sku, Qty, Note) VALUES (s.Sku, s.Change, 'new')\n"
+            "WHEN NOT MATCHED BY SOURCE THEN UPDATE SET Note = 'old';");
+    CHECK_EQ(flatten(db.exec("SELECT Sku, Qty, Note FROM Stock ORDER BY Sku")), "a|8|upd;c|9|old;d|7|new");
+    // A derived table with the names of its columns as the source.
+    db.exec("MERGE Stock t USING (VALUES ('a', 100), ('z', 1)) AS s (Sku, Qty) ON t.Sku = s.Sku\n"
+            "WHEN MATCHED THEN UPDATE SET Qty = s.Qty\n"
+            "WHEN NOT MATCHED THEN INSERT (Sku, Qty) VALUES (s.Sku, s.Qty);");
+    CHECK_EQ(flatten(db.exec("SELECT Sku, Qty FROM Stock ORDER BY Sku")), "a|100;c|9;d|7;z|1");
+    // The usual procedure that adds a row or changes it.
+    db.exec("CREATE PROCEDURE Put @sku VARCHAR(10), @n INT AS\n"
+            "MERGE Stock AS t USING (SELECT @sku AS Sku, @n AS Qty) AS s ON t.Sku = s.Sku\n"
+            "WHEN MATCHED THEN UPDATE SET Qty = t.Qty + s.Qty\n"
+            "WHEN NOT MATCHED THEN INSERT (Sku, Qty) VALUES (s.Sku, s.Qty);");
+    db.exec("EXEC Put 'q', 4; EXEC Put 'Q', 4");
+    CHECK_EQ(only(db.exec("SELECT Qty FROM Stock WHERE Sku = 'q'")), "8");
+    CHECK_EQ(flatten(db.exec("SELECT x.a, x.b FROM (SELECT 1, 'p' UNION ALL SELECT 2, 'q') AS x (a, b) ORDER BY a DESC")), "2|q;1|p");
+    CHECK_THROWS(db.exec("MERGE Stock t USING Delta s ON t.Sku = s.Sku WHEN MATCHED THEN INSERT (Sku) VALUES (s.Sku);"),
+                 ErrorCode::SyntaxError);
+}
+
+TEST(catalogViewsAndAllResultSets)
+{
+    tst::Scratch scratch("tsql-catalog");
+    Database db = scratch.open();
+    db.exec("CREATE TABLE Orders (Id INT IDENTITY PRIMARY KEY, Customer VARCHAR(20) NOT NULL, Amount DECIMAL(10, 2) DEFAULT 0)");
+    db.exec("CREATE VIEW V1 AS SELECT Id FROM Orders");
+    db.exec("CREATE PROCEDURE P1 AS BEGIN SELECT 1 AS a; SELECT 2 AS b, 3 AS c END");
+    db.exec("CREATE FUNCTION F1 () RETURNS INT AS BEGIN RETURN 1 END");
+    db.exec("CREATE FUNCTION T1 () RETURNS TABLE AS RETURN SELECT 1 AS a");
+    CHECK_EQ(flatten(db.exec("SELECT name, type FROM sys.objects ORDER BY object_id")), "Orders|U;V1|V;P1|P;F1|FN;T1|IF");
+    CHECK_EQ(flatten(db.exec("SELECT c.name, c.is_nullable, c.is_identity FROM sys.columns c JOIN sys.tables t "
+                             "ON t.object_id = c.object_id WHERE t.name = 'orders' ORDER BY c.column_id")),
+             "Id|0|1;Customer|0|0;Amount|1|0");
+    CHECK_EQ(flatten(db.exec("SELECT TABLE_NAME, TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES ORDER BY TABLE_NAME")),
+             "Orders|BASE TABLE;V1|VIEW");
+    CHECK_EQ(flatten(db.exec("SELECT COLUMN_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH, IS_NULLABLE FROM INFORMATION_SCHEMA.COLUMNS "
+                             "WHERE TABLE_NAME = 'Orders' AND COLUMN_NAME = 'customer'")),
+             "Customer|varchar|20|NO");
+    CHECK_EQ(flatten(db.exec("SELECT ROUTINE_NAME, ROUTINE_TYPE FROM INFORMATION_SCHEMA.ROUTINES ORDER BY 1")),
+             "F1|FUNCTION;P1|PROCEDURE;T1|FUNCTION");
+    // The usual start of a script that makes a procedure again.
+    db.exec("IF EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'[dbo].[F1]') AND type IN (N'FN', N'IF')) "
+            "DROP FUNCTION [dbo].[F1]");
+    CHECK_EQ(only(db.exec("SELECT COUNT(*) FROM sys.objects WHERE type = 'FN'")), "0");
+    CHECK_EQ(only(db.exec("SELECT COUNT(*) FROM mydb.dbo.Orders")), "0");
+    CHECK_EQ(only(db.exec("CREATE TABLE #t (a INT); SELECT CASE WHEN OBJECT_ID('tempdb..#t') IS NOT NULL THEN 'yes' END")), "yes");
+    // All result sets of a batch.
+    const std::vector<Result> all = db.execAll("SELECT 'first'; EXEC P1; INSERT INTO Orders (Customer) VALUES ('x'); SELECT COUNT(*) FROM Orders");
+    CHECK_EQ(all.size(), std::size_t(4));
+    CHECK_EQ(flatten(all[0]), "first");
+    CHECK_EQ(flatten(all[1]), "1");
+    CHECK_EQ(flatten(all[2]), "2|3");
+    CHECK_EQ(flatten(all[3]), "1");
+    CHECK_EQ(flatten(db.exec("EXEC P1")), "2|3");
+}
+
 int main()
 {
     return tst::runAll("tsql");
