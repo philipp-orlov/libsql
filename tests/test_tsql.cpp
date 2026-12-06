@@ -728,6 +728,41 @@ TEST(gotoWaitforFetchAndOutputDeleted)
              "x 7");
 }
 
+TEST(tableVariablesInFunctions)
+{
+    tst::Scratch scratch("tsql-memtables");
+    Database db = scratch.open();
+    db.exec("CREATE TABLE t (id INT PRIMARY KEY, v INT)");
+    db.exec("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)");
+    // A function cannot write, so its table variables are in memory.
+    db.exec("CREATE FUNCTION Top2 () RETURNS INT AS BEGIN\n"
+            "    DECLARE @x TABLE (id INT, v VARCHAR(10))\n"
+            "    INSERT INTO @x SELECT id, v FROM t WHERE v >= 20\n"
+            "    INSERT @x (v, id) VALUES ('7', 9)\n"
+            "    DECLARE @s INT\n"
+            "    SELECT @s = SUM(x.id) FROM @x x JOIN t ON t.id = x.id\n"
+            "    RETURN @s + (SELECT COUNT(*) FROM @x WHERE v = '7')\n"
+            "END");
+    CHECK_EQ(flatten(db.exec("SELECT dbo.Top2(), dbo.Top2()")), "6|6");
+    // The body reads the table that the function returns.
+    db.exec("CREATE FUNCTION Uniq (@s VARCHAR(100)) RETURNS @r TABLE (item VARCHAR(20), n INT) AS BEGIN\n"
+            "    DECLARE @p TABLE (item VARCHAR(20))\n"
+            "    INSERT INTO @p SELECT value FROM STRING_SPLIT(@s, ',')\n"
+            "    INSERT INTO @r SELECT item, COUNT(*) FROM @p GROUP BY item\n"
+            "    IF NOT EXISTS (SELECT 1 FROM @r WHERE item = 'zz') INSERT INTO @r VALUES ('zz', 0)\n"
+            "    RETURN\n"
+            "END");
+    CHECK_EQ(flatten(db.exec("SELECT item, n FROM dbo.Uniq('a,b,A,c') ORDER BY item")), "a|2;b|1;c|1;zz|0");
+    CHECK_EQ(flatten(db.exec("SELECT t.id, u.n FROM t CROSS APPLY dbo.Uniq('x,x') u WHERE u.item = 'x' ORDER BY t.id")),
+             "1|2;2|2;3|2");
+    // Each call has tables of its own.
+    db.exec("CREATE FUNCTION Rec (@n INT) RETURNS INT AS BEGIN DECLARE @x TABLE (a INT); INSERT INTO @x VALUES (@n);\n"
+            "IF @n > 0 RETURN dbo.Rec(@n - 1) + (SELECT a FROM @x); RETURN 0 END");
+    CHECK_EQ(only(db.exec("SELECT dbo.Rec(4)")), "10");
+    CHECK_THROWS(db.exec("CREATE FUNCTION Bad () RETURNS INT AS BEGIN DECLARE @x TABLE (a INT); DELETE FROM @x; RETURN 1 END"),
+                 ErrorCode::Unsupported);
+}
+
 TEST(openJson)
 {
     tst::Scratch scratch("tsql-openjson");

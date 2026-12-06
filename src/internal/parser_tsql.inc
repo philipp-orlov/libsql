@@ -471,20 +471,20 @@
                 fail();
             if (paren)
                 expectPunct(")");
-        } else if (t.isKeyword("INSERT") && returnTableAhead()) {
-            // INSERT INTO the table that the function returns: the rows of the SELECT are rows of the function.
+        } else if (t.isKeyword("INSERT") && memTableAhead()) {
+            // INSERT INTO a table in memory (a table variable of a function, or the table that it returns).
             ++at_;
             acceptKeyword("INTO");
-            ++at_;
+            const MemTable target = memTables_[toLower(take().text)];
             std::vector<std::uint32_t> slots;
             if (cur().isPunct("(") && !peek().isKeyword("SELECT") && !peek().isKeyword("WITH") && !peek().isKeyword("VALUES")) {
                 ++at_;
                 do {
                     const std::string column = name();
                     std::size_t at = 0;
-                    while (at < body_.returnColumns.size() && !equalsNoCase(body_.returnColumns[at], column))
+                    while (at < target.columns.size() && !equalsNoCase(target.columns[at], column))
                         ++at;
-                    if (at == body_.returnColumns.size())
+                    if (at == target.columns.size())
                         failWith("Invalid column name '" + column + "'.");
                     slots.push_back(std::uint32_t(at));
                 } while (acceptPunct(","));
@@ -500,7 +500,9 @@
             node.step->kind = ScriptStep::Kind::Collect;
             node.step->query = true;
             node.step->slots = std::move(slots);
-            node.step->end = body_.returnColumns.size();
+            node.step->end = target.columns.size();
+            node.step->target = target.index;
+            node.step->names = target.types;
         } else if (t.isKeyword("RETURN")) {
             ++at_;
             emitStep(out, ScriptStep::Kind::Return, [&](ScriptStep&, std::vector<ResultColumn>& c) {
@@ -716,6 +718,26 @@
             fail();
         const std::uint32_t from = cur().offset;
         skipParenthesized();
+        if (body_.function) {
+            // A function cannot write: the rows stay in memory.
+            const std::string create = "CREATE TABLE r " + std::string(text_.substr(from, prevEnd() - from));
+            Parser columns(create);
+            const ParsedBatch parsed = columns.all();
+            MemTable m;
+            m.index = 1;
+            for (const auto& other : memTables_)
+                m.index = std::max(m.index, other.second.index + 1);
+            for (const ColumnDef& c : std::get<CreateTableStmt>(parsed.statements.at(0).body).columns) {
+                m.columns.push_back(c.name);
+                m.types.push_back(c.type);
+            }
+            if (m.columns.size() > 64)
+                throw Error(ErrorCode::Unsupported, "a table variable of a function has 64 columns at most");
+            const std::size_t index = m.index;
+            memTables_[toLower(v.text)] = std::move(m);
+            out[emitStep(out, ScriptStep::Kind::MemTable)].step->target = index;
+            return;
+        }
         std::string table = tableVarName(v.text);
         const std::string target = "temp.[" + table + "]";
         std::string sql = "CREATE TABLE IF NOT EXISTS " + target + " " + std::string(text_.substr(from, prevEnd() - from)) +
@@ -745,12 +767,38 @@
         return head;
     }
 
-    bool returnTableAhead() const
+    bool memTableAhead() const
     {
-        if (body_.returnTable.empty())
-            return false;
         const Token& target = peek(1).isKeyword("INTO") ? peek(2) : peek(1);
-        return target.kind == Tok::Parameter && toLower(target.text) == body_.returnTable;
+        return target.kind == Tok::Parameter && memTables_.count(toLower(target.text)) != 0;
+    }
+
+    /// FROM @t in a function: the rows that the frame has in memory, with the names of the columns.
+    FromItem memSource(const MemTable& m)
+    {
+        const std::uint32_t begin = cur().offset;
+        ++at_;
+        FromItem item;
+        item.kind = FromItem::Kind::Subquery;
+        auto sel = std::make_unique<SelectStmt>();
+        SelectCore core;
+        for (std::size_t i = 0; i < m.columns.size(); ++i) {
+            ExprPtr c = makeExpr(ExprKind::Column);
+            c->name = "c" + std::to_string(i);
+            c->begin = begin;
+            c->end = prevEnd();
+            ResultColumn rc = column(std::move(c));
+            rc.alias = m.columns[i];
+            core.columns.push_back(std::move(rc));
+        }
+        FromItem rows;
+        rows.kind = FromItem::Kind::Function;
+        rows.name = "tsql_rows";
+        rows.args.push_back(literal(Value(std::int64_t(m.index)), begin));
+        core.from.push_back(std::move(rows));
+        sel->cores.push_back(std::move(core));
+        item.subquery = std::move(sel);
+        return item;
     }
 
     bool insertExecAhead() const
@@ -974,7 +1022,7 @@
             }
         }
         if (acceptKeyword("FUNCTION"))
-            d.function = true;
+            d.function = d.body.function = true;
         else if (!acceptKeyword("PROC"))
             expectKeyword("PROCEDURE");
         qualifiedName(d.schema, d.name);

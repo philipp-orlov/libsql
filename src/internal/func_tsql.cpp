@@ -1146,6 +1146,40 @@ private:
     std::size_t at_ = 0;
 };
 
+/// tsql_rows(k): the rows of a table that the batch that runs now has in memory (a table variable of a function, or
+/// the table that the function returns for k = 0). The columns are c0 to c63.
+class MemRowsCursor final : public TableFunctionCursor
+{
+public:
+    void open(FuncContext& ctx, int argc, Args argv) override
+    {
+        rows_.clear();
+        at_ = 0;
+        if (argc < 1 || !ctx.conn || ctx.conn->tsql.memFrames.empty())
+            return;
+        const auto& frame = ctx.conn->tsql.memFrames.back();
+        const std::int64_t k = argv[0]->toInteger();
+        if (k == 0)
+            rows_ = *frame.returned;
+        else if (std::size_t(k) <= frame.tables->size())
+            rows_ = (*frame.tables)[std::size_t(k) - 1];
+    }
+    bool eof() const override { return at_ >= rows_.size(); }
+    void next(FuncContext&) override { ++at_; }
+    void column(FuncContext&, int i, Value& out) override
+    {
+        if (i >= 0 && std::size_t(i) < rows_[at_].size())
+            out = rows_[at_][std::size_t(i)];
+        else
+            out.setNull();
+    }
+    std::int64_t rowid() const override { return std::int64_t(at_) + 1; }
+
+private:
+    std::vector<std::vector<Value>> rows_;
+    std::size_t at_ = 0;
+};
+
 void add(FunctionRegistry& r, const char* name, int minArgs, int maxArgs, ScalarFn fn, unsigned flags = kDeterministic)
 {
     FunctionDef d;
@@ -1186,6 +1220,15 @@ void registerTsqlFunctions(FunctionRegistry& r)
     split.maxArgs = 3;
     split.make = [] { return std::unique_ptr<TableFunctionCursor>(new SplitCursor()); };
     r.addTable(std::move(split));
+    TableFunctionDef rows;
+    rows.name = "tsql_rows";
+    for (int i = 0; i < 64; ++i)
+        rows.columns.push_back("c" + std::to_string(i));
+    rows.columns.push_back("k");
+    rows.hiddenStart = 64;
+    rows.minArgs = rows.maxArgs = 1;
+    rows.make = [] { return std::unique_ptr<TableFunctionCursor>(new MemRowsCursor()); };
+    r.addTable(std::move(rows));
     add(r, "patindex", 2, 2, fnPatindex);
     add(r, "str", 1, 3, fnStr);
     add(r, "translate", 3, 3, fnTranslate);

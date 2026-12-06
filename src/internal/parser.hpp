@@ -39,6 +39,7 @@ struct BodyKind
     std::string returnTable;                 ///< RETURNS @name TABLE (...): the name, in lower case
     std::vector<std::string> returnColumns;  ///< the columns of that table
     std::string trigger;                     ///< the body of a trigger: its name, in lower case
+    bool function = false;                   ///< the body of a function: a table variable is in memory
 };
 
 /// The head of a CREATE PROCEDURE or CREATE FUNCTION text, and where its body is.

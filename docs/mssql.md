@@ -118,6 +118,8 @@ no `;` between them.
   A second `BEGIN TRANSACTION` counts, and the transaction ends at the last `COMMIT`.
 - Dynamic SQL: `EXEC (text)` and `EXEC sp_executesql text, declarations, arguments`, with `OUTPUT` arguments.
 - Session options (`SET NOCOUNT ON`, `SET XACT_ABORT ON`, ...) and `USE`: read, with no effect.
+- In the `sql` tool of a `mssql` build, a line with `GO` runs the batch, as in `sqlcmd`. `sql::dialect()` gives
+  the dialect of the build.
 - `GO` alone on a line ends a part of a script. `CREATE PROCEDURE` and `CREATE FUNCTION` take the text to the next
   `GO` line or to the end.
 
@@ -169,8 +171,9 @@ SELECT c.Name, o.Total FROM Customers c CROSS APPLY dbo.OrdersOf(c.Name) o WHERE
 - `CREATE FUNCTION`, `CREATE OR ALTER`, `ALTER`, `DROP FUNCTION [IF EXISTS]`.
 - The body can have variables, control flow, cursors and queries. It can call functions and itself.
 - A function reads the data that the statement that calls it sees. It cannot change the database or control a
-  transaction. Thus a function cannot declare a table variable.
-- In a function with a body, the table that it returns takes `INSERT` only. The body cannot read it.
+  transaction.
+- A table variable of a function, and the table that a function returns, are in memory. They take `INSERT` and
+  `SELECT`, not `UPDATE` or `DELETE`, and they have 64 columns at most.
 - Call a scalar function as `dbo.name(...)` or `name(...)`. Use a table-valued function in `FROM` or after `APPLY`.
 
 ## Triggers
@@ -212,7 +215,7 @@ END
 | `0x1F` | An integer, not a binary value. Write a blob as `X'1F'`. |
 | Batch without `BEGIN TRANSACTION` | The whole batch is one transaction: an error that no `CATCH` takes undoes all of it. |
 | A failed statement in a transaction | Undoes only that statement, as SQL Server does with `XACT_ABORT OFF`. |
-| Table variables | A table variable is a temporary table: `ROLLBACK` undoes its changes. A routine that calls itself cannot declare one. |
+| Table variables | In a batch or a procedure, a table variable is a temporary table: `ROLLBACK` undoes its changes, and a procedure that calls itself cannot declare one. In a function, see the section on functions. |
 | Cursors | Static: the cursor reads all rows at `OPEN`. A cursor belongs to its batch or routine. `WHERE CURRENT OF` is not read. |
 | `MERGE` | Runs as separate statements: the `BY SOURCE` clauses, then the `MATCHED` clauses, then the `INSERT`. Two rows of the source that match one row of the target give no error. `OUTPUT` and `$action` are not read. `@@ROWCOUNT` is the count of the last of these statements. |
 | `UPDATE`/`DELETE ... FROM` | An outer join to the target is not read. |
@@ -226,18 +229,17 @@ END
 
 ## What is left
 
-In the order that I would do it:
+In the order of the plan:
 
-1. Table variables and reads of the returned table in functions. A function runs in the transaction of a statement
-   that reads, so it has no place to write now.
+1. `UPDATE` and `DELETE` of a table variable in a function.
 2. `OUTPUT` in `MERGE`, an outer join to the target of `UPDATE ... FROM`, `APPLY` with a subquery.
 3. Comparison without case for letters outside ASCII.
 4. `PIVOT`, `TOP ... PERCENT`, `WITH TIES`, `FOR XML`, `FOR JSON`, sequences (`NEXT VALUE FOR`).
 5. `INSTEAD OF` triggers, cursor variables, `sp_help` and the other system procedures.
 6. Exact `DECIMAL` arithmetic, and `DATETIMEOFFSET` with its zone.
 7. The TDS protocol, for the client programs of SQL Server.
-8. The `sql` tool: it runs in a `mssql` build and lists procedures in `sqlite_schema`, but its prompt does not
-   know `GO`, and its demo database is a file of the SQLite dialect.
+8. The `sql` tool: its demo database is a file of the SQLite dialect, and it shows only the last result set of a
+   batch.
 
 ## How it works
 
@@ -255,7 +257,8 @@ In the order that I would do it:
   such a trigger, the writer keeps each row that it changes. When the statement ends, the runner puts the rows into
   the temporary tables `inserted#name` and `deleted#name` and runs the body as a batch, in the nested level of the
   statement.
-- **Table variables.** A table variable is a temporary table. Its name has the hash of the batch text, so two
+- **Table variables.** In a function, the frame of the call keeps the rows, and `FROM @t` reads them through the
+  table function `tsql_rows`. In a batch or a procedure, a table variable is a temporary table. Its name has the hash of the batch text, so two
   routines that declare the same name get two tables. The table stays for the connection and is emptied at each
   declaration, so a call of a routine changes no schema after the first.
 

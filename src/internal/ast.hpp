@@ -661,9 +661,12 @@ struct ScriptStep
         CursorFetch,       ///< `end` is the direction; the row goes to `slots`
         CursorClose,
         CursorDeallocate,
-        Collect,           ///< the rows go to the table that the function returns: column i is its column slots[i]
+        /// The rows go to a table in memory: column i is its column slots[i]. `target` 0 is the table that the function
+        /// returns; `names` are the types of the columns.
+        Collect,
         Hidden,            ///< runs `text`
         Wait,              ///< WAITFOR DELAY: the value is the time, as 'hh:mm:ss.fff'
+        MemTable,          ///< DECLARE @t TABLE in a function: empties the table `target` that the frame has in memory
     };
     static constexpr std::uint32_t kNoSlot = 0xFFFFFFFFu;
 

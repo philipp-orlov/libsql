@@ -1080,6 +1080,9 @@ private:
 /// Library version, as "major.minor.year.monthday", for example "1.0.26.1205".
 const char* version() noexcept;
 
+/// The SQL dialect that this build reads: "sqlite" or "mssql" (the CMake value SQL_DIALECT).
+const char* dialect() noexcept;
+
 /// True when `text` ends with a complete SQL statement: a `;` that is outside
 /// quotes, comments and CREATE TRIGGER bodies (sqlite3_complete).
 bool complete(std::string_view text);

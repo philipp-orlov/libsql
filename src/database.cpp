@@ -2540,6 +2540,11 @@ const char* version() noexcept
     return "1.0.26.1205";
 }
 
+const char* dialect() noexcept
+{
+    return internal::dialectName(internal::kDialect);
+}
+
 bool complete(std::string_view text)
 {
     return internal::isCompleteStatement(text);

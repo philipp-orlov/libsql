@@ -829,6 +829,14 @@ struct ConnectionState
         Session* session = nullptr;
         void* txn = nullptr;
         void* owner = nullptr;  ///< the DatabaseImpl
+        /// The tables in memory of the batches and routines that run now, innermost last: the table that a function
+        /// returns, and the table variables of a function.
+        struct MemFrame
+        {
+            std::vector<std::vector<Value>>* returned = nullptr;
+            std::vector<std::vector<std::vector<Value>>>* tables = nullptr;
+        };
+        std::vector<MemFrame> memFrames;
         /// The rows that the statement that runs now changed in a table with a Transact-SQL trigger.
         struct Changed
         {

@@ -215,7 +215,19 @@ public:
     Parser(const Parser&) = delete;
     Parser& operator=(const Parser&) = delete;
 
-    void bodyKind(const BodyKind& kind) { body_ = kind; }
+    /// A table variable of a function, and the table that a function returns: the rows are in memory.
+    struct MemTable
+    {
+        std::size_t index = 0;  ///< 0 for the table that the function returns
+        std::vector<std::string> columns, types;
+    };
+
+    void bodyKind(const BodyKind& kind)
+    {
+        body_ = kind;
+        if (!body_.returnTable.empty())
+            memTables_[body_.returnTable] = MemTable{0, body_.returnColumns, {}};
+    }
 
     ParsedBatch all()
     {
@@ -347,8 +359,8 @@ private:
         // A table variable is a temporary table.
         if (kMssql && cur().kind == Tok::Parameter) {
             const auto it = tableVars_.find(toLower(cur().text));
-            if (it == tableVars_.end() && !body_.returnTable.empty() && toLower(cur().text) == body_.returnTable)
-                throw Error(ErrorCode::Unsupported, "the table that a function returns takes only INSERT");
+            if (it == tableVars_.end() && memTables_.count(toLower(cur().text)))
+                throw Error(ErrorCode::Unsupported, "in a function, a table variable takes only INSERT and SELECT");
             if (it == tableVars_.end())
                 failWith("Must declare the table variable \"" + cur().text + "\".");
             ++at_;
@@ -708,6 +720,7 @@ private:
     std::vector<TsqlType> varTypes_;      ///< the declared type of each variable, by slot
     std::vector<std::uint8_t> declared_;  ///< 1 for a declared variable, by slot
     std::vector<std::uint32_t> assign_;   ///< the variables that the SELECT being parsed assigns
+    std::unordered_map<std::string, MemTable> memTables_;  ///< by @name, in lower case
     std::vector<Loop> loops_;
     /// The labels of the batch, in lower case, and the GOTO steps that wait for one.
     std::unordered_map<std::string, std::size_t> labels_;

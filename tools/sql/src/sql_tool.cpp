@@ -398,8 +398,11 @@ int prompt(Database& db, Settings& settings)
     std::string pending;
     char line[4096];
 
+    // In the Transact-SQL dialect a line with GO runs the batch, as in sqlcmd: a procedure has many statements.
+    const bool batches = std::string_view(dialect()) == "mssql";
     if (tty)
-        std::printf("libsql %s -- .help for commands, .quit to leave\n", version());
+        std::printf("libsql %s -- .help for commands, .quit to leave%s\n", version(),
+                    batches ? "; GO on a line runs the batch" : "");
     for (;;) {
         if (tty) {
             std::printf("%s ", pending.empty() ? "sql>" : "...>");
@@ -417,9 +420,21 @@ int prompt(Database& db, Settings& settings)
             }
             continue;
         }
-        pending += line;
-        if (!sql::complete(pending))
-            continue;
+        if (batches) {
+            std::string_view word(line);
+            while (!word.empty() && (word.back() == '\n' || word.back() == '\r' || word.back() == ' ' || word.back() == '\t'))
+                word.remove_suffix(1);
+            while (!word.empty() && (word.front() == ' ' || word.front() == '\t'))
+                word.remove_prefix(1);
+            if (word.size() != 2 || (word[0] != 'G' && word[0] != 'g') || (word[1] != 'O' && word[1] != 'o')) {
+                pending += line;
+                continue;
+            }
+        } else {
+            pending += line;
+            if (!sql::complete(pending))
+                continue;
+        }
         if (!blank(pending))
             run(db, settings, pending);
         pending.clear();

@@ -34,6 +34,7 @@ struct ScriptFrame
     std::unordered_map<std::size_t, Cursor> cursors;  ///< by the statement of DECLARE CURSOR
     std::vector<std::size_t> tableVars;               ///< the DECLARE @t TABLE steps that ran
     std::vector<std::string> temps;                   ///< the temporary tables a routine made: dropped at its end
+    std::vector<std::vector<std::vector<Value>>> mem; ///< the table variables of a function
 };
 
 struct ScriptReturn
@@ -591,6 +592,12 @@ void runScript(ScriptEnv& env, Batch& b, std::vector<Value>& vars, ScriptReturn&
         std::size_t base;
         ~Live() { ts.liveTables.resize(base); }
     } live{ts, ts.liveTables.size()};
+    ts.memFrames.push_back({&ret.rows, &frame.mem});
+    struct Mem
+    {
+        ConnectionState::Tsql& ts;
+        ~Mem() { ts.memFrames.pop_back(); }
+    } mem{ts};
     // A temporary table that a routine made goes at the end of the routine.
     const auto dropTemps = [&] {
         for (const std::string& name : frame.temps)
@@ -854,7 +861,15 @@ void runFrame(ScriptEnv& env, Batch& b, std::vector<Value>& vars, ScriptReturn& 
                     }
                     break;
                 }
-                case ScriptStep::Kind::Collect:
+                case ScriptStep::Kind::MemTable:
+                    if (frame.mem.size() < step->target)
+                        frame.mem.resize(step->target);
+                    frame.mem[step->target - 1].clear();
+                    break;
+                case ScriptStep::Kind::Collect: {
+                    if (frame.mem.size() < step->target)
+                        frame.mem.resize(step->target);
+                    std::vector<std::vector<Value>>& table = step->target ? frame.mem[step->target - 1] : ret.rows;
                     for (std::size_t k = 0; k < r.size(); ++k) {
                         std::vector<Value> made(step->end);
                         for (std::size_t i = 0; i < columns; ++i) {
@@ -864,11 +879,14 @@ void runFrame(ScriptEnv& env, Batch& b, std::vector<Value>& vars, ScriptReturn& 
                                                                 "table definition.");
                             made[to] = r.at(k).at(i);
                             made[to].own();
+                            if (to < step->names.size())
+                                bindAs(made[to], step->names[to]);
                         }
-                        ret.rows.push_back(std::move(made));
+                        table.push_back(std::move(made));
                     }
                     ts.rowCount = std::int64_t(r.size());
                     break;
+                }
                 case ScriptStep::Kind::TryBegin: tries.push_back(Try{pc, step->end, step->target}); break;
                 case ScriptStep::Kind::TryEnd:
                     if (!tries.empty() && tries.back().end == pc)

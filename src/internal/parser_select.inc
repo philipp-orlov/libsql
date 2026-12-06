@@ -368,6 +368,8 @@
             }
             leave();
             expectPunct(")");
+        } else if (kMssql && cur().kind == Tok::Parameter && memTables_.count(toLower(cur().text))) {
+            item = memSource(memTables_[toLower(cur().text)]);
         } else {
             qualifiedName(item.schema, item.name);
             if (acceptPunct("(")) {
