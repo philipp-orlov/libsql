@@ -489,7 +489,7 @@ std::string pidFile;
 /// Tells systemd (Type=notify) how the service is, when it started this process with NOTIFY_SOCKET set.
 void notifySystemd(const std::string& state)
 {
-#ifndef _WIN32
+#ifdef __linux__
     const char* socketPath = std::getenv("NOTIFY_SOCKET");
     if (!socketPath || (socketPath[0] != '/' && socketPath[0] != '@'))
         return;
