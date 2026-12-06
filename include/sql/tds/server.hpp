@@ -34,7 +34,9 @@ struct ServerOptions
     std::uint16_t port = 1433;       ///< 0: the system picks one (see Server::port)
     bool readOnly = false;           ///< every connection gets a read-only handle
     std::string password;            ///< when not empty, a login must give it (any user name)
-    unsigned workers = 0;            ///< threads that run requests; 0: the number of processors, at least 4
+    /// Threads that run requests; 0: the number of processors, at least 4. The connection whose transaction holds the
+    /// writer slot runs its requests on threads of their own, so workers that wait for the slot cannot hang it.
+    unsigned workers = 0;
     /// A certificate chain and its private key (PEM files): the server then encrypts the connections of the clients
     /// that ask for it (Encrypt=true), and the login of the others. Needs a build with TLS (SQL_WITH_TLS).
     std::string tlsCertificate, tlsKey;

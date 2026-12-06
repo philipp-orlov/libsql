@@ -210,6 +210,10 @@ yet. [tds-sources.md](tds-sources.md) lists the parts of the specification that 
 `sql::tds::Server` (`include/sql/tds/server.hpp`) in the library `sql_tds`. CMake builds it only for
 `SQL_DIALECT=mssql`.
 
+The requests of a connection run on a pool of worker threads. A connection whose transaction holds the writer slot
+runs its requests on threads of their own. When all workers wait for the slot, its holder can still commit, so many
+writers cannot hang the server.
+
 WARNING: Without `--token` the server accepts every login, and anyone who can reach the address can change the
 data. Keep the default address 127.0.0.1, or set `--token`.
 
@@ -301,7 +305,7 @@ the four kinds of encryption) and python-tds 1.17 were run against the server by
 | `0x1F` | An integer, not a binary value. Write a blob as `X'1F'`. |
 | Batch without `BEGIN TRANSACTION` | The whole batch is one transaction: an error that no `CATCH` takes undoes all of it. |
 | A failed statement in a transaction | Undoes only that statement, as SQL Server does with `XACT_ABORT OFF`. |
-| Concurrent writers | One transaction writes at a time; readers never wait. A batch that can write, or that calls a procedure that can write, waits for the writer slot at its first statement. A transaction that reads in one request and writes in a later one fails with "database is locked" when another transaction wrote in between: run it again. SQL Server waits on its locks in this case. |
+| Concurrent writers | One transaction writes at a time; readers never wait. A batch that can write, or that calls a procedure that can write, waits for the writer slot at its first statement. A transaction that only read takes the newest data when it starts to write, as in READ COMMITTED: its later statements see what other transactions committed in between. SQL Server locks rows and tables; libsql locks the database for writes. `SET TRANSACTION ISOLATION LEVEL` has no effect. |
 | Table variables | In a batch or a procedure, a table variable is a temporary table: `ROLLBACK` undoes its changes, and a procedure that calls itself cannot declare one. In a function, see the section on functions. |
 | Cursors | Static: the cursor reads all rows at `OPEN`. A cursor belongs to its batch or routine. `WHERE CURRENT OF` is not read. |
 | `MERGE` | Runs as separate statements: the `BY SOURCE` clauses, then the `MATCHED` clauses, then the `INSERT`. Two rows of the source that match one row of the target give no error. `OUTPUT` and `$action` are not read. `@@ROWCOUNT` is the count of the last of these statements. |
@@ -326,7 +330,6 @@ In the order of the plan:
 6. Exact `DECIMAL` arithmetic, and `DATETIMEOFFSET` with its zone.
 7. In the TDS server: bulk load, server cursors, table-valued parameters, and the declared types of expressions
    (`CAST`, `CONVERT`).
-8. A transaction that reads in one request and writes in a later one: wait for the other writer, not fail.
 
 ## How it works
 

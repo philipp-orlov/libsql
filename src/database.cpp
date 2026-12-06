@@ -640,7 +640,9 @@ void popLevel(TxnImpl& t, bool commit)
 }
 
 /// Turns a reading transaction into a writing one (SQL BEGIN DEFERRED), if no
-/// other writer has committed since its snapshot; otherwise Busy.
+/// other writer has committed since its snapshot; otherwise Busy. In Transact-SQL
+/// (READ COMMITTED) each statement reads the newest committed data: the transaction
+/// has written nothing yet, so it continues on the writer's snapshot.
 void upgrade(TxnImpl& t)
 {
     DatabaseImpl& db = *t.db;
@@ -654,7 +656,7 @@ void upgrade(TxnImpl& t)
     } else if (!t.writer) {
         const std::uint64_t snapshot = t.roots[0].id();
         nosql::Txn w = writerOf(db, *db.stores[0]);
-        if (w.id() - 1 != snapshot) {
+        if (!kScripts && w.id() - 1 != snapshot) {
             w.abort();
             t.levels = std::move(markers);
             throw Error(ErrorCode::Busy, "database is locked");
@@ -721,8 +723,8 @@ void ensureStarted(TxnImpl& t, bool write)
         upgrade(t);
 }
 
-/// A transaction that has not started yet starts as a writer: it waits for the writer slot now, and so never reads a
-/// snapshot that another writer makes old before this one writes (that upgrade fails with Busy).
+/// A transaction that has not started yet starts as a writer: it waits for the writer slot now, and so its writes
+/// apply to the same snapshot that its earlier statements read.
 void startAsWriter(TxnImpl& t)
 {
     if (!t.started && !t.readOnly && t.levels.empty())
@@ -2327,6 +2329,14 @@ bool Database::inTransaction() const
     if (remote_)
         return internal::remoteInTransaction(*remote_);
     return internal::open(impl_).sqlTxn != nullptr;
+}
+
+bool Database::holdsWriter() const
+{
+    if (remote_)
+        return false;
+    const internal::TxnImpl* t = internal::open(impl_).sqlTxn.get();
+    return t && t->started && t->writer;
 }
 
 std::chrono::milliseconds Database::busyTimeout() const

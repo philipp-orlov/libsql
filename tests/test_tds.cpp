@@ -579,6 +579,29 @@ TEST(transactionRequestsBeginAndEndATransaction)
     CHECK_EQ(c.ask(tds::kSqlBatch, batch("SELECT COUNT(*) AS n FROM t")), std::string("COLS(n) ROW(1) DONE:1"));
 }
 
+TEST(theHolderOfTheWriterSlotRunsWhileAllWorkersWaitForIt)
+{
+    Served s("tds-holder");
+    s.db.setBusyTimeout(std::chrono::seconds(5));
+    Client a(s.server->port()), b(s.server->port()), c(s.server->port());
+    for (Client* x : {&a, &b, &c}) {
+        x->login();
+        x->receive();
+    }
+    a.ask(tds::kSqlBatch, batch("CREATE TABLE t (id INT)"));
+    CHECK_EQ(a.ask(tds::kSqlBatch, batch("BEGIN TRANSACTION; INSERT INTO t VALUES (1)")), std::string("ENV8 DONE:1"));
+    // Both workers wait for the writer slot that `a` holds.
+    b.send(tds::kSqlBatch, batch("INSERT INTO t VALUES (2)"));
+    c.send(tds::kSqlBatch, batch("INSERT INTO t VALUES (3)"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const auto start = std::chrono::steady_clock::now();
+    CHECK_EQ(a.ask(tds::kSqlBatch, batch("COMMIT")), std::string("ENV9 DONE"));
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(2));
+    CHECK_EQ(trace(b.receive()), std::string("DONE:1"));
+    CHECK_EQ(trace(c.receive()), std::string("DONE:1"));
+    CHECK_EQ(a.ask(tds::kSqlBatch, batch("SELECT COUNT(*) AS n FROM t")), std::string("COLS(n) ROW(3) DONE:1"));
+}
+
 TEST(attentionStopsARequest)
 {
     Served s("tds-attention");

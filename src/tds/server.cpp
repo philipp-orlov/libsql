@@ -2,18 +2,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // libsql -- the TDS server (include/sql/tds/server.hpp). The connections live on one net::IoLoop thread; a request
-// runs on a worker of a sched::ThreadPool with the handle of its connection, and its reply goes back to the loop.
+// runs on a worker of a sched::ThreadPool with the handle of its connection, and its reply goes back to the loop. The
+// requests of a connection whose transaction holds the writer slot run on threads of their own (see Lane).
 
 #include "sql/tds/server.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <future>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -267,6 +271,66 @@ class Tls
 };
 #endif
 
+/// Threads for the requests of the connections whose transaction holds the writer slot. All workers of the pool can
+/// wait for that slot, and it frees only when the next request of its holder commits or rolls back. A request here
+/// takes an idle thread or a new one, so it never waits behind a request that waits for the slot.
+class Lane
+{
+public:
+    ~Lane() { shutdown(); }
+
+    void post(std::function<void()> task)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        tasks_.push_back(std::move(task));
+        if (tasks_.size() > idle_)
+            threads_.emplace_back([this] { work(); });
+        else
+            wake_.notify_one();
+    }
+
+    /// Runs the tasks that wait, then joins the threads. Call from the owning thread.
+    void shutdown()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopping_ = true;
+        }
+        wake_.notify_all();
+        for (std::thread& t : threads_)
+            t.join();
+        threads_.clear();
+    }
+
+private:
+    void work()
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        for (;;) {
+            if (!tasks_.empty()) {
+                std::function<void()> task = std::move(tasks_.front());
+                tasks_.pop_front();
+                lock.unlock();
+                task();
+                lock.lock();
+            } else if (stopping_) {
+                return;
+            } else {
+                ++idle_;
+                wake_.wait(lock);
+                --idle_;
+            }
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable wake_;
+    std::deque<std::function<void()>> tasks_;
+    std::vector<std::thread> threads_;
+    std::size_t idle_ = 0;
+    bool stopping_ = false;
+};
+
 }  // namespace
 
 struct Session;
@@ -281,6 +345,7 @@ struct Server::Impl
     net::IoLoop loop;
     std::thread thread;
     std::unique_ptr<sched::ThreadPool> pool;
+    std::unique_ptr<Lane> lane;
     std::unique_ptr<net::TcpListener> listener;
     std::unordered_set<std::shared_ptr<Session>> sessions;  ///< loop thread only
 #if SQL_TDS_TLS
@@ -625,6 +690,10 @@ struct Session : std::enable_shared_from_this<Session>
         busy = true;
         request = std::move(m);
         auto self = shared_from_this();
+        if (db.holdsWriter()) {
+            server.lane->post([self] { self->execute(); });
+            return;
+        }
         if (!server.pool->tryEnqueue([self] { self->execute(); })) {
             busy = false;
             std::vector<std::uint8_t> reply;
@@ -1123,6 +1192,7 @@ void Server::start()
     pool.threads = s.options.workers ? s.options.workers : std::max(4u, std::thread::hardware_concurrency());
     pool.namePrefix = "tds";
     s.pool = std::make_unique<sched::ThreadPool>(pool);
+    s.lane = std::make_unique<Lane>();
     s.thread = std::thread([&s] { s.loop.run(); });
     s.running = true;
     std::promise<std::exception_ptr> bound;
@@ -1169,9 +1239,11 @@ void Server::stop()
     });
     closed.get_future().wait();
     s.pool->shutdown();  // the requests that still run end (interrupted) and post their replies
+    s.lane->shutdown();
     s.loop.stop();
     s.thread.join();
     s.pool.reset();
+    s.lane.reset();
 }
 
 }  // namespace sql::tds

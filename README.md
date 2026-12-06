@@ -1348,8 +1348,10 @@ result sets of a batch.
 
 The `sql` tool of this build serves a database over TDS (`--tds PORT`). The server is compatible with SQL Server
 clients: Microsoft.Data.SqlClient, System.Data.SqlClient, sqlcmd and python-tds are tested, also with TLS. Each
-connection has its own session. A batch that can write waits for the writer slot at its first statement, so
-concurrent writers take turns and do not fail.
+connection has its own session. Writers take turns on the writer slot and do not fail: a batch that can write
+waits for it at its first statement, and a transaction that only read sees the newest data when it starts to write
+(READ COMMITTED). The requests of the connection that holds the slot never wait behind the writers that wait for it,
+so many clients cannot hang the server.
 
 A database file belongs to the dialect that made it: a build for another dialect refuses it.
 [docs/mssql.md](docs/mssql.md) lists what the build reads, where it differs from SQL Server (types, dates,

@@ -867,3 +867,21 @@ TEST(batchThatReadsThenWritesWaitsForTheWriter)
     reader.join();
     CHECK(waited < std::chrono::milliseconds(300));
 }
+
+TEST(transactionThatReadsThenWritesInALaterBatchSeesTheNewestData)
+{
+    tst::Scratch scratch("tsql-later-write");
+    Database db = scratch.open();
+    db.exec("CREATE TABLE t (a INT)");
+    Database first = db.openHandle(), second = db.openHandle();
+    // READ COMMITTED: the transaction of `first` has only read when `second` commits, so its write does not fail with
+    // Busy, and its statements from there on read the newest data.
+    first.exec("BEGIN TRAN; SELECT COUNT(*) FROM t");
+    second.exec("INSERT INTO t VALUES (1)");
+    first.exec("INSERT INTO t SELECT COUNT(*) + 10 FROM t");
+    CHECK(first.holdsWriter());
+    CHECK_EQ(only(first.exec("SELECT MAX(a) FROM t")), "11");
+    first.exec("COMMIT");
+    CHECK(!first.holdsWriter());
+    CHECK_EQ(only(db.exec("SELECT COUNT(*) FROM t")), "2");
+}

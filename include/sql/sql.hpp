@@ -1023,6 +1023,8 @@ public:
     std::int64_t lastInsertRowid() const;
     /// True while a transaction opened with SQL BEGIN or SAVEPOINT is open.
     bool inTransaction() const;
+    /// True while that transaction has written: it holds the writer slot until it ends, and other writers wait.
+    bool holdsWriter() const;
     /// True when nothing a session could have left on this handle remains: no temp store, no
     /// attached database and every connection PRAGMA at its default. A pool reuses only these.
     bool pristine() const;
