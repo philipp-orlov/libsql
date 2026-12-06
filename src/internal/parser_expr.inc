@@ -702,7 +702,7 @@
     ExprPtr functionCall(const std::string& fname, std::uint32_t begin)
     {
         // A Transact-SQL build also has the functions of the database, which the planner finds.
-        if (!kMssql && !knownFunction(fname))
+        if (!kStoredFunctions && !knownFunction(fname))
             throw Error(ErrorCode::Unsupported, "no such function: " + fname);
         expectPunct("(");
         ExprPtr e = makeExpr(ExprKind::Function);

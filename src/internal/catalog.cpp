@@ -26,6 +26,9 @@ constexpr char kFormat = 'f';
 /// Row record format (docs/design.md §6.5). 2: a header of type codes, then
 /// the payloads. Stores of an older format are refused rather than misread.
 constexpr std::int64_t kRowFormat = 2;
+// The format record also keeps the dialect of the build that made the store, above the format number. Thus a build
+// for another dialect, and a build from before the dialects, refuse the store.
+constexpr std::int64_t kDialectUnit = 256;
 constexpr std::uint64_t kRecordFormat = 1;
 
 std::string objectKey(char prefix, std::string_view name)
@@ -124,7 +127,15 @@ std::shared_ptr<const Schema> loadSchema(nosql::Txn& txn)
                         "this store was written by libsql 0.1, whose catalog format is not supported");
     }
     s->version = std::uint64_t(readInt(db, std::string_view(&kVersion, 1), 0));
-    const std::int64_t format = readInt(db, std::string_view(&kFormat, 1), 0);
+    const std::int64_t stored = readInt(db, std::string_view(&kFormat, 1), 0);
+    const std::int64_t format = stored % kDialectUnit, dialect = stored / kDialectUnit;
+    // The dialect decides how the stored statements read (the default collation of a text column, for one), so the
+    // keys of a store made in one dialect are not the keys another dialect looks for.
+    if (dialect != std::int64_t(kDialect) && s->version != 0)
+        throw Error(ErrorCode::Unsupported,
+                    std::string("this database was made by a build for the ") +
+                        (dialect >= 0 && dialect <= 2 ? dialectName(Dialect(dialect)) : "unknown") +
+                        " dialect; this build reads the " + dialectName(kDialect) + " dialect");
     if (format != kRowFormat && s->version != 0)
         throw Error(ErrorCode::Internal, "this store was written by an earlier libsql development build (record format " +
                                              std::to_string(format) + "), which is not supported");
@@ -295,7 +306,7 @@ Schema& Catalog::edit()
 void Catalog::storeVersion()
 {
     writeInt(meta(true), std::string_view(&kVersion, 1), std::int64_t(edited_->version));
-    writeInt(meta(true), std::string_view(&kFormat, 1), kRowFormat);
+    writeInt(meta(true), std::string_view(&kFormat, 1), kRowFormat + kDialectUnit * std::int64_t(kDialect));
 }
 
 void Catalog::resetCaches()

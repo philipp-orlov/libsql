@@ -17,7 +17,23 @@ struct ScriptEnv
     Result rows;     ///< the last result set
     bool anyRows = false;
     Result written;  ///< the result of the last statement that gave no result set
+    /// INSERT ... EXEC: the result sets go here, not to the caller.
+    std::vector<Result>* collect = nullptr;
     int depth = 0;
+};
+
+/// What one run of a batch or a routine owns.
+struct ScriptFrame
+{
+    struct Cursor
+    {
+        Result rows;
+        std::int64_t at = -1;  ///< the row of the last FETCH; -1 before the first row, the count after the last
+        bool open = false;
+    };
+    std::unordered_map<std::size_t, Cursor> cursors;  ///< by the statement of DECLARE CURSOR
+    std::vector<std::size_t> tableVars;               ///< the DECLARE @t TABLE steps that ran
+    std::vector<std::string> temps;                   ///< the temporary tables a routine made: dropped at its end
 };
 
 struct ScriptReturn
@@ -392,7 +408,7 @@ ConnectionState::TsqlError scriptError(ConnectionState::Tsql& ts, const Error& e
         case ErrorCode::NoSuchColumn: info.number = 207; break;
         case ErrorCode::SyntaxError: info.number = 102; break;
         case ErrorCode::TypeMismatch: info.number = 245; break;
-        default: info.number = 50000; break;
+        default: info.number = info.message.rfind("Divide by zero", 0) == 0 ? 8134 : 50000; break;
     }
     return info;
 }
@@ -426,7 +442,68 @@ std::string raiserrorText(const Row& row, std::size_t columns)
     return out;
 }
 
+/// Runs statements that the runner wrote. The cache of the connection keeps them.
+Result runHidden(ScriptEnv& env, const std::string& sql, const std::vector<Value>& params = {})
+{
+    const auto batch = env.dbp->cache.get(sql);
+    std::vector<Value> vars(params);
+    vars.resize(batch->parameters);
+    Result r;
+    for (std::size_t k = 0; k < batch->meta.size(); ++k)
+        r = scriptStatement(env, *batch, k, vars, false);
+    return r;
+}
+
+/// Puts the rows into the table of `head` ("INSERT INTO table (columns)").
+void insertRows(ScriptEnv& env, const std::string& head, const Result& rows)
+{
+    const std::size_t n = rows.columns().size();
+    if (n == 0 || rows.empty())
+        return;
+    std::string sql = head + " VALUES (";
+    for (std::size_t i = 0; i < n; ++i)
+        sql += i ? ", ?" : "?";
+    sql += ")";
+    const auto batch = env.dbp->cache.get(sql);
+    std::vector<Value> vars(batch->parameters);
+    for (std::size_t r = 0; r < rows.size(); ++r) {
+        for (std::size_t i = 0; i < n && i < vars.size(); ++i)
+            vars[i] = rows.at(r).at(i);
+        scriptStatement(env, *batch, 0, vars, false);
+    }
+}
+
+void runFrame(ScriptEnv& env, Batch& b, std::vector<Value>& vars, ScriptReturn& ret, ScriptFrame& frame);
+
 void runScript(ScriptEnv& env, Batch& b, std::vector<Value>& vars, ScriptReturn& ret)
+{
+    ConnectionState::Tsql& ts = env.dbp->conn.tsql;
+    ScriptFrame frame;
+    struct Live
+    {
+        ConnectionState::Tsql& ts;
+        std::size_t base;
+        ~Live() { ts.liveTables.resize(base); }
+    } live{ts, ts.liveTables.size()};
+    // A temporary table that a routine made goes at the end of the routine.
+    const auto dropTemps = [&] {
+        for (const std::string& name : frame.temps)
+            runHidden(env, "DROP TABLE IF EXISTS temp.[" + name + "]");
+    };
+    try {
+        runFrame(env, b, vars, ret, frame);
+    } catch (...) {
+        try {
+            dropTemps();
+        } catch (const Error&) {
+            // The first error is the one to report.
+        }
+        throw;
+    }
+    dropTemps();
+}
+
+void runFrame(ScriptEnv& env, Batch& b, std::vector<Value>& vars, ScriptReturn& ret, ScriptFrame& frame)
 {
     DatabaseImpl& db = *env.dbp;
     ConnectionState::Tsql& ts = db.conn.tsql;
@@ -447,13 +524,19 @@ void runScript(ScriptEnv& env, Batch& b, std::vector<Value>& vars, ScriptReturn&
         const ScriptStep* step = b.steps[pc].get();
         std::size_t next = pc + 1;
         try {
-            if (!step) {
-                Result r = scriptStatement(env, b, pc, vars, true);
+            if (!step || step->kind == ScriptStep::Kind::TempTable) {
+                Result r = scriptStatement(env, b, pc, vars, !env.collect);
+                if (step && env.depth > 0)
+                    frame.temps.push_back(step->name);
                 if (!b.meta[pc].control) {
                     if (!r.columns().empty()) {
                         ts.rowCount = std::int64_t(r.size());
-                        env.rows = std::move(r);
-                        env.anyRows = true;
+                        if (env.collect) {
+                            env.collect->push_back(std::move(r));
+                        } else {
+                            env.rows = std::move(r);
+                            env.anyRows = true;
+                        }
                     } else {
                         ts.rowCount = std::int64_t(r.changes());
                         env.written = std::move(r);
@@ -516,8 +599,98 @@ void runScript(ScriptEnv& env, Batch& b, std::vector<Value>& vars, ScriptReturn&
                         ts.onMessage(info.message);
                     break;
                 }
-                case ScriptStep::Kind::Exec: execProcedure(env, *step, row, vars); break;
-                case ScriptStep::Kind::ExecSql: execText(env, *step, row, vars); break;
+                case ScriptStep::Kind::Exec:
+                case ScriptStep::Kind::ExecSql: {
+                    const bool text = step->kind == ScriptStep::Kind::ExecSql;
+                    if (step->text.empty()) {
+                        text ? execText(env, *step, row, vars) : execProcedure(env, *step, row, vars);
+                        break;
+                    }
+                    // INSERT ... EXEC: the result sets of the procedure are rows of the table.
+                    std::vector<Result> sets;
+                    {
+                        struct Capture
+                        {
+                            ScriptEnv& env;
+                            std::vector<Result>* collect;
+                            ~Capture() { env.collect = collect; }
+                        } capture{env, env.collect};
+                        env.collect = &sets;
+                        text ? execText(env, *step, row, vars) : execProcedure(env, *step, row, vars);
+                    }
+                    std::int64_t count = 0;
+                    for (const Result& set : sets) {
+                        insertRows(env, step->text, set);
+                        count += std::int64_t(set.size());
+                    }
+                    ts.rowCount = count;
+                    break;
+                }
+                case ScriptStep::Kind::TempTable: break;  // handled above
+                case ScriptStep::Kind::TableVar:
+                    // In a loop, the declaration runs one time.
+                    if (std::find(frame.tableVars.begin(), frame.tableVars.end(), pc) != frame.tableVars.end())
+                        break;
+                    if (std::find(ts.liveTables.begin(), ts.liveTables.end(), step->name) != ts.liveTables.end())
+                        throw Error(ErrorCode::Unsupported, "a table variable in a routine that calls itself is not supported");
+                    runHidden(env, step->text);
+                    frame.tableVars.push_back(pc);
+                    ts.liveTables.push_back(step->name);
+                    break;
+                case ScriptStep::Kind::OutputInto:
+                    insertRows(env, step->text, r);
+                    ts.rowCount = std::int64_t(r.size());
+                    break;
+                case ScriptStep::Kind::CursorDeclare: frame.cursors.try_emplace(pc); break;
+                case ScriptStep::Kind::CursorOpen: {
+                    ScriptFrame::Cursor& c = frame.cursors[step->target];
+                    if (c.open)
+                        throw Error(ErrorCode::Runtime, "The cursor is already open.");
+                    c.rows = scriptStatement(env, b, step->target, vars, false);
+                    c.at = -1;
+                    c.open = true;
+                    break;
+                }
+                case ScriptStep::Kind::CursorFetch: {
+                    const auto it = frame.cursors.find(step->target);
+                    if (it == frame.cursors.end() || !it->second.open)
+                        throw Error(ErrorCode::Runtime, "The cursor is not open.");
+                    ScriptFrame::Cursor& c = it->second;
+                    const std::int64_t count = std::int64_t(c.rows.size());
+                    const std::int64_t k = row && !row->at(0).isNull() ? row->at(0).toInteger() : 0;
+                    std::int64_t to = c.at + 1;
+                    switch (step->end) {
+                        case 1: to = c.at - 1; break;
+                        case 2: to = 0; break;
+                        case 3: to = count - 1; break;
+                        case 4: to = k > 0 ? k - 1 : k < 0 ? count + k : -1; break;
+                        case 5: to = c.at + k; break;
+                        default: break;
+                    }
+                    if (to < 0 || to >= count) {
+                        c.at = to < 0 ? -1 : count;
+                        ts.fetchStatus = -1;
+                        break;
+                    }
+                    if (step->slots.size() != c.rows.columns().size())
+                        throw Error(ErrorCode::Runtime, "Cursorfetch: The number of variables declared in the INTO list "
+                                                        "must match that of selected columns.");
+                    c.at = to;
+                    const Row& current = c.rows.at(std::size_t(to));
+                    for (std::size_t i = 0; i < step->slots.size(); ++i)
+                        vars[step->slots[i]] = current.at(i);
+                    ts.fetchStatus = 0;
+                    break;
+                }
+                case ScriptStep::Kind::CursorClose: {
+                    const auto it = frame.cursors.find(step->target);
+                    if (it == frame.cursors.end() || !it->second.open)
+                        throw Error(ErrorCode::Runtime, "The cursor is not open.");
+                    it->second.rows = Result();
+                    it->second.open = false;
+                    break;
+                }
+                case ScriptStep::Kind::CursorDeallocate: frame.cursors.erase(step->target); break;
                 case ScriptStep::Kind::TryBegin: tries.push_back(Try{pc, step->end, step->target}); break;
                 case ScriptStep::Kind::TryEnd:
                     if (!tries.empty() && tries.back().end == pc)

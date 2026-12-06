@@ -112,6 +112,8 @@ if(SQL_TOOL_WEB)
                 add_test(NAME web_ui_reports COMMAND ${SQL_NODE} scripts/reports-e2e.mjs $<TARGET_FILE:sql_cli> ${SQL_CHROME}
                          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/ui)
                 set_tests_properties(web_ui_reports PROPERTIES TIMEOUT 180)
+                # The demo database is a file of the SQLite dialect.
+                if(SQL_DIALECT STREQUAL "sqlite")
                 add_test(NAME web_ui_demo COMMAND ${SQL_NODE} scripts/demo-e2e.mjs $<TARGET_FILE:sql_cli> ${SQL_CHROME}
                          ${CMAKE_CURRENT_SOURCE_DIR}/../../demo WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/ui)
                 set_tests_properties(web_ui_demo PROPERTIES TIMEOUT 180)
@@ -119,6 +121,7 @@ if(SQL_TOOL_WEB)
                 add_test(NAME web_ui_interactive COMMAND ${SQL_NODE} scripts/interactive-e2e.mjs $<TARGET_FILE:sql_cli> ${SQL_CHROME}
                          ${CMAKE_CURRENT_SOURCE_DIR}/../../demo WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/ui)
                 set_tests_properties(web_ui_interactive PROPERTIES TIMEOUT 240)
+                endif()
             endif()
             # The TypeScript generated from remote.bufs and the vendored librpc runtime match their sources.
             add_test(NAME ui_wire_up_to_date COMMAND ${SQL_NODE} scripts/vendor-librpc.mjs $<TARGET_FILE:rpcc> --check

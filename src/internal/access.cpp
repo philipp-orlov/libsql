@@ -204,7 +204,7 @@ void planAccess(SourceNode& s, const std::vector<Expr*>& conjuncts, const ReadyS
             if (!ok)
                 continue;
             Term term{int(std::size_t(col->slot) - s.base), BinaryOp::Eq, col, nullptr,
-                      col->collationStrength ? col->collation : Collation::Binary, c, nullptr, c, {}, nullptr};
+                      col->collationStrength ? col->collation : kDefaultCollation, c, nullptr, c, {}, nullptr};
             for (const ExprPtr& x : c->list)
                 term.leaves.push_back({col, x.get(), comparisonCollation(*col, *x)});
             terms.push_back(std::move(term));

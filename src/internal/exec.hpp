@@ -811,6 +811,9 @@ struct ConnectionState
         int tranCount = 0;          ///< @@TRANCOUNT
         int nestLevel = 0;          ///< @@NESTLEVEL
         int lastError = 0;          ///< @@ERROR
+        int fetchStatus = 0;        ///< @@FETCH_STATUS
+        /// The table variables of the batches and routines that run now, by the name of the temporary table.
+        std::vector<std::string> liveTables;
         /// The errors of the CATCH blocks that run now, innermost last (ERROR_MESSAGE and the others).
         std::vector<TsqlError> handling;
         /// The error that THROW or RAISERROR is raising: the C++ exception carries only its message.

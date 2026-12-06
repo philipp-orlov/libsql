@@ -2140,7 +2140,7 @@ void Planner::planCore(SelectCore& core, CorePlan& plan, Scope& scope, SelectPla
         if (containsKind(g.get(), ExprKind::Aggregate))
             error("aggregate functions are not allowed in the GROUP BY clause");
         plan.groupBy.push_back(g.get());
-        plan.groupCollation.push_back(g->collationStrength ? g->collation : Collation::Binary);
+        plan.groupCollation.push_back(g->collationStrength ? g->collation : kDefaultCollation);
     }
     if (core.having)
         resolve(core.having, scope, kAllowAggregate | kAllowAlias);
@@ -2200,6 +2200,8 @@ void Planner::planCore(SelectCore& core, CorePlan& plan, Scope& scope, SelectPla
                 key.collation = explicitColl;
             else if (plan.outputs[std::size_t(out)]->collationStrength)
                 key.collation = plan.outputs[std::size_t(out)]->collation;
+            else
+                key.collation = kDefaultCollation;
             sp.order.push_back(key);
         }
     }
@@ -2230,8 +2232,9 @@ void Planner::planCore(SelectCore& core, CorePlan& plan, Scope& scope, SelectPla
             s.distinctColumns = std::move(cols);
             plan.distinctBinary = true;
             for (std::size_t i = 0; i < plan.visible; ++i)
-                plan.distinctBinary = plan.distinctBinary && (!plan.outputs[i]->collationStrength ||
-                                                              plan.outputs[i]->collation == Collation::Binary);
+                plan.distinctBinary = plan.distinctBinary &&
+                                      (plan.outputs[i]->collationStrength ? plan.outputs[i]->collation
+                                                                          : kDefaultCollation) == Collation::Binary;
         }
     }
     if (plan.aggregate && plan.groupBy.empty() && plan.windows.empty() && !core.where &&

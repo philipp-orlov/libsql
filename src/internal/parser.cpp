@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstring>
 #include <map>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "internal/dialect.hpp"
@@ -341,6 +342,18 @@ private:
     void qualifiedName(std::string& schema, std::string& nm, std::uint32_t* nameBegin = nullptr)
     {
         std::uint32_t at = cur().offset;
+        // A table variable is a temporary table.
+        if (kMssql && cur().kind == Tok::Parameter) {
+            const auto it = tableVars_.find(toLower(cur().text));
+            if (it == tableVars_.end())
+                failWith("Must declare the table variable \"" + cur().text + "\".");
+            ++at_;
+            schema = "temp";
+            nm = it->second;
+            if (nameBegin)
+                *nameBegin = at;
+            return;
+        }
         nm = name();
         if (acceptPunct(".")) {
             schema = std::move(nm);
@@ -683,6 +696,9 @@ private:
     int selectNest_ = 0;
     bool into_ = false;
     std::string intoSchema_, intoName_;
+    std::unordered_map<std::string, std::string> tableVars_;  ///< @name, in lower case: the temporary table
+    std::unordered_map<std::string, std::size_t> cursors_;    ///< name, in lower case: the statement of its SELECT
+    std::string outputInto_;                                  ///< OUTPUT ... INTO: the INSERT that takes the rows
 };
 
 }  // namespace

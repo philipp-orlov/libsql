@@ -129,8 +129,6 @@
             expectPunct(")");
         }
         std::vector<ResultColumn> output = outputClause(true, false);
-        if (kMssql && (cur().isKeyword("EXEC") || cur().isKeyword("EXECUTE")))
-            throw Error(ErrorCode::Unsupported, "INSERT ... EXEC is not supported");
         if (cur().isKeyword("DEFAULT")) {
             ++at_;
             expectKeyword("VALUES");
@@ -215,6 +213,7 @@
         expectKeyword("UPDATE");
         if (acceptKeyword("OR"))
             s.orAction = conflictAction();
+        ExprPtr top = dmlTop();
         qualifiedTarget(s.schema, s.table, s.alias, s.indexedBy, s.notIndexed);
         expectKeyword("SET");
         s.set = setList();
@@ -223,10 +222,14 @@
             s.from = fromClause();
         if (acceptKeyword("WHERE"))
             s.where = expr();
+        if (kMssql && !s.from.empty())
+            takeTarget(s.from, s.schema, s.table, s.alias, s.where);
         s.returning = returningClause();
         if (!output.empty())
             s.returning = std::move(output);
         orderLimit(s.order, s.limit, s.offset);
+        if (top)
+            s.limit = std::move(top);
         return s;
     }
 
@@ -235,17 +238,41 @@
         DeleteStmt s;
         s.with = std::move(with);
         expectKeyword("DELETE");
+        ExprPtr top = dmlTop();
         if (kMssql)
             acceptKeyword("FROM");
         else
             expectKeyword("FROM");
+        const std::uint32_t begin = cur().offset;
         qualifiedTarget(s.schema, s.table, s.alias, s.indexedBy, s.notIndexed);
         std::vector<ResultColumn> output = outputClause(false, true);
+        std::vector<FromItem> from;
+        if (kMssql && acceptKeyword("FROM"))
+            from = fromClause();
         if (acceptKeyword("WHERE"))
             s.where = expr();
+        if (!from.empty()) {
+            // DELETE a FROM t AS a JOIN u ON ...: the rows of the target that the join gives.
+            takeTarget(from, s.schema, s.table, s.alias, s.where);
+            if (!from.empty()) {
+                ExprPtr e = makeExpr(ExprKind::Exists);
+                e->begin = begin;
+                e->end = prevEnd();
+                auto sel = std::make_unique<SelectStmt>();
+                SelectCore core;
+                core.columns.push_back(column(literal(Value(std::int64_t(1)), begin)));
+                core.from = std::move(from);
+                core.where = std::move(s.where);
+                sel->cores.push_back(std::move(core));
+                e->select = std::move(sel);
+                s.where = std::move(e);
+            }
+        }
         s.returning = returningClause();
         if (!output.empty())
             s.returning = std::move(output);
         orderLimit(s.order, s.limit, s.offset);
+        if (top)
+            s.limit = std::move(top);
         return s;
     }

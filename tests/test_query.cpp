@@ -113,7 +113,9 @@ TEST(evaluatesArithmeticAndConcatenation)
     CHECK_EQ(tst::only(db.exec("SELECT -pay FROM staff WHERE id = 1")), std::string("-100"));
     CHECK_EQ(tst::only(db.exec("SELECT name || '@' || dept FROM staff WHERE id = 1")),
              std::string("ada@eng"));
+#ifndef SQL_DIALECT_MSSQL  // an error in Transact-SQL
     CHECK(db.exec("SELECT 1 / 0 FROM staff WHERE id = 1")[0][0].isNull());
+#endif
 }
 
 TEST(qualifiesColumnsByTableAndAlias)

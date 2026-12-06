@@ -102,7 +102,17 @@ void fnCharindex(FuncContext&, int argc, Args argv, Value& out)
     std::size_t from = 0;
     if (argc > 2 && toInt64(*argv[2]) > 1)
         from = offsetOf(s, std::size_t(toInt64(*argv[2]) - 1));
-    const std::size_t at = s.find(find, from);
+    std::size_t at = std::string_view::npos;
+    if (kTextIgnoresCase) {
+        std::string x(find), y(s);
+        for (char& ch : x)
+            ch = foldAscii(ch);
+        for (char& ch : y)
+            ch = foldAscii(ch);
+        at = y.find(x, from);
+    } else {
+        at = s.find(find, from);
+    }
     out.setInteger(at == std::string_view::npos ? 0 : std::int64_t(chars(s.substr(0, at)) + 1));
 }
 
@@ -312,12 +322,57 @@ struct Parts
     std::string clock;                        ///< HH:MM:SS.fff
 };
 
+/// A date text in a form of SQL Server's that the SQLite functions do not read, as ISO text: 20240704 and
+/// 07/04/2024, each with or without a time. dayFirst: 03/04/2024 is the third of April. False: no such form.
+bool isoDate(std::string_view s, bool dayFirst, std::string& out)
+{
+    while (!s.empty() && s.front() == ' ')
+        s.remove_prefix(1);
+    const auto digit = [&](std::size_t i) { return i < s.size() && s[i] >= '0' && s[i] <= '9'; };
+    std::size_t n = 0;
+    while (digit(n))
+        ++n;
+    char buf[16];
+    if (n == 8 && (s.size() == 8 || s[8] == ' ' || s[8] == 'T')) {
+        std::snprintf(buf, sizeof buf, "%.4s-%.2s-%.2s", s.data(), s.data() + 4, s.data() + 6);
+        out = buf;
+        out += s.substr(8);
+        return true;
+    }
+    if (n < 1 || n > 2 || n >= s.size() || (s[n] != '/' && s[n] != '.' && s[n] != '-'))
+        return false;
+    const char sep = s[n];
+    std::size_t m = n + 1;
+    while (digit(m))
+        ++m;
+    if (m == n + 1 || m > n + 3 || m >= s.size() || s[m] != sep)
+        return false;
+    std::size_t y = m + 1;
+    while (digit(y))
+        ++y;
+    if (y != m + 5 || (y < s.size() && s[y] != ' '))
+        return false;
+    const int a = std::atoi(std::string(s.substr(0, n)).c_str()), b = std::atoi(std::string(s.substr(n + 1, m - n - 1)).c_str());
+    std::snprintf(buf, sizeof buf, "%.4s-%02d-%02d", s.data() + m + 1, dayFirst ? b : a, dayFirst ? a : b);
+    out = buf;
+    out += s.substr(y);
+    return true;
+}
+
 /// The parts of a date value; false when it is no date.
 bool partsOf(FuncContext& ctx, const Value& v, Parts& p)
 {
     Value text;
     const Value format(std::string_view("%Y %m %d %H %M %f %j %w %s"));
-    if (v.isNull() || !builtin(ctx, "strftime", {&format, &v}, text))
+    std::string iso;
+    if (v.type() == Type::Text && isoDate(v.text(), false, iso)) {
+        const Value date{std::string_view(iso)};
+        if (!builtin(ctx, "strftime", {&format, &date}, text))
+            return false;
+    } else if (v.isNull() || !builtin(ctx, "strftime", {&format, &v}, text)) {
+        return false;
+    }
+    if (text.isNull())
         return false;
     const std::string s(text.text());
     double seconds = 0;
@@ -456,7 +511,7 @@ int daysIn(std::int64_t year, std::int64_t month) noexcept
 /// A date text keeps its form: a date with no time stays a date when only days and larger parts change.
 bool dateOnly(const Value& v) noexcept
 {
-    return v.type() == Type::Text && v.text().size() == 10;
+    return v.type() == Type::Text && (v.text().size() == 10 || v.text().size() == 8);
 }
 
 void fnDateadd(FuncContext& ctx, int, Args argv, Value& out)
@@ -493,7 +548,11 @@ void fnDateadd(FuncContext& ctx, int, Args argv, Value& out)
     }
     const Value format(std::string_view(asDate ? "%Y-%m-%d" : "%Y-%m-%d %H:%M:%f"));
     const Value modifier{std::string_view(buf)};
-    builtin(ctx, "strftime", {&format, argv[2], &modifier}, out);
+    // The parts again as ISO text: the date can be in a form that strftime does not read.
+    char iso[48];
+    std::snprintf(iso, sizeof iso, "%04d-%02d-%02d %s", int(p.year), int(p.month), int(p.day), p.clock.c_str());
+    const Value date{std::string_view(iso)};
+    builtin(ctx, "strftime", {&format, &date, &modifier}, out);
 }
 
 void fnDatediff(FuncContext& ctx, int, Args argv, Value& out)
@@ -579,9 +638,9 @@ void fnIdentity(FuncContext& ctx, int, Args, Value& out)
     else
         out.setInteger(id);
 }
-void fnFetchStatus(FuncContext&, int, Args, Value& out)
+void fnFetchStatus(FuncContext& ctx, int, Args, Value& out)
 {
-    out.setInteger(-1);
+    out.setInteger(ctx.conn ? ctx.conn->tsql.fetchStatus : -1);
 }
 void fnSpid(FuncContext&, int, Args, Value& out)
 {
@@ -664,6 +723,379 @@ void fnObjectId(FuncContext& ctx, int, Args argv, Value& out)
     }
 }
 
+// ------------------------------------------------------ more functions ----
+
+/// tsql_date(text [, style]): a date text of SQL Server's as ISO text; any other value as it is.
+void fnIsoDate(FuncContext&, int argc, Args argv, Value& out)
+{
+    const std::int64_t style = argc > 1 && !argv[1]->isNull() ? toInt64(*argv[1]) % 100 : 0;
+    std::string iso;
+    if (argv[0]->type() == Type::Text && isoDate(argv[0]->text(), style == 3 || style == 4 || style == 5, iso))
+        out.setText(iso);
+    else
+        out = *argv[0];
+}
+
+const char* const kMonthNames[] = {"January", "February", "March",     "April",   "May",      "June",
+                                   "July",    "August",   "September", "October", "November", "December"};
+const char* const kDayNames[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+
+/// A date as a .NET custom format gives it (yyyy, MM, dd, HH, mm, ss, fff, tt, MMMM, dddd, ...).
+std::string dateFormat(const Parts& p, std::string_view f)
+{
+    std::string out;
+    char buf[16];
+    const auto put = [&](const char* fmt, std::int64_t v) {
+        std::snprintf(buf, sizeof buf, fmt, int(v));
+        out += buf;
+    };
+    const std::int64_t hour12 = p.hour % 12 == 0 ? 12 : p.hour % 12;
+    for (std::size_t i = 0; i < f.size();) {
+        const char c = f[i];
+        std::size_t n = 1;
+        while (i + n < f.size() && f[i + n] == c)
+            ++n;
+        switch (c) {
+            case 'y': n >= 3 ? put("%04d", p.year) : put("%02d", p.year % 100); break;
+            case 'M':
+                if (n >= 4)
+                    out += kMonthNames[p.month - 1];
+                else if (n == 3)
+                    out.append(kMonthNames[p.month - 1], 3);
+                else
+                    put(n == 2 ? "%02d" : "%d", p.month);
+                break;
+            case 'd':
+                if (n >= 4)
+                    out += kDayNames[p.weekday];
+                else if (n == 3)
+                    out.append(kDayNames[p.weekday], 3);
+                else
+                    put(n == 2 ? "%02d" : "%d", p.day);
+                break;
+            case 'H': put(n >= 2 ? "%02d" : "%d", p.hour); break;
+            case 'h': put(n >= 2 ? "%02d" : "%d", hour12); break;
+            case 'm': put(n >= 2 ? "%02d" : "%d", p.minute); break;
+            case 's': put(n >= 2 ? "%02d" : "%d", p.second); break;
+            case 'f':
+                std::snprintf(buf, sizeof buf, "%03d", int(p.milli));
+                out.append(buf, n < 3 ? n : 3);
+                break;
+            case 't': out += n >= 2 ? (p.hour < 12 ? "AM" : "PM") : (p.hour < 12 ? "A" : "P"); break;
+            case '\'':
+            case '"': {
+                const std::size_t close = f.find(c, i + 1);
+                out += f.substr(i + 1, close == std::string_view::npos ? std::string_view::npos : close - i - 1);
+                n = close == std::string_view::npos ? f.size() - i : close - i + 1;
+                break;
+            }
+            case '\\':
+                if (i + 1 < f.size())
+                    out += f[i + 1];
+                n = 2;
+                break;
+            default: out.append(n, c); break;
+        }
+        i += n;
+    }
+    return out;
+}
+
+/// The digits of a number with separators between the thousands.
+std::string grouped(std::string digits)
+{
+    const std::size_t dot = digits.find('.');
+    std::size_t at = dot == std::string::npos ? digits.size() : dot;
+    const std::size_t first = !digits.empty() && digits[0] == '-' ? 1 : 0;
+    while (at > first + 3) {
+        at -= 3;
+        digits.insert(at, ",");
+    }
+    return digits;
+}
+
+std::string fixed(double v, int decimals)
+{
+    char buf[400];
+    std::snprintf(buf, sizeof buf, "%.*f", decimals < 0 ? 0 : decimals > 30 ? 30 : decimals, v);
+    return buf;
+}
+
+/// A number as a .NET format gives it: N2, F1, C, D5, P, X, and patterns such as #,##0.00.
+std::string numberFormat(const Value& v, std::string_view f)
+{
+    const double x = toDouble(v);
+    if (!f.empty() && std::isalpha(static_cast<unsigned char>(f[0])) &&
+        f.find_first_not_of("0123456789", 1) == std::string_view::npos) {
+        const int digits = f.size() > 1 ? std::atoi(std::string(f.substr(1)).c_str()) : -1;
+        switch (f[0]) {
+            case 'N':
+            case 'n': return grouped(fixed(x, digits < 0 ? 2 : digits));
+            case 'F':
+            case 'f': return fixed(x, digits < 0 ? 2 : digits);
+            case 'C':
+            case 'c': return (x < 0 ? "-$" : "$") + grouped(fixed(std::fabs(x), digits < 0 ? 2 : digits));
+            case 'P':
+            case 'p': return grouped(fixed(x * 100, digits < 0 ? 2 : digits)) + "%";
+            case 'D':
+            case 'd': {
+                char buf[64];
+                std::snprintf(buf, sizeof buf, "%0*lld", (digits < 0 ? 0 : digits > 40 ? 40 : digits) + (x < 0 ? 1 : 0),
+                              static_cast<long long>(toInt64(v)));
+                return buf;
+            }
+            case 'X':
+            case 'x': {
+                char buf[64];
+                std::snprintf(buf, sizeof buf, f[0] == 'X' ? "%0*llX" : "%0*llx", digits < 0 ? 0 : digits > 40 ? 40 : digits,
+                              static_cast<unsigned long long>(toInt64(v)));
+                return buf;
+            }
+            default: break;
+        }
+    }
+    // A pattern: 0 is a digit that always shows, # one that shows when there is a digit.
+    const std::size_t dot = f.find('.');
+    const std::string_view whole = f.substr(0, dot), part = dot == std::string_view::npos ? std::string_view() : f.substr(dot + 1);
+    int most = 0, least = 0, lead = 0;
+    for (const char c : part) {
+        most += c == '0' || c == '#';
+        if (c == '0')
+            least = most;
+    }
+    for (const char c : whole)
+        lead += c == '0';
+    std::string s = fixed(std::fabs(x), most);
+    if (most > 0) {
+        std::size_t keep = s.size();
+        while (keep > s.size() - std::size_t(most - least) && s[keep - 1] == '0')
+            --keep;
+        s.resize(keep);
+        if (!s.empty() && s.back() == '.')
+            s.pop_back();
+    }
+    std::size_t intDigits = s.find('.');
+    if (intDigits == std::string::npos)
+        intDigits = s.size();
+    if (lead == 0 && intDigits == 1 && s[0] == '0' && s.size() > 1)
+        s.erase(0, 1);
+    else if (intDigits < std::size_t(lead))
+        s.insert(0, std::size_t(lead) - intDigits, '0');
+    if (whole.find(',') != std::string_view::npos)
+        s = grouped(std::move(s));
+    return x < 0 ? "-" + s : s;
+}
+
+void fnFormat(FuncContext& ctx, int argc, Args argv, Value& out)
+{
+    if (anyNull(2, argv, out))
+        return;
+    (void)argc;  // the culture has no effect
+    std::string scratch;
+    std::string_view f = textOf(*argv[1], scratch);
+    if (argv[0]->type() != Type::Text) {
+        out.setText(numberFormat(*argv[0], f));
+        return;
+    }
+    Parts p;
+    if (!partsOf(ctx, *argv[0], p)) {
+        out.setNull();
+        return;
+    }
+    if (f.size() == 1) {
+        switch (f[0]) {
+            case 'd': f = "M/d/yyyy"; break;
+            case 'D': f = "dddd, MMMM d, yyyy"; break;
+            case 't': f = "h:mm tt"; break;
+            case 'T': f = "h:mm:ss tt"; break;
+            case 'g': f = "M/d/yyyy h:mm tt"; break;
+            case 'G': f = "M/d/yyyy h:mm:ss tt"; break;
+            case 's': f = "yyyy-MM-ddTHH:mm:ss"; break;
+            default: break;
+        }
+    }
+    out.setText(dateFormat(p, f));
+}
+
+/// tsql_style(value, style): the text of a date in a style of CONVERT; a value that is no date as it is.
+void fnStyle(FuncContext& ctx, int, Args argv, Value& out)
+{
+    Parts p;
+    if (argv[1]->isNull() || argv[0]->type() != Type::Text || !partsOf(ctx, *argv[0], p)) {
+        out = *argv[0];
+        return;
+    }
+    const std::int64_t style = toInt64(*argv[1]);
+    const bool century = style >= 100 || style == 20 || style == 21 || style == 23 || style == 25;
+    const char* f = nullptr;
+    switch (style % 100) {
+        case 0: f = "MMM d yyyy h:mmtt"; break;
+        case 1: f = century ? "MM/dd/yyyy" : "MM/dd/yy"; break;
+        case 2: f = century ? "yyyy.MM.dd" : "yy.MM.dd"; break;
+        case 3: f = century ? "dd/MM/yyyy" : "dd/MM/yy"; break;
+        case 4: f = century ? "dd.MM.yyyy" : "dd.MM.yy"; break;
+        case 5: f = century ? "dd-MM-yyyy" : "dd-MM-yy"; break;
+        case 6: f = century ? "dd MMM yyyy" : "dd MMM yy"; break;
+        case 7: f = century ? "MMM dd, yyyy" : "MMM dd, yy"; break;
+        case 8: f = "HH:mm:ss"; break;
+        case 10: f = century ? "MM-dd-yyyy" : "MM-dd-yy"; break;
+        case 11: f = century ? "yyyy/MM/dd" : "yy/MM/dd"; break;
+        case 12: f = century ? "yyyyMMdd" : "yyMMdd"; break;
+        case 14: f = "HH:mm:ss:fff"; break;
+        case 20: f = "yyyy-MM-dd HH:mm:ss"; break;
+        case 21:
+        case 25: f = "yyyy-MM-dd HH:mm:ss.fff"; break;
+        case 23: f = "yyyy-MM-dd"; break;
+        case 26:
+        case 27: f = "yyyy-MM-ddTHH:mm:ss.fff"; break;
+        default: break;
+    }
+    if (!f)
+        out = *argv[0];
+    else
+        out.setText(dateFormat(p, f));
+}
+
+void fnIsdate(FuncContext& ctx, int, Args argv, Value& out)
+{
+    Parts p;
+    out.setInteger(argv[0]->type() == Type::Text && partsOf(ctx, *argv[0], p) ? 1 : 0);
+}
+
+void fnDatefromparts(FuncContext&, int argc, Args argv, Value& out)
+{
+    if (anyNull(argc, argv, out))
+        return;
+    std::int64_t v[7] = {0, 0, 0, 0, 0, 0, 0};
+    for (int i = 0; i < argc && i < 7; ++i)
+        v[i] = toInt64(*argv[i]);
+    if (v[1] < 1 || v[1] > 12 || v[2] < 1 || v[2] > daysIn(v[0], v[1]) || v[0] < 1 || v[0] > 9999 || v[3] < 0 || v[3] > 23 ||
+        v[4] < 0 || v[4] > 59 || v[5] < 0 || v[5] > 59 || v[6] < 0 || v[6] > 999)
+        throw Error(ErrorCode::Runtime, "Cannot construct data type date, some of the arguments have values which are not valid.");
+    char buf[40];
+    if (argc <= 3)
+        std::snprintf(buf, sizeof buf, "%04d-%02d-%02d", int(v[0]), int(v[1]), int(v[2]));
+    else
+        std::snprintf(buf, sizeof buf, "%04d-%02d-%02d %02d:%02d:%02d.%03d", int(v[0]), int(v[1]), int(v[2]), int(v[3]),
+                      int(v[4]), int(v[5]), int(v[6]));
+    out.setText(buf);
+}
+
+/// One character of a LIKE pattern at p against the character at s: the length of the pattern item, or 0 for no match.
+std::size_t likeItem(std::string_view p, char c) noexcept
+{
+    if (p[0] == '_')
+        return 1;
+    if (p[0] != '[')
+        return foldAscii(p[0]) == foldAscii(c) ? 1 : 0;
+    const std::size_t close = p.find(']', 2);
+    if (close == std::string_view::npos)
+        return p[0] == c ? 1 : 0;
+    std::size_t i = 1;
+    const bool negate = p[i] == '^';
+    i += negate;
+    bool hit = false;
+    const char x = foldAscii(c);
+    for (; i < close; ++i) {
+        if (i + 2 < close && p[i + 1] == '-') {
+            hit = hit || (foldAscii(p[i]) <= x && x <= foldAscii(p[i + 2]));
+            i += 2;
+        } else {
+            hit = hit || foldAscii(p[i]) == x;
+        }
+    }
+    return hit != negate ? close + 1 : 0;
+}
+
+/// True when the pattern matches a prefix of s (whole: all of s).
+bool likeHere(std::string_view p, std::string_view s, bool whole) noexcept
+{
+    while (!p.empty()) {
+        if (p[0] == '%') {
+            p.remove_prefix(1);
+            if (p.empty())
+                return true;
+            for (std::size_t i = 0; i <= s.size(); ++i)
+                if (likeHere(p, s.substr(i), whole))
+                    return true;
+            return false;
+        }
+        if (s.empty())
+            return false;
+        const std::size_t n = likeItem(p, s[0]);
+        if (n == 0)
+            return false;
+        p.remove_prefix(n);
+        s.remove_prefix(1);
+    }
+    return !whole || s.empty();
+}
+
+void fnPatindex(FuncContext&, int argc, Args argv, Value& out)
+{
+    if (anyNull(argc, argv, out))
+        return;
+    std::string a, b;
+    std::string_view p = textOf(*argv[0], a);
+    const std::string_view s = textOf(*argv[1], b);
+    const bool anywhere = !p.empty() && p[0] == '%';
+    if (anywhere)
+        p.remove_prefix(1);
+    const bool open = !p.empty() && p.back() == '%';
+    for (std::size_t i = 0; i <= s.size(); ++i) {
+        if (likeHere(p, s.substr(i), !open)) {
+            out.setInteger(std::int64_t(chars(s.substr(0, i)) + 1));
+            return;
+        }
+        if (!anywhere)
+            break;
+    }
+    out.setInteger(0);
+}
+
+void fnStr(FuncContext&, int argc, Args argv, Value& out)
+{
+    if (argv[0]->isNull()) {
+        out.setNull();
+        return;
+    }
+    const std::int64_t length = argc > 1 && !argv[1]->isNull() ? toInt64(*argv[1]) : 10;
+    const std::int64_t decimals = argc > 2 && !argv[2]->isNull() ? toInt64(*argv[2]) : 0;
+    std::string s = fixed(toDouble(*argv[0]), int(decimals > 16 ? 16 : decimals));
+    if (length < 0 || length > 8000) {
+        out.setNull();
+        return;
+    }
+    if (s.size() > std::size_t(length))
+        s.assign(std::size_t(length), '*');
+    else
+        s.insert(0, std::size_t(length) - s.size(), ' ');
+    out.setText(s);
+}
+
+void fnTranslate(FuncContext&, int argc, Args argv, Value& out)
+{
+    if (anyNull(argc, argv, out))
+        return;
+    std::string a, b, c;
+    const std::string_view s = textOf(*argv[0], a), from = textOf(*argv[1], b), to = textOf(*argv[2], c);
+    if (from.size() != to.size())
+        throw Error(ErrorCode::Runtime, "The second and third arguments of the TRANSLATE built-in function must contain an "
+                                        "equal number of characters.");
+    std::string r(s);
+    for (char& ch : r) {
+        const std::size_t at = from.find(ch);
+        if (at != std::string_view::npos)
+            ch = to[at];
+    }
+    out.setText(r);
+}
+
+void fnConstText(FuncContext&, int, Args, Value& out)
+{
+    out.setText("libsql");
+}
+
 void add(FunctionRegistry& r, const char* name, int minArgs, int maxArgs, ScalarFn fn, unsigned flags = kDeterministic)
 {
     FunctionDef d;
@@ -695,6 +1127,20 @@ void registerTsqlFunctions(FunctionRegistry& r)
     add(r, "choose", 2, -1, fnChoose);
     add(r, "newid", 0, 0, fnNewid, 0);
     add(r, "rand", 0, 1, fnRand, 0);
+
+    add(r, "patindex", 2, 2, fnPatindex);
+    add(r, "str", 1, 3, fnStr);
+    add(r, "translate", 3, 3, fnTranslate);
+    add(r, "tsql_format", 2, 3, fnFormat);  // the SQLite set has a format of its own (printf)
+    add(r, "tsql_date", 1, 2, fnIsoDate);
+    add(r, "tsql_style", 2, 2, fnStyle);
+    add(r, "isdate", 1, 1, fnIsdate);
+    add(r, "datefromparts", 3, 3, fnDatefromparts);
+    add(r, "datetimefromparts", 7, 7, fnDatefromparts);
+    add(r, "datetime2fromparts", 7, 8, fnDatefromparts);
+    add(r, "host_name", 0, 0, fnConstText, 0);
+    add(r, "app_name", 0, 0, fnConstText, 0);
+    add(r, "@@servername", 0, 0, fnConstText, 0);
 
     add(r, "datepart", 2, 2, fnDatepart);
     add(r, "datename", 2, 2, fnDatename);

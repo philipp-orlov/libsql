@@ -647,6 +647,14 @@ struct ScriptStep
         TryBegin,   ///< an error up to the statement `end` continues at `target`
         TryEnd,     ///< jump to `target`, over the CATCH block
         CatchEnd,
+        TableVar,          ///< DECLARE @t TABLE: `text` makes the temporary table `name` and empties it
+        TempTable,         ///< the statement makes the temporary table `name`; a routine drops it at its end
+        OutputInto,        ///< the rows the statement gives go to the table of `text`
+        CursorDeclare,     ///< the statement is the SELECT of a cursor; OPEN runs it
+        CursorOpen,        ///< `target` is the statement of the cursor, here and below
+        CursorFetch,       ///< `end` is the direction; the row goes to `slots`
+        CursorClose,
+        CursorDeallocate,
     };
     static constexpr std::uint32_t kNoSlot = 0xFFFFFFFFu;
 
@@ -658,6 +666,8 @@ struct ScriptStep
     std::vector<std::uint32_t> slots;  ///< Assign: by column. Exec: the variable an OUTPUT argument writes, by argument
     std::vector<std::string> names;    ///< Exec: the parameter each argument names, or empty for one by position
     std::string name;
+    /// SQL that the runner runs. Exec: the INSERT that takes the rows of the procedure (INSERT ... EXEC).
+    std::string text;
     std::uint32_t resultSlot = kNoSlot;  ///< Exec: the variable that takes the return value
 };
 

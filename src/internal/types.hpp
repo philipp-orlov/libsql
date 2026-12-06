@@ -17,6 +17,7 @@
 #include <string_view>
 #include <vector>
 
+#include "internal/dialect.hpp"
 #include "sql/value.hpp"
 
 namespace sql::internal {
@@ -56,6 +57,9 @@ enum class Collation : std::uint8_t
     NoCase,
     RTrim,
 };
+
+/// The collation of a text that nothing gave one: a column of a text type, and an expression.
+inline constexpr Collation kDefaultCollation = kTextIgnoresCase ? Collation::NoCase : Collation::Binary;
 
 /// A built-in collation, or a registered one of the caller's (see below).
 std::optional<Collation> collationOfName(std::string_view name);

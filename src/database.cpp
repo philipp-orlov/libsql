@@ -210,7 +210,7 @@ struct Batch
             anyControl = anyControl || m.control;
             anyConnection = anyConnection || m.connection;
             needsWrite = needsWrite || m.mutating || m.writesPragma;
-            if (kMssql) {
+            if (kScripts) {
                 script = script || node.step || m.control;
                 steps.push_back(std::move(node.step));
                 controls.push_back(m.control ? std::make_unique<TransactionStmt>(std::get<TransactionStmt>(node.body))
@@ -749,7 +749,7 @@ Result runOne(Batch& b, std::size_t k, TxnImpl& t, const std::vector<Value>& par
             if (db.stores[i] && (i >= t.roots.size() || !t.roots[i].valid()))
                 openStore(t, i);
     refreshSession(t);
-    if (kMssql) {
+    if (kScripts) {
         // The planner asks the connection for the functions of the database.
         db.conn.tsql.owner = &db;
         db.conn.tsql.findFunction = &routineFunction;
@@ -817,13 +817,13 @@ Result runOne(Batch& b, std::size_t k, TxnImpl& t, const std::vector<Value>& par
             ts.txn = txn;
         }
     } current{db.conn.tsql, db.conn.tsql.session, db.conn.tsql.txn};
-    if (kMssql) {
+    if (kScripts) {
         db.conn.tsql.session = &t.session;
         db.conn.tsql.txn = &t;
     }
     try {
         runProgram(p, t.session, params, out, t.fctx);
-        if (kMssql && !each && !consumer)
+        if (kScripts && !each && !consumer)
             db.conn.tsql.rowCount = (into ? *into : fresh).columns().empty() ? std::int64_t((into ? *into : fresh).changes())
                                                                              : std::int64_t((into ? *into : fresh).size());
     } catch (const RollbackError&) {
@@ -1216,7 +1216,7 @@ Result execBatch(const std::shared_ptr<DatabaseImpl>& dbp, Batch& b,
 /// uses; a prepared statement instead leaves unbound ones NULL, as SQLite does.
 void checkCount(const Batch& b, const std::vector<Value>& params)
 {
-    if (params.size() < (kMssql ? b.required : b.parameters))
+    if (params.size() < (kScripts ? b.required : b.parameters))
         throw Error(ErrorCode::InvalidArgument, "statement wants " + std::to_string(b.parameters) +
                                                     " parameters, " + std::to_string(params.size()) +
                                                     " were bound");

@@ -33,10 +33,18 @@ void setTruth(Value& out, bool v)
     out.setInteger(v ? 1 : 0);
 }
 
+/// The result of a division by zero: NULL in SQLite's dialect, an error in the others.
+void divideByZero(Value& out)
+{
+    if (kDivideByZeroFails)
+        throw Error(ErrorCode::Runtime, "Divide by zero error encountered.");
+    out.setNull();
+}
+
 void arithmetic(BinaryOp op, const Value& left, const Value& right, Value& out)
 {
     // Transact-SQL: + joins two strings.
-    if (kMssql && op == BinaryOp::Add && left.type() == Type::Text && right.type() == Type::Text) {
+    if (kPlusJoinsText && op == BinaryOp::Add && left.type() == Type::Text && right.type() == Type::Text) {
         std::string joined(left.text());
         joined += right.text();
         out.setText(joined);
@@ -84,7 +92,7 @@ void arithmetic(BinaryOp op, const Value& left, const Value& right, Value& out)
                 return;
             case BinaryOp::Div:
                 if (y == 0) {
-                    out.setNull();
+                    divideByZero(out);
                     return;
                 }
                 if (x == std::numeric_limits<std::int64_t>::min() && y == -1) {
@@ -95,7 +103,7 @@ void arithmetic(BinaryOp op, const Value& left, const Value& right, Value& out)
                 return;
             default:
                 if (y == 0) {
-                    out.setNull();
+                    divideByZero(out);
                     return;
                 }
                 out.setInteger(y == -1 ? 0 : x % y);
@@ -111,7 +119,7 @@ void arithmetic(BinaryOp op, const Value& left, const Value& right, Value& out)
         case BinaryOp::Mul: r = x * y; break;
         case BinaryOp::Div:
             if (y == 0) {
-                out.setNull();
+                divideByZero(out);
                 return;
             }
             r = x / y;
@@ -119,7 +127,7 @@ void arithmetic(BinaryOp op, const Value& left, const Value& right, Value& out)
         default: {
             const std::int64_t ix = toInt64(a), iy = toInt64(b);
             if (iy == 0) {
-                out.setNull();
+                divideByZero(out);
                 return;
             }
             r = double(iy == -1 ? 0 : ix % iy);
@@ -207,7 +215,7 @@ Collation comparisonCollation(const Expr& l, const Expr& r) noexcept
         return l.collation;
     if (r.collationStrength == 1)
         return r.collation;
-    return Collation::Binary;
+    return kDefaultCollation;
 }
 
 int compareOperands(const Expr& l, const Value& a, const Expr& r, const Value& b, Collation coll,
@@ -510,7 +518,7 @@ const Value& evalInList(const Expr& e, Ctx& c)
         e.scratch.setNull();
         return e.scratch;
     }
-    const Collation coll = e.lhs->collationStrength ? e.lhs->collation : Collation::Binary;
+    const Collation coll = e.lhs->collationStrength ? e.lhs->collation : kDefaultCollation;
     bool sawNull = false;
     for (const ExprPtr& item : e.list) {
         const Value& v = eval(*item, c);

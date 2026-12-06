@@ -121,7 +121,7 @@ std::int64_t evalLimit(Expr* e, Ctx& c, const char* what)
 void appendRowKey(std::string& key, const Value* v, std::size_t n, const std::vector<Collation>* coll)
 {
     for (std::size_t i = 0; i < n; ++i)
-        appendKey(key, v[i], coll && i < coll->size() ? (*coll)[i] : Collation::Binary);
+        appendKey(key, v[i], coll && i < coll->size() ? (*coll)[i] : kDefaultCollation);
 }
 
 // -------------------------------------------------------------- joins ----
@@ -808,7 +808,7 @@ bool project(CorePlan& p, Ctx& c, RowSink& sink)
     if (distinct) {
         p.key.clear();
         for (std::size_t i = 0; i < p.visible; ++i)
-            appendKey(p.key, p.outRow[i], p.outputs[i]->collationStrength ? p.outputs[i]->collation : Collation::Binary);
+            appendKey(p.key, p.outRow[i], p.outputs[i]->collationStrength ? p.outputs[i]->collation : kDefaultCollation);
         if (!p.seen.insert(p.key))
             return true;
     }
@@ -873,7 +873,7 @@ int compareKeys(const std::vector<Value>& a, const std::vector<Value>& b, const 
 {
     for (std::size_t i = 0; i < a.size(); ++i) {
         const OrderTerm& t = order[i];
-        const Collation coll = t.expr->collationStrength ? t.expr->collation : Collation::Binary;
+        const Collation coll = t.expr->collationStrength ? t.expr->collation : kDefaultCollation;
         int r;
         if (a[i].isNull() != b[i].isNull()) {
             const bool nullsFirst = t.nulls == 1 || (t.nulls == 0 && !t.desc);
@@ -988,7 +988,7 @@ public:
             for (std::size_t r = 0; r < n; ++r) {
                 load(r);
                 for (const ExprPtr& e : spec.partition)
-                    appendKey(part[r], eval(*e, c_), e->collationStrength ? e->collation : Collation::Binary);
+                    appendKey(part[r], eval(*e, c_), e->collationStrength ? e->collation : kDefaultCollation);
                 for (const OrderTerm& t : spec.order)
                     okeys[r].push_back(eval(*t.expr, c_));
             }

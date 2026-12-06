@@ -223,6 +223,8 @@ Table buildTable(const CreateTableStmt& s, std::string sql)
             if (!coll)
                 invalid("no such collation sequence: " + d.collation);
             c.collation = *coll;
+        } else if (c.affinity == Affinity::Text) {
+            c.collation = kDefaultCollation;
         }
         c.notNull = d.notNull;
         c.declaredNotNull = d.notNull;

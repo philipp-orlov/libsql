@@ -13,8 +13,12 @@ endif()
 # The language the library reads. One build reads one dialect.
 set(SQL_DIALECT "sqlite" CACHE STRING "The SQL dialect: sqlite, or mssql (Transact-SQL, with stored procedures and functions)")
 set_property(CACHE SQL_DIALECT PROPERTY STRINGS sqlite mssql)
-if(NOT SQL_DIALECT STREQUAL "sqlite" AND NOT SQL_DIALECT STREQUAL "mssql")
-    message(FATAL_ERROR "SQL_DIALECT must be sqlite or mssql")
+# A new dialect: add its name here, its value in src/internal/dialect.hpp, and its definition below.
+set(SQL_DIALECTS sqlite mssql)
+if(SQL_DIALECT STREQUAL "postgresql")
+    message(FATAL_ERROR "SQL_DIALECT=postgresql is reserved: the parser for it is not written")
+elseif(NOT SQL_DIALECT IN_LIST SQL_DIALECTS)
+    message(FATAL_ERROR "SQL_DIALECT must be one of: ${SQL_DIALECTS}")
 endif()
 
 option(SQL_WITH_BUFS "sql::BufsWriter binary results (needs libbufs)" ON)
@@ -225,8 +229,9 @@ target_include_directories(sql
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 target_compile_features(sql PUBLIC cxx_std_17)
-if(SQL_DIALECT STREQUAL "mssql")
-    target_compile_definitions(sql PUBLIC SQL_DIALECT_MSSQL=1)
+if(NOT SQL_DIALECT STREQUAL "sqlite")
+    string(TOUPPER "${SQL_DIALECT}" SQL_DIALECT_UPPER)
+    target_compile_definitions(sql PUBLIC SQL_DIALECT_${SQL_DIALECT_UPPER}=1)
 endif()
 target_link_libraries(sql PUBLIC nosql::nosql)
 

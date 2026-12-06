@@ -118,12 +118,14 @@
                 return call("substr", begin, std::move(c), number(1), number(t.n));
             return c;
         }
+        // tsql_date: the date texts of SQL Server that are not ISO (20240704, 07/04/2024).
         if (is({"DATE"}))
-            return call("date", begin, std::move(x));
+            return call("date", begin, call("tsql_date", begin, std::move(x)));
         if (is({"TIME"}))
-            return call("time", begin, std::move(x));
+            return call("time", begin, call("tsql_date", begin, std::move(x)));
         if (is({"DATETIME", "DATETIME2", "SMALLDATETIME", "DATETIMEOFFSET"}))
-            return call("strftime", begin, literal(Value(std::string("%Y-%m-%d %H:%M:%f")), begin), std::move(x));
+            return call("strftime", begin, literal(Value(std::string("%Y-%m-%d %H:%M:%f")), begin),
+                        call("tsql_date", begin, std::move(x)));
         if (is({"UNIQUEIDENTIFIER"}))
             return cast(std::move(x), "TEXT");
         if (is({"BINARY", "VARBINARY", "IMAGE", "BINARY VARYING"}))
@@ -144,8 +146,39 @@
             e->end = prevEnd();
             return e;
         }
+        if (!t.quoted && !peek().isPunct("(") && !peek().isPunct(".") &&
+            (t.isKeyword("CURRENT_USER") || t.isKeyword("SYSTEM_USER") || t.isKeyword("SESSION_USER"))) {
+            ++at_;
+            ExprPtr e = makeExpr(ExprKind::Function);
+            e->name = "user_name";
+            e->begin = begin;
+            e->end = prevEnd();
+            return e;
+        }
         if (!peek().isPunct("("))
             return nullptr;
+        // The same function with another name.
+        static const char* const kSame[][2] = {{"LOG", "ln"},
+                                               {"FORMAT", "tsql_format"},
+                                               {"ATN2", "atan2"},
+                                               {"JSON_VALUE", "json_extract"},
+                                               {"JSON_QUERY", "json_extract"},
+                                               {"ISJSON", "json_valid"},
+                                               {"SYSDATETIMEOFFSET", "sysdatetime"},
+                                               {"CURRENT_TIMEZONE", "host_name"}};
+        for (const auto& same : kSame) {
+            if (t.isKeyword(same[0]) && !t.quoted) {
+                ++at_;
+                ExprPtr e = functionCall(same[1], begin);
+                // LOG(x, base) is log(base, x).
+                if (e->kind == ExprKind::Function && e->name == "ln" && e->list.size() == 2) {
+                    e->name = "log";
+                    std::swap(e->list[0], e->list[1]);
+                    settle(*e);
+                }
+                return e;
+            }
+        }
         if (t.isKeyword("ISNULL")) {
             ++at_;
             return functionCall("ifnull", begin);
@@ -165,8 +198,12 @@
                 fail();
             expectPunct(",");
             ExprPtr x = expr();
-            if (acceptPunct(","))
-                (void)expr();  // the style
+            if (acceptPunct(",")) {
+                // The style: how a date shows as text, and how a text reads as a date.
+                ExprPtr style = expr();
+                const bool toText = type.base.find("CHAR") != std::string::npos || type.base == "TEXT" || type.base == "NTEXT";
+                x = call(toText ? "tsql_style" : "tsql_date", begin, std::move(x), std::move(style));
+            }
             expectPunct(")");
             return tsqlConvert(std::move(x), type, begin);
         }
@@ -450,13 +487,66 @@
             (void)name();
         } else if ((t.isKeyword("CREATE") || t.isKeyword("ALTER")) && routineAhead()) {
             createRoutine(out);
-        } else if (t.isKeyword("GOTO") || t.isKeyword("WAITFOR") || t.isKeyword("OPEN") || t.isKeyword("CLOSE") ||
-                   t.isKeyword("FETCH") || t.isKeyword("DEALLOCATE") || t.isKeyword("MERGE")) {
+        } else if (t.isKeyword("OPEN") || t.isKeyword("CLOSE") || t.isKeyword("DEALLOCATE")) {
+            const ScriptStep::Kind kind = t.isKeyword("OPEN")    ? ScriptStep::Kind::CursorOpen
+                                          : t.isKeyword("CLOSE") ? ScriptStep::Kind::CursorClose
+                                                                 : ScriptStep::Kind::CursorDeallocate;
+            ++at_;
+            const std::size_t cursor = cursorRef();
+            out[emitStep(out, kind)].step->target = cursor;
+        } else if (t.isKeyword("FETCH")) {
+            ++at_;
+            emitStep(out, ScriptStep::Kind::CursorFetch, [&](ScriptStep& st, std::vector<ResultColumn>& c) {
+                if (acceptKeyword("PRIOR")) {
+                    st.end = 1;
+                } else if (acceptKeyword("FIRST")) {
+                    st.end = 2;
+                } else if (acceptKeyword("LAST")) {
+                    st.end = 3;
+                } else if (cur().isKeyword("ABSOLUTE") || cur().isKeyword("RELATIVE")) {
+                    st.end = take().isKeyword("ABSOLUTE") ? 4 : 5;
+                    c.push_back(column(expr()));
+                } else {
+                    acceptKeyword("NEXT");
+                }
+                acceptKeyword("FROM");
+                st.target = cursorRef();
+                if (!acceptKeyword("INTO"))
+                    throw Error(ErrorCode::Unsupported, "FETCH without INTO is not supported");
+                do {
+                    if (cur().kind != Tok::Parameter)
+                        fail();
+                    st.slots.push_back(std::uint32_t(parameterIndex(take().text)));
+                } while (acceptPunct(","));
+            });
+        } else if (t.isKeyword("INSERT") && insertExecAhead()) {
+            // INSERT ... EXEC: the rows that the procedure gives go to the table.
+            ++at_;
+            acceptKeyword("INTO");
+            std::string head = insertHead();
+            exec(out);
+            out.back().step->text = std::move(head);
+        } else if (t.isKeyword("GOTO") || t.isKeyword("WAITFOR") || t.isKeyword("MERGE")) {
             throw Error(ErrorCode::Unsupported, toLower(t.text) + " is not supported");
         } else {
             assign_.clear();
             into_ = false;
+            outputInto_.clear();
             out.push_back(statement());
+            if (!outputInto_.empty()) {
+                StatementNode& node = out.back();
+                node.step = std::make_unique<ScriptStep>();
+                node.step->kind = ScriptStep::Kind::OutputInto;
+                node.step->query = true;
+                node.step->text = std::move(outputInto_);
+                outputInto_.clear();
+            } else if (const auto* ct = std::get_if<CreateTableStmt>(&out.back().body);
+                       ct && (ct->temp || equalsNoCase(ct->schema, "temp"))) {
+                StatementNode& node = out.back();
+                node.step = std::make_unique<ScriptStep>();
+                node.step->kind = ScriptStep::Kind::TempTable;
+                node.step->name = ct->name;
+            }
             if (!assign_.empty()) {
                 StatementNode& node = out.back();
                 const auto* sel = std::get_if<SelectStmt>(&node.body);
@@ -482,6 +572,118 @@
                n.isKeyword("EXCLUSIVE");
     }
 
+    /// The name of a cursor that the batch declared: the statement of its SELECT.
+    std::size_t cursorRef()
+    {
+        if (cur().kind != Tok::Identifier)
+            fail();
+        const Token& t = take();
+        const auto it = cursors_.find(toLower(t.text));
+        if (it == cursors_.end())
+            failWith("A cursor with the name '" + t.text + "' does not exist.");
+        return it->second;
+    }
+
+    /// DECLARE name CURSOR ... FOR select. The rows are read at OPEN (a static cursor).
+    void declareCursor(std::vector<StatementNode>& out)
+    {
+        if (cur().kind != Tok::Identifier)
+            fail();
+        const std::string cname = toLower(take().text);
+        while (cur().isKeyword("INSENSITIVE") || cur().isKeyword("SCROLL"))
+            ++at_;
+        expectKeyword("CURSOR");
+        // LOCAL, GLOBAL, FORWARD_ONLY, SCROLL, STATIC, FAST_FORWARD, READ_ONLY, ...: read, with no effect.
+        while (cur().kind == Tok::Identifier && !cur().isKeyword("FOR"))
+            ++at_;
+        expectKeyword("FOR");
+        assign_.clear();
+        into_ = false;
+        out.push_back(statement());
+        if (!std::holds_alternative<SelectStmt>(out.back().body) || !assign_.empty())
+            fail();
+        out.back().step = std::make_unique<ScriptStep>();
+        out.back().step->kind = ScriptStep::Kind::CursorDeclare;
+        cursors_[cname] = out.size() - 1;
+    }
+
+    /// The temporary table of the table variable `name`. The text of the batch is in the name: two routines that
+    /// declare the same name get two tables.
+    std::string tableVarName(std::string_view name) const
+    {
+        std::uint32_t h = 2166136261u;
+        for (const char ch : text_)
+            h = (h ^ static_cast<unsigned char>(ch)) * 16777619u;
+        static const char* digits = "0123456789abcdef";
+        std::string out(name);
+        out += '#';
+        for (int i = 28; i >= 0; i -= 4)
+            out += digits[(h >> i) & 15];
+        return out;
+    }
+
+    /// DECLARE @t TABLE (columns): a temporary table that is made at the first use and emptied at each declaration.
+    void tableVariable(std::vector<StatementNode>& out, const Token& v)
+    {
+        ++at_;
+        if (!cur().isPunct("("))
+            fail();
+        const std::uint32_t from = cur().offset;
+        skipParenthesized();
+        std::string table = tableVarName(v.text);
+        const std::string target = "temp.[" + table + "]";
+        std::string sql = "CREATE TABLE IF NOT EXISTS " + target + " " + std::string(text_.substr(from, prevEnd() - from)) +
+                          "; DELETE FROM " + target;
+        {
+            Parser columns(sql);
+            (void)columns.all();
+        }
+        tableVars_[toLower(v.text)] = table;
+        emitStep(out, ScriptStep::Kind::TableVar, [&](ScriptStep& st, std::vector<ResultColumn>&) {
+            st.name = std::move(table);
+            st.text = std::move(sql);
+        });
+    }
+
+    /// After INSERT [INTO]: "INSERT INTO table (columns)" for the rows that a procedure or an OUTPUT clause gives.
+    std::string insertHead()
+    {
+        std::string schema, table;
+        qualifiedName(schema, table);
+        std::string head = "INSERT INTO " + (schema.empty() ? std::string() : "[" + schema + "].") + "[" + table + "]";
+        if (cur().isPunct("(")) {
+            const std::uint32_t from = cur().offset;
+            skipParenthesized();
+            head += " " + std::string(text_.substr(from, prevEnd() - from));
+        }
+        return head;
+    }
+
+    bool insertExecAhead() const
+    {
+        std::size_t k = 1;
+        if (peek(k).isKeyword("INTO"))
+            ++k;
+        if (peek(k).kind != Tok::Identifier && peek(k).kind != Tok::Parameter)
+            return false;
+        ++k;
+        while (peek(k).isPunct("."))
+            k += 2;
+        if (peek(k).isPunct("(")) {
+            int depth = 0;
+            do {
+                if (peek(k).isPunct("("))
+                    ++depth;
+                else if (peek(k).isPunct(")"))
+                    --depth;
+                else if (peek(k).kind == Tok::End)
+                    return false;
+                ++k;
+            } while (depth > 0);
+        }
+        return peek(k).isKeyword("EXEC") || peek(k).isKeyword("EXECUTE");
+    }
+
     bool routineAhead() const
     {
         std::size_t k = 1;
@@ -493,16 +695,20 @@
     void declare(std::vector<StatementNode>& out)
     {
         ++at_;
-        if (cur().kind != Tok::Parameter)
-            throw Error(ErrorCode::Unsupported, "cursors are not supported");
+        if (cur().kind != Tok::Parameter) {
+            declareCursor(out);
+            return;
+        }
         do {
             if (cur().kind != Tok::Parameter)
                 fail();
             const Token& v = take();
-            const std::size_t slot = parameterIndex(v.text);
             acceptKeyword("AS");
-            if (cur().isKeyword("TABLE"))
-                throw Error(ErrorCode::Unsupported, "table variables are not supported");
+            if (cur().isKeyword("TABLE")) {
+                tableVariable(out, v);
+                continue;
+            }
+            const std::size_t slot = parameterIndex(v.text);
             const TsqlType type = tsqlType();
             if (type.base.empty())
                 fail();
@@ -790,6 +996,46 @@
             stripPseudo(*x, inserted, deleted);
     }
 
+    /// UPDATE TOP (n) and DELETE TOP (n): a limit.
+    ExprPtr dmlTop()
+    {
+        if (!kMssql || !cur().isKeyword("TOP") || !peek().isPunct("("))
+            return nullptr;
+        at_ += 2;
+        ExprPtr n = expr();
+        expectPunct(")");
+        return n;
+    }
+
+    /// Transact-SQL names the target of UPDATE and DELETE again in FROM: UPDATE a SET ... FROM t AS a JOIN u ON ....
+    /// Takes the target out of the list; the conditions that joined it go to `where`.
+    void takeTarget(std::vector<FromItem>& from, std::string& schema, std::string& table, std::string& alias, ExprPtr& where)
+    {
+        std::size_t at = from.size();
+        for (std::size_t i = 0; i < from.size() && at == from.size(); ++i) {
+            const FromItem& f = from[i];
+            if (f.kind == FromItem::Kind::Table && equalsNoCase(f.alias.empty() ? f.name : f.alias, table))
+                at = i;
+        }
+        if (at == from.size())
+            return;
+        FromItem target = std::move(from[at]);
+        from.erase(from.begin() + std::ptrdiff_t(at));
+        // The item whose join condition tied the target to the list.
+        FromItem* joined = at > 0 ? &target : from.empty() ? nullptr : &from[0];
+        if (joined) {
+            if ((joined->join != JoinType::Inner && joined->join != JoinType::Cross) || joined->natural ||
+                !joined->usingColumns.empty())
+                throw Error(ErrorCode::Unsupported, "an outer join to the target of UPDATE or DELETE is not supported");
+            if (joined->on)
+                where = where ? binary(BinaryOp::And, std::move(joined->on), std::move(where)) : std::move(joined->on);
+            joined->join = JoinType::Inner;
+        }
+        schema = std::move(target.schema);
+        table = std::move(target.name);
+        alias = std::move(target.alias);
+    }
+
     /// OUTPUT inserted.a, deleted.b: the rows the statement wrote, as RETURNING gives them.
     std::vector<ResultColumn> outputClause(bool inserted, bool deleted)
     {
@@ -817,8 +1063,8 @@
             }
             out.push_back(std::move(rc));
         } while (acceptPunct(","));
-        if (cur().isKeyword("INTO"))
-            throw Error(ErrorCode::Unsupported, "OUTPUT INTO is not supported");
+        if (acceptKeyword("INTO"))
+            outputInto_ = insertHead();
         return out;
     }
 

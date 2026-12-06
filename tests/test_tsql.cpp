@@ -314,6 +314,168 @@ TEST(preparedStatementsAndTransactions)
     CHECK_EQ(only(db.exec("SELECT COUNT(*) FROM t")), "6");
 }
 
+TEST(textIgnoresCaseAndDivisionByZeroFails)
+{
+    tst::Scratch scratch("tsql-case");
+    Database db = scratch.open();
+    db.exec("CREATE TABLE Users (Login VARCHAR(20) PRIMARY KEY, City NVARCHAR(20), Code VARCHAR(5) COLLATE BINARY)");
+    db.exec("CREATE INDEX UsersCity ON Users (City)");
+    db.exec("INSERT INTO Users VALUES ('Ann', 'Oslo', 'x'), ('bob', 'OSLO', 'X'), ('Cid', 'Rome', 'y')");
+    CHECK_EQ(only(db.exec("SELECT COUNT(*) FROM Users WHERE City = 'oslo'")), "2");
+    CHECK_EQ(only(db.exec("SELECT Login FROM Users WHERE Login = 'ANN'")), "Ann");
+    CHECK_EQ(flatten(db.exec("SELECT Login FROM Users ORDER BY Login")), "Ann;bob;Cid");
+    CHECK_EQ(flatten(db.exec("SELECT City, COUNT(*) FROM Users GROUP BY City ORDER BY City")), "Oslo|2;Rome|1");
+    CHECK_EQ(only(db.exec("SELECT COUNT(DISTINCT City) FROM Users")), "2");
+    CHECK_EQ(only(db.exec("SELECT COUNT(*) FROM Users WHERE Code = 'x'")), "1");
+    CHECK_EQ(flatten(db.exec("SELECT 'a' = 'A', 'a' < 'B', 'a' = 'A' COLLATE BINARY")), "1|1|0");
+    CHECK_EQ(only(db.exec("DECLARE @a VARCHAR(5) = 'yes'; IF @a = 'YES' SELECT 1 ELSE SELECT 0")), "1");
+    CHECK_EQ(only(db.exec("SELECT CHARINDEX('LO', 'hello')")), "4");
+    CHECK_THROWS(db.exec("INSERT INTO Users VALUES ('ANN', 'x', 'x')"), ErrorCode::ConstraintViolation);
+    CHECK_THROWS(db.exec("SELECT 1 / 0"), ErrorCode::Runtime);
+    CHECK_THROWS(db.exec("SELECT 5 % 0"), ErrorCode::Runtime);
+    CHECK_EQ(only(db.exec("BEGIN TRY SELECT 1.5 / 0 END TRY BEGIN CATCH SELECT ERROR_NUMBER() END CATCH")), "8134");
+}
+
+TEST(cursors)
+{
+    tst::Scratch scratch("tsql-cursor");
+    Database db = scratch.open();
+    db.exec("CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(10))");
+    db.exec("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')");
+    CHECK_EQ(only(db.exec("DECLARE @id INT, @v VARCHAR(10), @s VARCHAR(100) = ''\n"
+                          "DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT id, v FROM t ORDER BY id DESC\n"
+                          "OPEN c\n"
+                          "FETCH NEXT FROM c INTO @id, @v\n"
+                          "WHILE @@FETCH_STATUS = 0\n"
+                          "BEGIN\n"
+                          "    SET @s = @s + CAST(@id AS VARCHAR(5)) + @v\n"
+                          "    FETCH NEXT FROM c INTO @id, @v\n"
+                          "END\n"
+                          "CLOSE c\n"
+                          "DEALLOCATE c\n"
+                          "SELECT @s")),
+             "3c2b1a");
+    // The cursor keeps the rows that the table had at OPEN; a scroll cursor moves both ways.
+    CHECK_EQ(flatten(db.exec("DECLARE @a INT, @b INT, @c INT, @d INT, @min INT = 1\n"
+                             "DECLARE c SCROLL CURSOR FOR SELECT id FROM t WHERE id > @min ORDER BY id\n"
+                             "OPEN c\n"
+                             "DELETE FROM t WHERE id = 3\n"
+                             "FETCH LAST FROM c INTO @a\n"
+                             "FETCH PRIOR FROM c INTO @b\n"
+                             "FETCH ABSOLUTE 2 FROM c INTO @c\n"
+                             "FETCH NEXT FROM c INTO @d\n"
+                             "SELECT @a, @b, @c, @d, @@FETCH_STATUS")),
+             "3|2|3|NULL|-1");
+    CHECK_THROWS(db.exec("DECLARE @a INT; DECLARE c CURSOR FOR SELECT id FROM t; FETCH NEXT FROM c INTO @a"), ErrorCode::Runtime);
+    CHECK_THROWS(db.exec("OPEN nothing"), ErrorCode::SyntaxError);
+    // A cursor in a procedure.
+    db.exec("CREATE PROCEDURE Total @sum INT OUTPUT AS\n"
+            "BEGIN\n"
+            "    DECLARE @id INT\n"
+            "    SET @sum = 0\n"
+            "    DECLARE cur CURSOR FOR SELECT id FROM t\n"
+            "    OPEN cur\n"
+            "    FETCH NEXT FROM cur INTO @id\n"
+            "    WHILE @@FETCH_STATUS = 0 BEGIN SET @sum += @id; FETCH NEXT FROM cur INTO @id END\n"
+            "    CLOSE cur; DEALLOCATE cur\n"
+            "END");
+    CHECK_EQ(only(db.exec("DECLARE @s INT; EXEC Total @s OUTPUT; EXEC Total @s OUTPUT; SELECT @s")), "3");
+}
+
+TEST(tableVariablesAndTemporaryTables)
+{
+    tst::Scratch scratch("tsql-tablevar");
+    Database db = scratch.open();
+    db.exec("CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(10))");
+    db.exec("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')");
+    CHECK_EQ(flatten(db.exec("DECLARE @x TABLE (id INT PRIMARY KEY, name NVARCHAR(20))\n"
+                             "INSERT INTO @x VALUES (1, 'x'), (2, 'y')\n"
+                             "INSERT @x SELECT id + 10, v FROM t\n"
+                             "UPDATE @x SET name = name + '!' WHERE id > 10\n"
+                             "DELETE FROM @x WHERE id = 2\n"
+                             "SELECT x.id, x.name FROM @x x JOIN t ON t.id + 10 = x.id ORDER BY x.id")),
+             "11|a!;12|b!;13|c!");
+    // Each batch starts with an empty table.
+    CHECK_EQ(only(db.exec("DECLARE @x TABLE (id INT PRIMARY KEY, name NVARCHAR(20)); SELECT COUNT(*) FROM @x")), "0");
+    // In a loop, the declaration runs one time.
+    CHECK_EQ(only(db.exec("DECLARE @i INT = 0\n"
+                          "WHILE @i < 3 BEGIN DECLARE @n TABLE (i INT); INSERT INTO @n VALUES (@i); SET @i += 1 END\n"
+                          "SELECT COUNT(*) FROM @n")),
+             "3");
+    CHECK_THROWS(db.exec("SELECT * FROM @missing"), ErrorCode::SyntaxError);
+    // Two procedures with a table variable of one name, and a temporary table that goes at the end of the procedure.
+    db.exec("CREATE PROCEDURE Inner1 AS BEGIN DECLARE @r TABLE (a VARCHAR(10)); INSERT INTO @r VALUES ('inner'); "
+            "CREATE TABLE #w (a INT); INSERT INTO #w VALUES (1); SELECT a FROM @r END");
+    db.exec("CREATE PROCEDURE Outer1 AS BEGIN DECLARE @r TABLE (a INT, b INT); INSERT INTO @r VALUES (1, 2); EXEC Inner1; "
+            "CREATE TABLE #w (a INT, b INT); SELECT a + b FROM @r END");
+    CHECK_EQ(only(db.exec("EXEC Outer1")), "3");
+    CHECK_EQ(only(db.exec("EXEC Outer1")), "3");
+    CHECK_THROWS(db.exec("SELECT * FROM #w"), ErrorCode::NoSuchTable);
+    // A temporary table of a batch stays for the connection.
+    db.exec("CREATE TABLE #keep (a INT); INSERT INTO #keep VALUES (5)");
+    CHECK_EQ(only(db.exec("SELECT a FROM #keep")), "5");
+    // INSERT ... EXEC takes all result sets of the procedure.
+    db.exec("CREATE PROCEDURE Two @n INT AS BEGIN SELECT @n, 'one'; SELECT @n * 2, 'two' END");
+    CHECK_EQ(flatten(db.exec("DECLARE @r TABLE (a INT, b VARCHAR(5))\n"
+                             "INSERT INTO @r EXEC Two 5\n"
+                             "INSERT @r (a, b) EXEC Two @n = 6\n"
+                             "INSERT INTO @r EXEC ('SELECT 99, ''text''')\n"
+                             "SELECT a, b FROM @r ORDER BY a")),
+             "5|one;6|one;10|two;12|two;99|text");
+    // OUTPUT ... INTO.
+    CHECK_EQ(flatten(db.exec("DECLARE @ids TABLE (id INT, what VARCHAR(10))\n"
+                             "INSERT INTO t (id, v) OUTPUT inserted.id, 'new' INTO @ids VALUES (7, 'q'), (8, 'r')\n"
+                             "DELETE FROM t OUTPUT deleted.id, 'old' INTO @ids (id, what) WHERE id = 1\n"
+                             "SELECT id, what FROM @ids ORDER BY id")),
+             "1|old;7|new;8|new");
+}
+
+TEST(updateAndDeleteWithFrom)
+{
+    tst::Scratch scratch("tsql-from");
+    Database db = scratch.open();
+    db.exec("CREATE TABLE a (id INT PRIMARY KEY, x INT, tag VARCHAR(10))");
+    db.exec("CREATE TABLE b (id INT PRIMARY KEY, y INT)");
+    db.exec("INSERT INTO a VALUES (1, 0, 'p'), (2, 0, 'q'), (3, 0, 'r'), (4, 0, 's')");
+    db.exec("INSERT INTO b VALUES (1, 10), (2, 20), (9, 90)");
+    CHECK_EQ(only(db.exec("UPDATE t SET t.x = u.y FROM a t INNER JOIN b u ON u.id = t.id WHERE u.y > 5; SELECT @@ROWCOUNT")), "2");
+    db.exec("UPDATE a SET x = x + b.y FROM a JOIN b ON b.id = a.id");
+    db.exec("UPDATE a SET x = -1 FROM b WHERE b.id = a.id + 5");
+    CHECK_EQ(flatten(db.exec("SELECT id, x FROM a ORDER BY id")), "1|20;2|40;3|0;4|-1");
+    CHECK_EQ(only(db.exec("DELETE t FROM a t JOIN b ON b.id = t.id WHERE b.y = 20; SELECT @@ROWCOUNT")), "1");
+    db.exec("DELETE FROM a FROM a JOIN b ON b.y = 90 WHERE a.id = 4");
+    CHECK_EQ(flatten(db.exec("SELECT id FROM a ORDER BY id")), "1;3");
+    db.exec("UPDATE TOP (1) a SET tag = 'top'");
+    db.exec("DELETE TOP (1) FROM a WHERE tag <> 'top'");
+    CHECK_EQ(flatten(db.exec("SELECT id, tag FROM a")), "1|top");
+    CHECK_THROWS(db.exec("UPDATE t SET x = 1 FROM a t LEFT JOIN b ON b.id = t.id"), ErrorCode::Unsupported);
+}
+
+TEST(formatsAndStyles)
+{
+    tst::Scratch scratch("tsql-format");
+    Database db = scratch.open();
+    CHECK_EQ(flatten(db.exec("SELECT FORMAT(1234567.891, 'N2'), FORMAT(5, 'D3'), FORMAT(0.256, 'P1'), FORMAT(1234.5, '#,##0.00'), "
+                             "FORMAT(7, '000'), FORMAT(-12.5, 'C'), FORMAT(0.5, '0.###'), FORMAT(255, 'X')")),
+             "1,234,567.89|005|25.6%|1,234.50|007|-$12.50|0.5|FF");
+    CHECK_EQ(flatten(db.exec("SELECT FORMAT('2024-07-04 15:05:09', 'yyyy-MM-dd HH:mm:ss'), "
+                             "FORMAT('2024-07-04 15:05:09', 'dddd, MMMM d, yyyy h:mm tt'), FORMAT('2024-07-04', 'd')")),
+             "2024-07-04 15:05:09|Thursday, July 4, 2024 3:05 PM|7/4/2024");
+    CHECK_EQ(flatten(db.exec("SELECT CONVERT(VARCHAR(10), '2024-07-04 15:05:09', 103), CONVERT(VARCHAR, '2024-07-04 15:05:09', 112), "
+                             "CONVERT(VARCHAR(19), '2024-07-04 15:05:09', 120), CONVERT(CHAR(8), '2024-07-04 15:05:09', 108), "
+                             "CONVERT(VARCHAR(30), '2024-07-04 15:05:09', 126)")),
+             "04/07/2024|20240704|2024-07-04 15:05:09|15:05:09|2024-07-04T15:05:09.000");
+    CHECK_EQ(flatten(db.exec("SELECT CONVERT(DATE, '04/07/2024', 103), CAST('20240704' AS DATE), CAST('7/4/2024 10:00' AS DATETIME), "
+                             "YEAR('20240704'), DATEADD(day, 1, '20240704'), ISDATE('20240229'), ISDATE('no')")),
+             "2024-07-04|2024-07-04|2024-07-04 10:00:00.000|2024|2024-07-05|1|0");
+    CHECK_EQ(flatten(db.exec("SELECT PATINDEX('%[0-9]%', 'abc123'), PATINDEX('%ter%', 'interesting'), PATINDEX('a_c', 'ABC'), "
+                             "PATINDEX('%[^a-z]%', 'abc d'), PATINDEX('%z%', 'abc')")),
+             "4|3|1|4|0");
+    CHECK_EQ(flatten(db.exec("SELECT '[' + STR(123.456, 8, 2) + ']', STR(12345678901, 5), TRANSLATE('2*[3+4]', '[]', '()'), "
+                             "LOG(EXP(2)), LOG(8, 2), DATEFROMPARTS(2024, 2, 29), CURRENT_USER, JSON_VALUE('{\"a\":{\"b\":5}}', '$.a.b')")),
+             "[  123.46]|*****|2*(3+4)|2|3|2024-02-29|dbo|5");
+}
+
 int main()
 {
     return tst::runAll("tsql");
