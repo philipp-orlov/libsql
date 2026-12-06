@@ -954,7 +954,7 @@ public:
     Result exec(std::string_view text, const NamedParams& params);
     /// Runs like exec, and returns every result set of the batch in order: the rows of each SELECT, also of the
     /// SELECTs in the stored procedures that the batch calls (a build for the Transact-SQL dialect). A build for
-    /// the SQLite dialect, and a remote database, give one result: that of exec.
+    /// the SQLite dialect, and a remote database, give one result: that of exec. So does a batch with no result set.
     std::vector<Result> execAll(std::string_view text, const Params& params = {});
     std::vector<Result> execAll(std::string_view text, const NamedParams& params);
     /// Runs like exec(text, params): the same statements, transactions and

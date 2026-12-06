@@ -2104,7 +2104,9 @@ std::vector<Result> Database::execAll(std::string_view text, const Params& param
     internal::DatabaseImpl& db = internal::open(impl_);
     const std::shared_ptr<internal::Batch> b = db.cached(text);
     internal::checkCount(*b, params);
-    (void)internal::execScript(impl_, nullptr, *b, params, nullptr, nullptr, &all);
+    Result last = internal::execScript(impl_, nullptr, *b, params, nullptr, nullptr, &all);
+    if (all.empty())
+        all.push_back(std::move(last));
     return all;
 }
 
@@ -2117,7 +2119,9 @@ std::vector<Result> Database::execAll(std::string_view text, const NamedParams& 
     }
     internal::DatabaseImpl& db = internal::open(impl_);
     const std::shared_ptr<internal::Batch> b = db.cached(text);
-    (void)internal::execScript(impl_, nullptr, *b, internal::bindNamed(*b, params), nullptr, nullptr, &all);
+    Result last = internal::execScript(impl_, nullptr, *b, internal::bindNamed(*b, params), nullptr, nullptr, &all);
+    if (all.empty())
+        all.push_back(std::move(last));
     return all;
 }
 

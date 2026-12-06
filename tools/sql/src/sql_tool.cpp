@@ -353,7 +353,9 @@ bool blank(std::string_view text)
 bool run(Database& db, const Settings& settings, const std::string& text)
 {
     try {
-        report(db.exec(text), settings);
+        // All result sets of a batch (a build for the Transact-SQL dialect); other builds give one result.
+        for (const Result& r : db.execAll(text))
+            report(r, settings);
         return true;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "sql: %s\n", e.what());

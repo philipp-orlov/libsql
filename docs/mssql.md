@@ -128,7 +128,7 @@ parameters and variables together.
 
 `Database::exec` gives the last result set of a batch. When no statement gave a result set, it gives the result of
 the last statement. `Database::execAll` gives all result sets in order, also those of the procedures that the batch
-calls. A row function (`Statement::each`) gets the rows of each result set.
+calls. For a batch with no result set, it gives the one result of `exec`. The `sql` tool shows all result sets. A row function (`Statement::each`) gets the rows of each result set.
 
 ## Stored procedures
 
@@ -238,8 +238,7 @@ In the order of the plan:
 5. `INSTEAD OF` triggers, cursor variables, `sp_help` and the other system procedures.
 6. Exact `DECIMAL` arithmetic, and `DATETIMEOFFSET` with its zone.
 7. The TDS protocol, for the client programs of SQL Server.
-8. The `sql` tool: its demo database is a file of the SQLite dialect, and it shows only the last result set of a
-   batch.
+8. The `sql` tool: its demo database is a file of the SQLite dialect.
 
 ## How it works
 
