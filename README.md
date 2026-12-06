@@ -1325,7 +1325,7 @@ language of SQLite: `TOP`, `[names]`, `IDENTITY`, `ISNULL`, `CONVERT`, `DATEADD`
 `IF`, `WHILE`, `TRY ... CATCH`, `THROW` and transactions; stored procedures with `OUTPUT` parameters; and
 functions that queries call. The storage, the planner and the C++ interface are the same.
 
-```sql
+```tsql
 CREATE PROCEDURE Transfer @From INT, @To INT, @Amount DECIMAL(18, 2) AS
 BEGIN TRY
     BEGIN TRAN

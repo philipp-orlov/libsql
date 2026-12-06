@@ -132,7 +132,7 @@ calls. For a batch with no result set, it gives the one result of `exec`. The `s
 
 ## Stored procedures
 
-```sql
+```tsql
 CREATE PROCEDURE dbo.AddAccount @Owner NVARCHAR(40), @Balance DECIMAL(18, 2) = 0, @Id INT OUTPUT
 AS
 BEGIN
@@ -154,7 +154,7 @@ EXEC @rc = dbo.AddAccount @Owner = 'Ann', @Id = @new OUTPUT
 
 ## Functions
 
-```sql
+```tsql
 CREATE FUNCTION dbo.Total (@Price DECIMAL(10, 2), @Qty INT) RETURNS DECIMAL(10, 2) AS
 BEGIN
     RETURN @Price * @Qty
@@ -178,7 +178,7 @@ SELECT c.Name, o.Total FROM Customers c CROSS APPLY dbo.OrdersOf(c.Name) o WHERE
 
 ## Triggers
 
-```sql
+```tsql
 CREATE TRIGGER trAccounts ON dbo.Accounts AFTER INSERT, UPDATE, DELETE AS
 BEGIN
     SET NOCOUNT ON
