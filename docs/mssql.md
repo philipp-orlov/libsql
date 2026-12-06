@@ -40,7 +40,8 @@ reads, where it differs from SQL Server, what is left, and how to add a dialect.
 | `UPDATE a SET ... FROM t AS a JOIN u ON ...`, `DELETE a FROM t AS a JOIN u ON ...` | The target can be a table or an alias of the `FROM` list. |
 | `UPDATE TOP (n)`, `DELETE TOP (n)` | |
 | `MERGE ... USING ... ON ... WHEN [NOT] MATCHED [BY SOURCE] [AND ...] THEN ...` | See the differences. |
-| `OUTPUT inserted.*`, `OUTPUT deleted.*`, `OUTPUT ... INTO table` | The rows of `INSERT`, `UPDATE` (`inserted` only) and `DELETE`. |
+| `OUTPUT inserted.*`, `OUTPUT deleted.*`, `OUTPUT ... INTO table` | The rows of `INSERT`, `UPDATE` and `DELETE`. An `UPDATE` reads the row before the change (`deleted`) and after it (`inserted`). |
+| `OPENJSON(json [, path])`, `OPENJSON(...) WITH (name type 'path' [AS JSON], ...)` | Also after `CROSS APPLY`. |
 | `UPDATE t SET a += 1`, `SET t.a = 1` | Also `-=`, `*=`, `/=`, `%=`. |
 | `IDENTITY`, `IDENTITY(1, 1)` | See the differences. |
 | `PRIMARY KEY CLUSTERED`, `CREATE NONCLUSTERED INDEX ... INCLUDE (...)`, `ON [PRIMARY]`, `WITH (...)` | Read; the storage options have no effect. |
@@ -53,8 +54,8 @@ reads, where it differs from SQL Server, what is left, and how to add a dialect.
 In addition to the functions of the SQLite build:
 
 - Strings: `LEN`, `DATALENGTH`, `CHARINDEX`, `PATINDEX`, `LEFT`, `RIGHT`, `REPLICATE`, `SPACE`, `STUFF`,
-  `REVERSE`, `QUOTENAME`, `ASCII`, `NCHAR`, `STR`, `TRANSLATE`, `FORMAT`, and the table function
-  `STRING_SPLIT`.
+  `REVERSE`, `QUOTENAME`, `ASCII`, `NCHAR`, `STR`, `TRANSLATE`, `FORMAT`, and the table functions
+  `STRING_SPLIT` and `OPENJSON`.
 - Values: `ISNULL`, `ISNUMERIC`, `CHOOSE`, `SQUARE`, `LOG` (natural, or with a base), `ATN2`, `NEWID`, `RAND`,
   `COUNT_BIG`, `JSON_VALUE`, `JSON_QUERY`, `ISJSON`.
 - Dates: `GETDATE`, `SYSDATETIME`, `GETUTCDATE`, `SYSUTCDATETIME`, `DATEADD`, `DATEDIFF`, `DATEDIFF_BIG`,
@@ -106,11 +107,12 @@ no `;` between them.
 - Variables: `DECLARE @a INT = 1, @b NVARCHAR(20)`, `SET @a = ...`, `SET @a += 1`, `SELECT @a = column FROM ...`.
   The names ignore case.
 - Table variables: `DECLARE @t TABLE (columns)`. Use the variable where a table name goes.
-- Control: `BEGIN ... END`, `IF ... ELSE`, `WHILE`, `BREAK`, `CONTINUE`, `RETURN`.
+- Control: `BEGIN ... END`, `IF ... ELSE`, `WHILE`, `BREAK`, `CONTINUE`, `RETURN`, `GOTO label`, `WAITFOR DELAY`.
 - Cursors: `DECLARE c CURSOR ... FOR SELECT ...`, `OPEN`, `FETCH NEXT | PRIOR | FIRST | LAST | ABSOLUTE n |
-  RELATIVE n FROM c INTO @a, @b`, `CLOSE`, `DEALLOCATE`, `@@FETCH_STATUS`.
+  RELATIVE n FROM c [INTO @a, @b]`, `CLOSE`, `DEALLOCATE`, `@@FETCH_STATUS`. With no `INTO`, the row is a result set.
 - Errors: `BEGIN TRY ... END TRY BEGIN CATCH ... END CATCH`, `THROW number, message, state`, `THROW`,
-  `RAISERROR(message, severity, state, arguments)`.
+  `RAISERROR(message, severity, state, arguments)`. With no `TRY` block, `RAISERROR` lets the batch go on, and the
+  caller gets the first such error when the batch ends.
 - Messages: `PRINT`, and `RAISERROR` below severity 11. `Database::setMessageHook` sets the function that gets them.
 - Transactions: `BEGIN TRANSACTION`, `COMMIT`, `ROLLBACK`, `SAVE TRANSACTION name`, `ROLLBACK TRANSACTION name`.
   A second `BEGIN TRANSACTION` counts, and the transaction ends at the last `COMMIT`.
@@ -171,6 +173,31 @@ SELECT c.Name, o.Total FROM Customers c CROSS APPLY dbo.OrdersOf(c.Name) o WHERE
 - In a function with a body, the table that it returns takes `INSERT` only. The body cannot read it.
 - Call a scalar function as `dbo.name(...)` or `name(...)`. Use a table-valued function in `FROM` or after `APPLY`.
 
+## Triggers
+
+```sql
+CREATE TRIGGER trAccounts ON dbo.Accounts AFTER INSERT, UPDATE, DELETE AS
+BEGIN
+    SET NOCOUNT ON
+    INSERT INTO Audit (Id, Was, Now) SELECT COALESCE(i.Id, d.Id), d.Balance, i.Balance
+        FROM inserted i FULL JOIN deleted d ON d.Id = i.Id
+    IF UPDATE(Balance) AND EXISTS (SELECT 1 FROM inserted WHERE Balance < 0)
+    BEGIN
+        RAISERROR('The balance cannot be negative.', 16, 1)
+        ROLLBACK TRANSACTION
+    END
+END
+```
+
+- `CREATE TRIGGER name ON table AFTER | FOR events AS batch`, `CREATE OR ALTER`, `ALTER TRIGGER`, `DROP TRIGGER`.
+- The trigger runs one time after the statement, with all rows of the statement in `inserted` and `deleted`.
+- `UPDATE(column)` tells if the statement set the column.
+- An error in the trigger undoes the statement and the work of the trigger.
+- `ROLLBACK` in the trigger ends the transaction and the batch with error 3609.
+- A trigger can change other tables, and their triggers run. A trigger does not start again while it runs.
+- `sys.triggers` and `sys.objects` list the triggers.
+- The SQLite form (`CREATE TRIGGER name AFTER INSERT ON table BEGIN ... END`, for each row) stays.
+
 ## Differences from SQL Server
 
 | Subject | libsql |
@@ -186,12 +213,14 @@ SELECT c.Name, o.Total FROM Customers c CROSS APPLY dbo.OrdersOf(c.Name) o WHERE
 | Batch without `BEGIN TRANSACTION` | The whole batch is one transaction: an error that no `CATCH` takes undoes all of it. |
 | A failed statement in a transaction | Undoes only that statement, as SQL Server does with `XACT_ABORT OFF`. |
 | Table variables | A table variable is a temporary table: `ROLLBACK` undoes its changes. A routine that calls itself cannot declare one. |
-| Cursors | Static: the cursor reads all rows at `OPEN`. A cursor belongs to its batch or routine. `FETCH` needs `INTO`. `WHERE CURRENT OF` is not read. |
+| Cursors | Static: the cursor reads all rows at `OPEN`. A cursor belongs to its batch or routine. `WHERE CURRENT OF` is not read. |
 | `MERGE` | Runs as separate statements: the `BY SOURCE` clauses, then the `MATCHED` clauses, then the `INSERT`. Two rows of the source that match one row of the target give no error. `OUTPUT` and `$action` are not read. `@@ROWCOUNT` is the count of the last of these statements. |
 | `UPDATE`/`DELETE ... FROM` | An outer join to the target is not read. |
 | `APPLY` | Takes a function, not a subquery. |
 | Unknown function | The error shows when the statement runs, not when it is prepared. |
-| Triggers | The form of SQLite (`CREATE TRIGGER ... BEGIN ... END` with `NEW` and `OLD`). |
+| Triggers | A trigger does not run for a statement that changes no row. `INSTEAD OF` triggers, and a second start of a trigger through another trigger, are not read. The result sets of a trigger do not go to the caller. `inserted` and `deleted` are tables of the trigger: a procedure that the trigger calls does not see them. `COMMIT` of the transaction in a trigger is an error. |
+| `WAITFOR` | `DELAY` only. |
+| `OPENJSON` | A path is not strict: `strict` is read as `lax`. |
 | Schemas | `dbo` only. |
 | Error numbers | 2627 (key), 515 (NOT NULL), 547 (CHECK, foreign key), 208 (table), 207 (column), 102 (syntax), 8134 (division by zero); 50000 for the others. |
 
@@ -199,18 +228,15 @@ SELECT c.Name, o.Total FROM Customers c CROSS APPLY dbo.OrdersOf(c.Name) o WHERE
 
 In the order that I would do it:
 
-1. Transact-SQL triggers (`AFTER INSERT, UPDATE AS ...` with the `inserted` and `deleted` tables). The executor must
-   give the old rows of an `UPDATE` to the script runner for this.
-2. Table variables and reads of the returned table in functions. A function runs in the transaction of a statement
+1. Table variables and reads of the returned table in functions. A function runs in the transaction of a statement
    that reads, so it has no place to write now.
-3. `OUTPUT deleted` in `UPDATE`, `OUTPUT` in `MERGE`, an outer join to the target of `UPDATE ... FROM`, `APPLY` with
-   a subquery.
-4. Comparison without trailing spaces, and without case for letters outside ASCII.
-5. `PIVOT`, `TOP ... PERCENT`, `WITH TIES`, `FOR XML`, `OPENJSON`, sequences (`NEXT VALUE FOR`).
-6. `GOTO`, `WAITFOR`, `FETCH` without `INTO`, cursor variables, `sp_help` and the other system procedures.
-7. Exact `DECIMAL` arithmetic, and `DATETIMEOFFSET` with its zone.
-8. The TDS protocol, for the client programs of SQL Server.
-9. The `sql` tool: it runs in a `mssql` build and lists procedures in `sqlite_schema`, but its prompt does not
+2. `OUTPUT` in `MERGE`, an outer join to the target of `UPDATE ... FROM`, `APPLY` with a subquery.
+3. Comparison without trailing spaces, and without case for letters outside ASCII.
+4. `PIVOT`, `TOP ... PERCENT`, `WITH TIES`, `FOR XML`, `FOR JSON`, sequences (`NEXT VALUE FOR`).
+5. `INSTEAD OF` triggers, cursor variables, `sp_help` and the other system procedures.
+6. Exact `DECIMAL` arithmetic, and `DATETIMEOFFSET` with its zone.
+7. The TDS protocol, for the client programs of SQL Server.
+8. The `sql` tool: it runs in a `mssql` build and lists procedures in `sqlite_schema`, but its prompt does not
    know `GO`, and its demo database is a file of the SQLite dialect.
 
 ## How it works
@@ -225,6 +251,10 @@ In the order that I would do it:
   of its own with slots of its own. A scalar function of the database becomes a function of the connection at its
   first use; a table-valued function becomes a table function, as `json_each` is. The body runs in the transaction
   of the statement that calls it.
+- **Triggers.** The catalog keeps a Transact-SQL trigger as it keeps a SQLite trigger, with a mark. For a table with
+  such a trigger, the writer keeps each row that it changes. When the statement ends, the runner puts the rows into
+  the temporary tables `inserted#name` and `deleted#name` and runs the body as a batch, in the nested level of the
+  statement.
 - **Table variables.** A table variable is a temporary table. Its name has the hash of the batch text, so two
   routines that declare the same name get two tables. The table stays for the connection and is emptied at each
   declaration, so a call of a routine changes no schema after the first.

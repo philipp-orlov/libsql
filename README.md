@@ -1330,12 +1330,12 @@ END CATCH
 
 `db.exec("EXEC Transfer 1, 2, 40")` runs it. The build also reads cursors, table variables, table-valued functions
 with `CROSS APPLY`, `MERGE`, `UPDATE ... FROM`, `FORMAT`, and the catalog views (`sys.objects`,
-`INFORMATION_SCHEMA`). A text compares without regard to case, as in SQL Server. `Database::execAll` gives all
+`INFORMATION_SCHEMA`), triggers with `inserted` and `deleted`, `OPENJSON` and `GOTO`. A text compares without regard to case, as in SQL Server. `Database::execAll` gives all
 result sets of a batch.
 
 A database file belongs to the dialect that made it: a build for another dialect refuses it.
 [docs/mssql.md](docs/mssql.md) lists what the build reads, where it differs from SQL Server (types, dates,
-transactions), what is left (Transact-SQL triggers), and how to add a dialect.
+transactions), what is left (exact decimals, `PIVOT`, the TDS protocol), and how to add a dialect.
 
 ## Building
 

@@ -119,20 +119,28 @@ struct Returning
 };
 
 void planReturning(Planner& pl, std::vector<ResultColumn>& items, const Table& t, std::size_t base,
-                   const std::string& alias, std::string_view text, Scope* outer, Returning& r)
+                   const std::string& alias, std::string_view text, Scope* outer, Returning& r,
+                   std::size_t oldBase = std::size_t(-1))
 {
     if (items.empty())
         return;
     addPseudo(r.sources, t, base, alias);
+    if (oldBase != std::size_t(-1)) {
+        // OUTPUT deleted.column of an UPDATE (Transact-SQL): the row before the change.
+        addPseudo(r.sources, t, oldBase, "deleted");
+        r.sources.back().name = "deleted";
+        r.sources.back().qualifiedOnly = true;
+    }
     Scope scope;
     scope.parent = outer;
     scope.sources = &r.sources;
     scope.text = text;
     for (ResultColumn& rc : items) {
         if (rc.star) {
+            const std::size_t from = rc.starTable.empty() ? base : oldBase;
             for (std::size_t k = 0; k < t.columns.size(); ++k) {
                 ExprPtr col = makeExpr(ExprKind::Column);
-                col->slot = int(base + k);
+                col->slot = int(from + k);
                 col->name = t.columns[k].name;
                 r.exprs.push_back(col.get());
                 r.names.push_back(t.columns[k].name);
@@ -683,7 +691,8 @@ std::unique_ptr<ExecPlan> planUpdate(Program& p, Session& s, Scope* outer)
     plan->from = !st.from.empty();
     plan->scan = planScan(p, pl, *t, alias, st.from, st.where, &sets, st.order, st.limit, st.offset, outer,
                           store, st.indexedBy, st.notIndexed, st.with);
-    planReturning(pl, st.returning, *t, plan->tp->newBase, alias, p.text, outer, plan->returning);
+    planReturning(pl, st.returning, *t, plan->tp->newBase, alias, p.text, outer, plan->returning,
+                  kMssql ? plan->tp->oldBase : std::size_t(-1));
     return plan;
 }
 

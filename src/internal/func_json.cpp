@@ -1990,6 +1990,113 @@ std::unique_ptr<TableFunctionCursor> makeJsonTree()
     return std::make_unique<JsonCursor>(true);
 }
 
+/// OPENJSON(json [, path]) [WITH (columns)] of Transact-SQL.
+class OpenJsonCursor final : public TableFunctionCursor
+{
+public:
+    explicit OpenJsonCursor(std::vector<OpenJsonColumn> columns) : columns_(std::move(columns)) {}
+
+    void open(FuncContext& ctx, int argc, Args argv) override
+    {
+        rows_.clear();
+        keys_.clear();
+        at_ = 0;
+        if (argc < 1 || argv[0]->isNull())
+            return;
+        root_ = parseJsonArg(ctx, *argv[0]);
+        const Node* n = &root_;
+        if (argc > 1 && !argv[1]->isNull()) {
+            std::string scratch;
+            n = findPath(root_, parsePath(ctx, plain(textValue(*argv[1], scratch))));
+        }
+        if (!n)
+            return;
+        if (n->kind == JKind::Array) {
+            for (std::size_t i = 0; i < n->array.size(); ++i) {
+                rows_.push_back(&n->array[i]);
+                keys_.push_back(std::to_string(i));
+            }
+        } else if (!columns_.empty()) {
+            rows_.push_back(n);
+            keys_.emplace_back();
+        } else if (n->kind == JKind::Object) {
+            for (const Member& m : n->object) {
+                rows_.push_back(&m.value);
+                keys_.push_back(m.key.text);
+            }
+        }
+        paths_.clear();
+        for (const OpenJsonColumn& c : columns_)
+            paths_.push_back(parsePath(ctx, c.path.empty() ? "$." + c.name : plain(c.path)));
+    }
+    bool eof() const override { return at_ >= rows_.size(); }
+    void next(FuncContext&) override { ++at_; }
+    void column(FuncContext&, int i, Value& out) override
+    {
+        out.setNull();
+        const Node& n = *rows_[at_];
+        if (columns_.empty()) {
+            if (i == 0) {
+                out.setText(keys_[at_]);
+            } else if (i == 1) {
+                if (n.kind == JKind::True || n.kind == JKind::False)
+                    out.setText(n.kind == JKind::True ? "true" : "false");
+                else if (n.kind == JKind::Integer || n.kind == JKind::Real)
+                    out.setText(n.text);
+                else
+                    nodeToSql(n, out, false);
+            } else if (i == 2) {
+                static const int kCode[] = {0, 3, 3, 2, 2, 1, 4, 5};
+                const std::string type = typeName(n);
+                static const char* const kNames[] = {"null", "true", "false", "integer", "real", "text", "array", "object"};
+                for (int k = 0; k < 8; ++k)
+                    if (type == kNames[k])
+                        out.setInteger(kCode[k]);
+            }
+            return;
+        }
+        if (i >= int(columns_.size()))
+            return;
+        const OpenJsonColumn& c = columns_[std::size_t(i)];
+        const Node* v = findPath(n, paths_[std::size_t(i)]);
+        if (!v)
+            return;
+        const bool container = v->kind == JKind::Array || v->kind == JKind::Object;
+        if (c.json) {
+            if (container)
+                out.setText(toJson(*v));
+            return;
+        }
+        if (container)
+            return;
+        nodeToSql(*v, out, false);
+        if (!out.isNull())
+            applyAffinity(out, affinityOfTypeName(c.type));
+    }
+    std::int64_t rowid() const override { return std::int64_t(at_) + 1; }
+
+private:
+    /// A path of Transact-SQL can start with lax or strict.
+    static std::string plain(std::string path)
+    {
+        for (const char* mode : {"lax ", "strict "})
+            if (path.rfind(mode, 0) == 0)
+                return path.substr(std::string_view(mode).size());
+        return path;
+    }
+    std::vector<OpenJsonColumn> columns_;
+    std::vector<Path> paths_;
+    Node root_;
+    std::vector<const Node*> rows_;
+    std::vector<std::string> keys_;
+    std::size_t at_ = 0;
+};
+
+std::unique_ptr<TableFunctionCursor> makeOpenJsonPlain()
+{
+    return std::unique_ptr<TableFunctionCursor>(new OpenJsonCursor({}));
+}
+
 void addScalar(FunctionRegistry& registry, const char* name, int minArgs, int maxArgs, ScalarFn fn)
 {
     registry.add(FunctionDef{std::string(name), minArgs, maxArgs, kDeterministic | kSubtypeAware,
@@ -2017,8 +2124,15 @@ void addJsonTable(FunctionRegistry& registry, const char* name,
 
 }  // namespace
 
+std::unique_ptr<TableFunctionCursor> makeOpenJson(std::vector<OpenJsonColumn> columns)
+{
+    return std::unique_ptr<TableFunctionCursor>(new OpenJsonCursor(std::move(columns)));
+}
+
 void registerJsonFunctions(FunctionRegistry& r)
 {
+    if (kMssql)
+        r.addTable(TableFunctionDef{"openjson", {"key", "value", "type", "json", "path"}, 3, 1, 2, makeOpenJsonPlain});
     addScalar(r, "json", 1, 1, fnJson);
     addScalar(r, "jsonb", 1, 1, fnJsonb);
     addScalar(r, "json_array", 0, -1, fnJsonArray);

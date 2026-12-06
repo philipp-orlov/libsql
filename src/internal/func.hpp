@@ -192,6 +192,15 @@ void registerCoreFunctions(FunctionRegistry& r);       // func_core.cpp
 void registerMathFunctions(FunctionRegistry& r);       // func_core.cpp
 void registerAggregateFunctions(FunctionRegistry& r);  // func_aggregate.cpp
 void registerJsonFunctions(FunctionRegistry& r);       // func_json.cpp
+
+/// A column of OPENJSON(...) WITH (name type 'path' [AS JSON]) (Transact-SQL).
+struct OpenJsonColumn
+{
+    std::string name, type, path;
+    bool json = false;
+};
+/// The rows of OPENJSON. With no columns: key, value and type of each member.
+std::unique_ptr<TableFunctionCursor> makeOpenJson(std::vector<OpenJsonColumn> columns);  // func_json.cpp
 void registerDateFunctions(FunctionRegistry& r);       // func_date.cpp
 void registerPrintfFunctions(FunctionRegistry& r);     // func_printf.cpp
 void registerTsqlFunctions(FunctionRegistry& r);       // func_tsql.cpp (SQL_DIALECT=mssql)

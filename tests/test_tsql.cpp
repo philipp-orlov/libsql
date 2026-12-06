@@ -680,6 +680,66 @@ TEST(triggers)
     CHECK_EQ(only(db.exec("SELECT N FROM Total")), "41");
 }
 
+TEST(gotoWaitforFetchAndOutputDeleted)
+{
+    tst::Scratch scratch("tsql-goto");
+    Database db = scratch.open();
+    CHECK_EQ(only(db.exec("DECLARE @i INT = 0, @s VARCHAR(50) = ''\n"
+                          "again:\n"
+                          "SET @i += 1\n"
+                          "IF @i % 2 = 0 GOTO skip\n"
+                          "SET @s = @s + CAST(@i AS VARCHAR(5)) + ','\n"
+                          "skip:\n"
+                          "IF @i < 7 GOTO again\n"
+                          "SELECT @s")),
+             "1,3,5,7,");
+    CHECK_EQ(only(db.exec("BEGIN TRY SELECT 1; GOTO done; SELECT 2; done: SELECT 3 END TRY BEGIN CATCH SELECT 4 END CATCH")), "3");
+    CHECK_THROWS(db.exec("GOTO nowhere"), ErrorCode::SyntaxError);
+    CHECK_THROWS(db.exec("x: x: SELECT 1"), ErrorCode::SyntaxError);
+    CHECK_EQ(only(db.exec("DECLARE @t DATETIME2 = SYSDATETIME(); WAITFOR DELAY '00:00:00.050';\n"
+                          "SELECT CASE WHEN DATEDIFF(millisecond, @t, SYSDATETIME()) >= 40 THEN 'waited' ELSE 'no' END")),
+             "waited");
+    db.exec("CREATE TABLE t (id INT PRIMARY KEY, v INT, n VARCHAR(10))");
+    db.exec("INSERT INTO t VALUES (1, 10, 'a'), (2, 20, 'b')");
+    // FETCH without INTO gives the row as a result set.
+    const std::vector<Result> rows = db.execAll("DECLARE c CURSOR FOR SELECT id, n FROM t ORDER BY id; OPEN c; FETCH NEXT FROM c; "
+                                                "FETCH NEXT FROM c; FETCH NEXT FROM c; CLOSE c; DEALLOCATE c");
+    CHECK_EQ(rows.size(), std::size_t(2));
+    CHECK_EQ(flatten(rows[0]), "1|a");
+    CHECK_EQ(flatten(rows[1]), "2|b");
+    // OUTPUT of an UPDATE reads the row before the change and after it.
+    CHECK_EQ(flatten(db.exec("UPDATE t SET v = v * 2, n = UPPER(n) OUTPUT deleted.v AS old, inserted.v, deleted.n, n, "
+                             "inserted.v - deleted.v WHERE id = 1")),
+             "10|20|a|A|10");
+    CHECK_EQ(flatten(db.exec("UPDATE t SET v = v + 1 OUTPUT deleted.*, inserted.* WHERE id = 2")), "2|20|b|2|21|b");
+    db.exec("CREATE TABLE h (id INT, was INT, now INT)");
+    db.exec("UPDATE t SET v = 5 OUTPUT inserted.id, deleted.v, inserted.v INTO h");
+    CHECK_EQ(flatten(db.exec("SELECT * FROM h ORDER BY id")), "1|20|5;2|21|5");
+    // RAISERROR with no TRY block: the batch goes on, and the error comes at its end.
+    CHECK_THROWS(db.exec("RAISERROR('first', 16, 1); INSERT INTO h VALUES (9, 9, 9)"), ErrorCode::Runtime);
+    CHECK_EQ(only(db.exec("SELECT COUNT(*) FROM h WHERE id = 9")), "1");
+    CHECK_EQ(only(db.exec("BEGIN TRY RAISERROR('x %d', 16, 1, 7); SELECT 'not here' END TRY BEGIN CATCH SELECT ERROR_MESSAGE() END CATCH")),
+             "x 7");
+}
+
+TEST(openJson)
+{
+    tst::Scratch scratch("tsql-openjson");
+    Database db = scratch.open();
+    CHECK_EQ(flatten(db.exec("SELECT [key], value, type FROM OPENJSON('{\"a\":1,\"b\":\"x\",\"c\":[1,2],\"d\":null,\"e\":true,\"f\":{\"g\":1.5}}')")),
+             "a|1|2;b|x|1;c|[1,2]|4;d|NULL|0;e|true|3;f|{\"g\":1.5}|5");
+    CHECK_EQ(flatten(db.exec("SELECT [key], value FROM OPENJSON('{\"list\":[10,\"t\"]}', '$.list')")), "0|10;1|t");
+    CHECK_EQ(flatten(db.exec("DECLARE @j NVARCHAR(MAX) = N'[{\"id\":1,\"name\":\"Ann\",\"tags\":[\"x\"],\"info\":{\"age\":30}},{\"id\":2,\"name\":\"Bob\"}]'\n"
+                             "SELECT id, name, age, tags FROM OPENJSON(@j) WITH (id INT, name VARCHAR(20) '$.name', "
+                             "age INT 'strict $.info.age', tags NVARCHAR(MAX) AS JSON) ORDER BY id DESC")),
+             "2|Bob|NULL|NULL;1|Ann|30|[\"x\"]");
+    db.exec("CREATE TABLE docs (k INT, doc VARCHAR(200))");
+    db.exec("INSERT INTO docs VALUES (1, '[{\"n\":\"a\"},{\"n\":\"b\"}]'), (2, '{\"n\":\"single\"}')");
+    CHECK_EQ(flatten(db.exec("SELECT d.k, j.n FROM docs d CROSS APPLY OPENJSON(d.doc) WITH (n VARCHAR(10)) AS j ORDER BY d.k, j.n")),
+             "1|a;1|b;2|single");
+    CHECK_EQ(only(db.exec("SELECT COUNT(*) FROM OPENJSON(NULL)")), "0");
+}
+
 int main()
 {
     return tst::runAll("tsql");

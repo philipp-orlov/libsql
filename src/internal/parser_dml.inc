@@ -217,7 +217,7 @@
         qualifiedTarget(s.schema, s.table, s.alias, s.indexedBy, s.notIndexed);
         expectKeyword("SET");
         s.set = setList();
-        std::vector<ResultColumn> output = outputClause(true, false);
+        std::vector<ResultColumn> output = outputClause(true, true);
         if (acceptKeyword("FROM"))
             s.from = fromClause();
         if (acceptKeyword("WHERE"))

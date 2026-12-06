@@ -794,6 +794,28 @@ void runFrame(ScriptEnv& env, Batch& b, std::vector<Value>& vars, ScriptReturn& 
                         ts.fetchStatus = -1;
                         break;
                     }
+                    if (step->slots.empty()) {
+                        c.at = to;
+                        ts.fetchStatus = 0;
+                        Result one;
+                        {
+                            ResultBuilder rb(one);
+                            rb.each = env.collect ? nullptr : env.each;
+                            rb.columns(c.rows.columns(), c.rows.qualifiedColumns());
+                            std::vector<Value> values;
+                            for (std::size_t i = 0; i < c.rows.columns().size(); ++i)
+                                values.push_back(c.rows.at(std::size_t(to)).at(i));
+                            rb.row(std::move(values));
+                        }
+                        ts.rowCount = 1;
+                        if (env.collect) {
+                            env.collect->push_back(std::move(one));
+                        } else {
+                            env.rows = std::move(one);
+                            env.anyRows = true;
+                        }
+                        break;
+                    }
                     if (step->slots.size() != c.rows.columns().size())
                         throw Error(ErrorCode::Runtime, "Cursorfetch: The number of variables declared in the INTO list "
                                                         "must match that of selected columns.");
@@ -814,6 +836,24 @@ void runFrame(ScriptEnv& env, Batch& b, std::vector<Value>& vars, ScriptReturn& 
                 }
                 case ScriptStep::Kind::CursorDeallocate: frame.cursors.erase(step->target); break;
                 case ScriptStep::Kind::Hidden: runHidden(env, step->text); break;
+                case ScriptStep::Kind::Wait: {
+                    // 'hh:mm:ss.fff': the batch waits, and an interrupt ends the wait.
+                    const std::string text = row && !row->at(0).isNull() ? row->at(0).toText() : std::string();
+                    int h = 0, m = 0;
+                    double s = 0;
+                    if (std::sscanf(text.c_str(), "%d:%d:%lf", &h, &m, &s) != 3)
+                        throw Error(ErrorCode::Runtime, "An invalid value '" + text + "' was specified for the WAITFOR DELAY.");
+                    const auto until = std::chrono::steady_clock::now() +
+                                       std::chrono::milliseconds(std::int64_t((h * 3600 + m * 60 + s) * 1000));
+                    while (std::chrono::steady_clock::now() < until) {
+                        if (db.interrupted.load(std::memory_order_relaxed))
+                            throw Error(ErrorCode::Interrupted, "interrupted");
+                        std::this_thread::sleep_for(
+                            std::min<std::chrono::steady_clock::duration>(until - std::chrono::steady_clock::now(),
+                                                                          std::chrono::milliseconds(20)));
+                    }
+                    break;
+                }
                 case ScriptStep::Kind::Collect:
                     for (std::size_t k = 0; k < r.size(); ++k) {
                         std::vector<Value> made(step->end);
@@ -1006,6 +1046,34 @@ const TableFunctionDef* routineTableFunction(Session& s, std::string_view name)
 {
     ConnectionState& conn = *s.conn;
     DatabaseImpl* db = static_cast<DatabaseImpl*>(conn.tsql.owner);
+    if (db && name.rfind("openjson\x1e", 0) == 0) {
+        // OPENJSON ... WITH: the parser put the columns in the name.
+        auto& made = db->tableRoutines[std::string(name)];
+        if (made.second)
+            return made.second;
+        std::vector<OpenJsonColumn> columns;
+        auto def = std::make_unique<TableFunctionDef>();
+        def->name = "openjson";
+        std::size_t at = 9;
+        while (at <= name.size()) {
+            const std::size_t end = std::min(name.find('\x1e', at), name.size());
+            const std::string_view one = name.substr(at, end - at);
+            const std::size_t a = one.find('\x1f'), b = one.find('\x1f', a + 1), c = one.find('\x1f', b + 1);
+            columns.push_back({std::string(one.substr(0, a)), std::string(one.substr(a + 1, b - a - 1)),
+                               std::string(one.substr(b + 1, c - b - 1)), one.substr(c + 1) == "1"});
+            def->columns.push_back(columns.back().name);
+            at = end + 1;
+        }
+        def->hiddenStart = int(def->columns.size());
+        def->columns.push_back("json");
+        def->columns.push_back("path");
+        def->minArgs = 1;
+        def->maxArgs = 2;
+        def->makeFn = [columns] { return makeOpenJson(columns); };
+        made = {0, def.get()};
+        db->tableDefs.push_back(std::move(def));
+        return made.second;
+    }
     const Routine* r = !db || s.stores.empty() || !s.stores[0].catalog ? nullptr : s.catalog(0).findRoutine(name);
     if (!r || !r->function)
         return nullptr;

@@ -663,6 +663,7 @@ struct ScriptStep
         CursorDeallocate,
         Collect,           ///< the rows go to the table that the function returns: column i is its column slots[i]
         Hidden,            ///< runs `text`
+        Wait,              ///< WAITFOR DELAY: the value is the time, as 'hh:mm:ss.fff'
     };
     static constexpr std::uint32_t kNoSlot = 0xFFFFFFFFu;
 

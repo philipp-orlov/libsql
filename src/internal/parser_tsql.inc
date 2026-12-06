@@ -375,6 +375,13 @@
                 break;
             tsqlStatement(out.statements);
         }
+        for (const auto& go : gotos_) {
+            const auto it = labels_.find(go.second);
+            if (it == labels_.end())
+                throw Error(ErrorCode::SyntaxError,
+                            "A GOTO statement references the label '" + go.second + "' but the label has not been declared.");
+            out.statements[go.first].step->target = it->second;
+        }
         if (out.statements.empty())
             throw Error(ErrorCode::SyntaxError, "no statement to run");
         out.parameterNames = std::move(paramNames_);
@@ -574,8 +581,9 @@
                 }
                 acceptKeyword("FROM");
                 st.target = cursorRef();
+                // With no INTO, the row is a result set.
                 if (!acceptKeyword("INTO"))
-                    throw Error(ErrorCode::Unsupported, "FETCH without INTO is not supported");
+                    return;
                 do {
                     if (cur().kind != Tok::Parameter)
                         fail();
@@ -591,8 +599,21 @@
             out.back().step->text = std::move(head);
         } else if (t.isKeyword("MERGE")) {
             merge(out);
-        } else if (t.isKeyword("GOTO") || t.isKeyword("WAITFOR")) {
-            throw Error(ErrorCode::Unsupported, toLower(t.text) + " is not supported");
+        } else if (t.isKeyword("GOTO")) {
+            ++at_;
+            std::string label = toLower(name());
+            gotos_.emplace_back(emitStep(out, ScriptStep::Kind::Jump), std::move(label));
+        } else if (t.isKeyword("WAITFOR")) {
+            ++at_;
+            if (!acceptKeyword("DELAY"))
+                throw Error(ErrorCode::Unsupported, "WAITFOR takes only DELAY");
+            emitStep(out, ScriptStep::Kind::Wait, [&](ScriptStep&, std::vector<ResultColumn>& c) { c.push_back(column(expr())); });
+        } else if (t.kind == Tok::Identifier && !t.quoted && peek().isPunct(":") && !atStatementStart()) {
+            // A label: the place that GOTO goes to.
+            if (!labels_.emplace(toLower(t.text), out.size()).second)
+                failWith("The label '" + t.text + "' has already been declared. Label names must be unique within a query batch or stored procedure.");
+            at_ += 2;
+            emitStep(out, ScriptStep::Kind::Nop);
         } else {
             assign_.clear();
             into_ = false;
@@ -1114,23 +1135,24 @@
         return d;
     }
 
-    static void stripPseudo(Expr& e, bool inserted, bool deleted)
+    /// `both`: an UPDATE, where deleted stays a name for the row before the change.
+    static void stripPseudo(Expr& e, bool inserted, bool deleted, bool both)
     {
         if (e.kind == ExprKind::Column && e.schema.empty()) {
             const bool ins = equalsNoCase(e.table, "inserted"), del = equalsNoCase(e.table, "deleted");
             if ((ins && !inserted) || (del && !deleted))
                 throw Error(ErrorCode::Unsupported, "OUTPUT " + toLower(e.table) + " is not supported in this statement");
-            if (ins || del)
+            if (ins || (del && !both))
                 e.table.clear();
         }
         if (e.lhs)
-            stripPseudo(*e.lhs, inserted, deleted);
+            stripPseudo(*e.lhs, inserted, deleted, both);
         if (e.rhs)
-            stripPseudo(*e.rhs, inserted, deleted);
+            stripPseudo(*e.rhs, inserted, deleted, both);
         if (e.extra)
-            stripPseudo(*e.extra, inserted, deleted);
+            stripPseudo(*e.extra, inserted, deleted, both);
         for (ExprPtr& x : e.list)
-            stripPseudo(*x, inserted, deleted);
+            stripPseudo(*x, inserted, deleted, both);
     }
 
     /// (subquery) AS s (a, b): the names of the columns of a derived table.
@@ -1518,10 +1540,12 @@
                     throw Error(ErrorCode::Unsupported, "OUTPUT " + toLower(cur().text) + " is not supported in this statement");
                 at_ += 3;
                 rc.star = true;
+                if (del && inserted)
+                    rc.starTable = "deleted";
             } else {
                 rc.expr = expr();
                 rc.end = prevEnd();
-                stripPseudo(*rc.expr, inserted, deleted);
+                stripPseudo(*rc.expr, inserted, deleted, inserted && deleted);
                 if (acceptKeyword("AS"))
                     rc.alias = alias();
                 else if (atAlias())

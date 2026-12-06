@@ -378,6 +378,28 @@
                     while (acceptPunct(","));
                 }
                 expectPunct(")");
+                if (kMssql && item.schema.empty() && equalsNoCase(item.name, "openjson") && cur().isKeyword("WITH") &&
+                    peek().isPunct("(")) {
+                    // OPENJSON ... WITH (name type 'path' [AS JSON]): the columns go in the name of the function.
+                    at_ += 2;
+                    item.name = "openjson";
+                    do {
+                        std::string column = name();
+                        const TsqlType type = tsqlType();
+                        if (type.base.empty())
+                            fail();
+                        std::string path;
+                        if (cur().kind == Tok::String)
+                            path = take().value.toText();
+                        bool json = false;
+                        if (acceptKeyword("AS")) {
+                            expectKeyword("JSON");
+                            json = true;
+                        }
+                        item.name += '' + column + '' + type.text + '' + path + '' + (json ? '1' : '0');
+                    } while (acceptPunct(","));
+                    expectPunct(")");
+                }
             }
         }
         if (acceptKeyword("AS"))

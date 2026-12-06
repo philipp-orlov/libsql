@@ -409,10 +409,16 @@ void tokenizeInto(std::string_view text, std::vector<Token>& out)
                         ++i;
                 }
             }
-            if (i == start + 1)
-                unrecognized(text, start, i);
-            t.kind = Tok::Parameter;
-            t.text.assign(text.data() + (start), i - start);
+            if (i == start + 1 && kMssql && c == ':') {
+                // The end of a label (Transact-SQL).
+                t.kind = Tok::Punct;
+                t.text.assign(":");
+            } else {
+                if (i == start + 1)
+                    unrecognized(text, start, i);
+                t.kind = Tok::Parameter;
+                t.text.assign(text.data() + (start), i - start);
+            }
         } else {
             // Longest operator first: ->> then the two-character ones.
             t.kind = Tok::Punct;

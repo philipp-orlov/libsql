@@ -6,6 +6,7 @@
 // results.
 
 #include <new>
+#include <thread>
 #include <algorithm>
 #include <atomic>
 #include <chrono>

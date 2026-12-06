@@ -709,6 +709,9 @@ private:
     std::vector<std::uint8_t> declared_;  ///< 1 for a declared variable, by slot
     std::vector<std::uint32_t> assign_;   ///< the variables that the SELECT being parsed assigns
     std::vector<Loop> loops_;
+    /// The labels of the batch, in lower case, and the GOTO steps that wait for one.
+    std::unordered_map<std::string, std::size_t> labels_;
+    std::vector<std::pair<std::size_t, std::string>> gotos_;
     int selectNest_ = 0;
     bool into_ = false;
     std::string intoSchema_, intoName_;
