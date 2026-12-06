@@ -71,6 +71,11 @@
   color: var(--mat-sys-on-surface-variant);
 }
 
+.tds {
+  cursor: pointer;
+  text-decoration: underline dotted;
+}
+
 .pending {
   color: var(--mat-sys-error);
   font-weight: 500;

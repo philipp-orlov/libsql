@@ -433,6 +433,10 @@ export interface StatementEndInit {
   sql?: string;
   strict?: boolean;
   withoutRowid?: boolean;
+  /**
+   * Exec with hint AllResults: the messages of the batch (PRINT, RAISERROR below severity 11), in order.
+   */
+  messages?: string[];
 }
 
 /**
@@ -496,11 +500,18 @@ export class StatementEnd {
     return this.table.bit(4, 2, 0);
   }
 
+  /**
+   * Exec with hint AllResults: the messages of the batch (PRINT, RAISERROR below severity 11), in order.
+   */
+  get messages(): string[] {
+    return readStrings(this.table.view, this.table.vector(1));
+  }
+
 }
 
 /** Writes `init` as a table of the message being built; returns the table's offset. */
 export function writeStatementEnd(mb: MessageBuilder, init: StatementEndInit): number {
-  const t = mb.table(56, 1);
+  const t = mb.table(56, 2);
   if (init.changes !== undefined) {
     mb.setU64(t + 8, init.changes, 0n);
   }
@@ -530,6 +541,11 @@ export function writeStatementEnd(mb: MessageBuilder, init: StatementEndInit): n
   }
   if (init.withoutRowid !== undefined) {
     mb.setBit(t + 4, 2, init.withoutRowid, 0);
+  }
+  if (init.messages !== undefined) {
+    const vector = mb.vector(init.messages.length, 4, 4);
+    for (let i = 0; i < init.messages.length; i++) mb.setElementRef(vector, i, mb.string(init.messages[i]));
+    mb.setRef(t, 56, 1, vector);
   }
   return t;
 }
@@ -1061,6 +1077,8 @@ export class SqlClient {
 
   /**
    * Runs text; the rows of the last statement stream back. `txn` runs it inside that transaction (0 = none).
+   * `hints` bit 0: Managed. Bit 1, AllResults (with txn 0): every result set of the batch streams back, each
+   * ending with a batch whose `more` is false, and the trailer carries the messages.
    */
   exec(text: string, params: ParamListInit, txn: number, options_: ResultOptionsInit, hints: number, options?: CallOptions): RpcStream<resultset.ResultSet, StatementEnd> {
     return this.rpc.stream(SqlMethods.Exec, SqlExecRequest.encode({ text: text, params: params, txn: txn, options: options_, hints: hints }), resultset.ResultSet.decode, options, StatementEnd.decode);

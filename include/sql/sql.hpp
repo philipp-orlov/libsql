@@ -964,6 +964,12 @@ public:
     /// the SQLite dialect, and a remote database, give one result: that of exec. So does a batch with no result set.
     std::vector<Result> execAll(std::string_view text, const Params& params = {});
     std::vector<Result> execAll(std::string_view text, const NamedParams& params);
+    /// Like execAll(text, params), but each result goes to `consumer`: begin() and the rows for a result set, then
+    /// end(), once per result set of the batch, or once for the last statement when there is none. The result sets
+    /// of a Transact-SQL batch reach the consumer after the batch has run. Returns the rows changed by the last
+    /// result.
+    std::uint64_t execAll(std::string_view text, const Params& params, ResultConsumer& consumer);
+    std::uint64_t execAll(std::string_view text, const NamedParams& params, ResultConsumer& consumer);
     /// Runs like exec(text, params): the same statements, transactions and
     /// errors. But the rows of the last statement go to `consumer` as they are
     /// produced instead of into a Result, so a writer can encode them into its

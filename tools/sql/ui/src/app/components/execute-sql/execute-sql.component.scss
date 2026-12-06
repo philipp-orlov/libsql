@@ -58,6 +58,12 @@
   margin: 8px 8px 0;
 }
 
+.sets {
+  flex: none;
+  align-self: flex-start;
+  margin-bottom: 8px;
+}
+
 .grid {
   flex: 1;
   min-height: 0;

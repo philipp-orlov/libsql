@@ -47,6 +47,10 @@ struct WebOptions
     /// Both set: serve https and wss on `port` instead of http and ws (needs a libhttp built with OpenSSL).
     std::string tlsCertificate;
     std::string tlsKey;
+    /// Not 0: a TDS server (sql --tds) serves the same database on this port of `host`; the page shows how to reach
+    /// it. `tdsTls`: it offers TLS.
+    std::uint16_t tdsPort = 0;
+    bool tdsTls = false;
 };
 
 /// True when this build has the report features (SQL_WITH_REPORTS, which needs SQL_WITH_REMOTE): the report files

@@ -1,6 +1,6 @@
 import { Injectable, signal } from '@angular/core';
 
-import { BrowseReply, BrowseRequest, Cell, DatabaseInfo, PragmaInfo, Schema, SqlResult } from '../models/api.models';
+import { BrowseReply, BrowseRequest, Cell, DatabaseInfo, PragmaInfo, Schema, SqlResult, TdsInfo } from '../models/api.models';
 import { Catalog, ErrorCode, ParamValue, Reply, ResultOptionsFields, SocketError, SocketResult, SqlSocket } from '../remote';
 import { fromBufs } from '../utils/sql-result';
 import * as catalog from './catalog';
@@ -20,12 +20,41 @@ export class ApiError extends Error {
 
 const EMPTY_SCHEMA: Schema = { tables: [], views: [], indexes: [], triggers: [] };
 
+/** Where the server's description of itself is (the dialect of its build, its TDS server). */
+export const SERVER_INFO_PATH = '/api/v1/server';
+
+/** The server's dialect and TDS server; a server without the route is of the SQLite dialect and has none. */
+async function serverInfo(): Promise<{ dialect: 'sqlite' | 'mssql'; tds: TdsInfo | null }> {
+  try {
+    const reply = await fetch(SERVER_INFO_PATH, { cache: 'no-store' });
+    if (reply.ok) {
+      const info = (await reply.json()) as { dialect?: string; tds?: TdsInfo | null };
+      return { dialect: info.dialect === 'mssql' ? 'mssql' : 'sqlite', tds: info.tds ?? null };
+    }
+  } catch {
+    // an older server, or none: the defaults
+  }
+  return { dialect: 'sqlite', tds: null };
+}
+
+/** An ADO.NET connection string for the TDS server; `host` replaces a wildcard address the server listens on. */
+export function tdsConnectionString(tds: TdsInfo, pageHost: string): string {
+  const host = tds.host === '0.0.0.0' || tds.host === '::' || tds.host === '' ? pageHost : tds.host;
+  const parts = [`Server=${host},${tds.port}`, `Database=${tds.database}`];
+  if (tds.password) {
+    parts.push('User Id=sa', 'Password=<the token>');
+  }
+  parts.push(tds.tls ? 'Encrypt=True' : 'Encrypt=False');
+  return parts.join(';');
+}
+
 /** The part of SqlSocket the service uses; tests give it a fake. */
 export interface QuerySocket {
   readonly connected: boolean;
   readonly welcome: Reply | null;
   connect(): Promise<void>;
   exec(sql: string, params?: ParamValue[], options?: ResultOptionsFields): Promise<SocketResult>;
+  execAll(sql: string, params?: ParamValue[], options?: ResultOptionsFields): Promise<SocketResult>;
   describe(what: Catalog, name?: string): Promise<SocketResult>;
   interrupt(): void;
   close(): void;
@@ -64,12 +93,15 @@ export class DatabaseService {
     await this.open();
     const welcome = this.socket!.welcome;
     const facts = await catalog.loadFacts(this.conn);
+    const server = await serverInfo();
     this.info.set({
       path: facts.path,
       version: (welcome?.server ?? '').split('/')[1] ?? welcome?.server ?? '',
       readOnly: welcome?.readOnly ?? false,
       functions: facts.functions,
       inTransaction: this.inTransaction(),
+      dialect: server.dialect,
+      tds: server.tds,
     });
     await this.loadSchema();
   }
@@ -105,8 +137,14 @@ export class DatabaseService {
 
   async execute(sql: string): Promise<SqlResult> {
     const wasPending = this.inTransaction();
-    const { view, done } = await this.call(socket => socket.exec(sql, undefined, catalog.RESULT_OPTIONS));
+    const { view, views, done } = await this.call(socket => socket.execAll(sql, undefined, catalog.RESULT_OPTIONS));
     const result = fromBufs(view, done.elapsedUs / 1000, done.inTransaction);
+    if (views && views.length > 1) {
+      result.resultSets = views.map(each => fromBufs(each, done.elapsedUs / 1000, done.inTransaction));
+    }
+    if (done.messages?.length) {
+      result.messages = done.messages;
+    }
     if (!view) {
       // A statement without rows reports its counters in the Done.
       result.changes = done.changes;

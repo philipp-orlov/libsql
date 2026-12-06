@@ -327,6 +327,22 @@ await assert.rejects(storage.loadPage(conn, 99999999), /beyond the last page/);
 await assert.rejects(storage.loadPage(conn, 1.5), /bad page number/);
 ok('bad page numbers are refused');
 
+// ---- every result set of a batch, and its messages (a build of the Transact-SQL dialect has batches)
+const info = await (await fetch(`http://127.0.0.1:${port}/api/v1/server`)).json();
+assert.equal(info.tds, null);
+if (info.dialect === 'mssql') {
+  const all = await socket.execAll("PRINT 'first'; SELECT 1 AS a UNION ALL SELECT 2; PRINT 'second'; SELECT N'x' AS b");
+  assert.deepEqual(all.views.map(v => [v.columns, v.rowCount]), [[['a'], 2], [['b'], 1]]);
+  assert.deepEqual(all.done.messages, ['first', 'second']);
+  assert.equal(all.view, all.views[1]);
+  ok('a batch gives every result set and its messages');
+} else {
+  assert.equal(info.dialect, 'sqlite');
+  const one = await socket.execAll('SELECT 1 AS a; SELECT 2 AS b');
+  assert.deepEqual(one.views.map(v => v.columns), [['b']]);
+  ok('execAll gives the result of the last statement');
+}
+
 // ---- the old JSON API is gone
 const response = await fetch(`http://127.0.0.1:${port}/api/info`);
 assert.equal(response.status, 404);

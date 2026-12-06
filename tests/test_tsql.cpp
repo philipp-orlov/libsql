@@ -785,3 +785,37 @@ int main()
 {
     return tst::runAll("tsql");
 }
+
+TEST(execAllGivesEachResultSetToAConsumer)
+{
+    tst::Scratch scratch("tsql-consumer");
+    Database db = scratch.open();
+    db.exec("CREATE TABLE t (id INT PRIMARY KEY, n NVARCHAR(10))");
+    struct Log final : ResultConsumer
+    {
+        std::string text;
+        void begin(const ResultShape& shape) override
+        {
+            text += "[";
+            for (std::size_t i = 0; i < shape.names.size(); ++i)
+                text += shape.names[i] + ":" + shape.declTypes[i] + " ";
+        }
+        bool row(const RowView& row) override
+        {
+            text += row[0].toText() + " ";
+            return true;
+        }
+        void end(std::uint64_t changes, std::int64_t) override { text += "end" + std::to_string(changes) + "] "; }
+    } log;
+    CHECK_EQ(db.execAll("INSERT INTO t VALUES (1, 'a'), (2, 'b'); SELECT id FROM t; PRINT 'x'; SELECT n, 7 AS k FROM t",
+                        Params{}, log),
+             std::uint64_t(0));
+    CHECK_EQ(log.text, std::string("[id:INT 1 2 end0] [n:NVARCHAR(10) k: a b end0] "));
+
+    Log one;
+    db.execAll("SELECT id FROM t WHERE id = 2", Params{}, one);
+    CHECK_EQ(one.text, std::string("[id:INT 2 end0] "));
+    Log none;
+    CHECK_EQ(db.execAll("DECLARE @a INT = 1; UPDATE t SET n = 'c' WHERE id = @a", Params{}, none), std::uint64_t(1));
+    CHECK_EQ(none.text, std::string("end1] "));
+}

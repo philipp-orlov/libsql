@@ -67,7 +67,12 @@
     }
     <span class="spacer"></span>
     @if (db.info(); as info) {
-      <span>libsql {{ info.version }}</span>
+      @if (info.tds; as tds) {
+        <span class="tds" role="button" tabindex="0" [matTooltip]="'SQL Server clients: ' + tdsConnection() + ' (click to copy)'" (click)="copyTds()" (keydown.enter)="copyTds()">
+          TDS {{ tdsAddress() }}
+        </span>
+      }
+      <span>libsql {{ info.version }}{{ info.dialect === 'mssql' ? ' · Transact-SQL' : '' }}</span>
     }
   </footer>
 </div>

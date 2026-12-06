@@ -42,6 +42,8 @@ The top bar shows which database the page edits and whether it is read-write or 
 | `--tls-cert F`, `--tls-key F` | With `--listen`: serve https and wss on PORT with this certificate and key (PEM). With `--tds`: encrypt the TDS connections. Needs OpenSSL at build time. |
 | `--ca FILE` | With a `wss://` URL: trust the certificates in FILE instead of the system's. |
 | `--insecure` | With a `wss://` URL: accept any certificate. For tests only. |
+| `--daemon` | With `--listen` or `--tds`: serve in the background. The tool exits when the servers listen and prints the process id of the server. Stop the server with `kill`. Not on Windows. See [Running as a service](#running-as-a-service). |
+| `--pid-file F` | With `--listen` or `--tds`: write the process id of the server to F when the servers listen. The server removes F when it stops. |
 
 ## SQLite files
 
@@ -110,10 +112,11 @@ stacked, horizontal, lines, areas, pies, donuts: tooltips, highlight across char
 footer, and **PDF**, **Excel**, **Word** and **CSV** export, cross-tabs, columns, pictures, rich text, drill-through and sub-reports of what is shown, with no libraries behind it. The designer has a data pane to drag fields from, a chart gallery, undo/redo,
 and edits an item when you click it in the preview. `/reports` is the runner on a page of its own, for
 customers. Reports are JSON files in `<database>.reports/` (or `--reports DIR`) and run on a read-only session. See [../../docs/reports.md](../../docs/reports.md);
-[../../demo](../../demo) has a database and six reports to try.
+[../../demo](../../demo) has a database and six reports to try, and the same database for a `mssql` build.
 
 ```
 sql ../../demo/sales_demo.sqldb --listen 8080
+sql ../../demo/sales_demo_mssql.sqldb --listen 8080 --reports ../../demo/sales_demo.sqldb.reports   # a mssql build
 ```
 
 The report features come with `SQL_WITH_REMOTE`; `-DSQL_WITH_REPORTS=OFF` builds the tool without them (no report code, routes, `/reports` page or
@@ -158,6 +161,48 @@ sql app.sqldb --tds 1433 --listen 8080                     # and the web interfa
 
 [The Transact-SQL dialect](../../docs/mssql.md#the-tds-server) tells what the server reads and the types that the
 columns get.
+
+With `--listen` too, the status bar of the page shows the TDS address and the dialect. Click the address to copy a
+connection string. In **Execute SQL**, a batch shows each of its result sets (choose one above the grid) and its
+`PRINT` messages. **Create Table** and **Modify Table** offer the Transact-SQL types and write `IDENTITY(1,1)`
+for an auto-increment key.
+
+## Running as a service
+
+The tool can run under systemd in two ways. `Type=notify` is the simpler one: the tool stays in the foreground
+and tells systemd through `NOTIFY_SOCKET` when the servers listen and when they stop. The output goes to the
+journal.
+
+```
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/sql /var/lib/app/app.sqldb --tds 1433 --listen 8080 --token s3cret
+WorkingDirectory=/var/lib/app
+User=app
+```
+
+`Type=forking` uses `--daemon` and `--pid-file`:
+
+```
+[Service]
+Type=forking
+PIDFile=/run/app/sql.pid
+RuntimeDirectory=app
+ExecStart=/usr/local/bin/sql /var/lib/app/app.sqldb --tds 1433 --daemon --pid-file /run/app/sql.pid
+```
+
+With `--daemon`:
+
+1. The tool starts the server in a new session before it opens the database.
+2. The tool runs `-c` and `-f`, then starts the servers. Until they listen, all output goes to the terminal.
+3. When the servers listen, the tool writes `--pid-file`, prints the process id, and exits with status 0.
+4. If the server fails before it listens (a port in use, a locked database), the tool exits with the status of the
+   server.
+5. The server sends its later output to `/dev/null` when the output was a terminal. Other output, such as the
+   journal, stays.
+6. To stop the server, send SIGTERM (`kill PID`). The server removes `--pid-file`.
+
+Relative paths (the database, `--reports`, `--pid-file`) are relative to the directory where the tool started.
 
 ## Pending changes
 
@@ -314,11 +359,15 @@ of the repository, so a build of the tool needs no Node.js.
   writer's structure, layout and pagination, groups and totals, charts, expressions, formats, CSV, SQL parameter binding, definition checks.
 - `web_ui_reports`, `web_ui_demo`, `web_ui_interactive` (when a browser is installed, and `SQL_WITH_REPORTS`): in headless Chrome, a customer runs a report,
   sees it, exports PDF and CSV; a report that tries to write is refused; the designer saves; `/reports` has no database tools and asks for the token; every
-  report of the demo runs and exports; and with the real mouse: tooltips, highlight, selection, legend toggles, sorting, folding, and in the designer click-to-edit,
+  report of the demo runs and exports (the demo database of the build's dialect); and with the real mouse: tooltips, highlight, selection, legend toggles, sorting, folding, and in the designer click-to-edit,
   the chart gallery, undo and drag and drop.
 - `web_ui_e2e` (when Node.js and the UI's packages are there): the front end's data layer, bundled with esbuild,
   against the real binary: schema, browse with sort and filters, edits pending until written, WITHOUT ROWID
-  tables, large integers and blobs, pragmas and the dump.
+  tables, large integers and blobs, pragmas and the dump. In a `mssql` build also: a batch gives every result set
+  and its `PRINT` messages.
+- `web_ui_browser` (when a browser is installed): the page in headless Chrome speaks librpc and shows the tables. In
+  a `mssql` build, with `--tds` too: the status bar shows the TDS address and the dialect, and **Execute SQL**
+  shows each result set of a batch and its messages.
 
 `npm test` runs the front end specs.
 

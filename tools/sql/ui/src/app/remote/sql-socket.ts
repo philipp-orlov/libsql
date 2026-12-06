@@ -4,7 +4,7 @@
 // (./wire); flow control, pings, cancellation and framing are the librpc runtime's (./librpc).
 // Free of Angular imports on purpose.
 
-import { ResultSetView } from '../bufs';
+import { BatchView, ResultSetView } from '../bufs';
 import { Code, RpcClient, RpcError, RpcStream, WebSocketConstructor } from './librpc/index';
 import {
   Catalog,
@@ -48,6 +48,8 @@ export enum ErrorCode {
 
 /** `Request.hints` bit 0: the server's ExecInterceptor applies (the Execute SQL tab's "pending until written"). */
 const HINT_MANAGED = 1;
+/** `Request.hints` bit 1: every result set of the batch comes back, and the trailer carries the batch's messages. */
+const HINT_ALL_RESULTS = 2;
 
 /** A parameter value as the protocol carries it. */
 export type ParamValue =
@@ -89,6 +91,8 @@ export interface Reply {
   withoutRowid: boolean;
   handleChanges: number;
   handleLastInsertId: number;
+  /** execAll only: PRINT, and RAISERROR below severity 11, in order (Transact-SQL builds). */
+  messages?: string[];
   /** Open only. */
   server: string;
   session: number;
@@ -112,6 +116,8 @@ export interface SqlSocketOptions {
 export interface SocketResult {
   /** The rows (and the statement's columns); null only when the server sent no rows. */
   view: ResultSetView | null;
+  /** execAll: every result set of the batch, in order. */
+  views?: ResultSetView[];
   done: Reply;
 }
 
@@ -126,6 +132,7 @@ const emptyReply = (): Reply => ({
   withoutRowid: false,
   handleChanges: 0,
   handleLastInsertId: 0,
+  messages: [],
   server: '',
   session: 0,
   readOnly: false,
@@ -226,6 +233,14 @@ export class SqlSocket {
     }));
   }
 
+  /** Like exec, but every result set of the batch comes back (`views`), with the batch's messages. */
+  execAll(sql: string, params?: ParamValue[], options?: ResultOptionsFields): Promise<SocketResult> {
+    return this.queue(() => ({
+      method: SqlMethods.Exec,
+      request: SqlExecRequest.encode({ text: sql, params: encodeParams(params), options: options as ResultOptionsInit, hints: HINT_MANAGED | HINT_ALL_RESULTS }),
+    }));
+  }
+
   /**
    * The catalog: the table names, one table's columns (the trailer carries its CREATE statement, strict and
    * without_rowid), or the columns of the indexes of `name` (all tables when empty). The rows are those of the
@@ -292,9 +307,20 @@ export class SqlSocket {
       withoutRowid: end?.withoutRowid ?? false,
       handleChanges: Number(end?.handleChanges ?? 0n),
       handleLastInsertId: Number(end?.handleLastInsertId ?? 0n),
+      messages: end?.messages ?? [],
     };
     this.inTransaction = done.inTransaction;
-    return { view: SqlSocket.view(frames), done };
+    // A result set ends with the batch whose `more` is false.
+    const views: ResultSetView[] = [];
+    let first = 0;
+    for (let i = 0; i < frames.length; i++) {
+      const f = frames[i];
+      if (i === frames.length - 1 || !new BatchView(new DataView(f.buffer, f.byteOffset, f.byteLength), 0).more) {
+        views.push(SqlSocket.view(frames.slice(first, i + 1))!);
+        first = i + 1;
+      }
+    }
+    return { view: views.length > 0 ? views[views.length - 1] : null, views, done };
   }
 
   /** The batches of one result as one stream: a single batch is read where it lies, several are joined. */

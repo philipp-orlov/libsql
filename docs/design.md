@@ -1946,7 +1946,9 @@ state -- the database handle (from a small pool of idle ones, or `Database::open
 statements and the transactions, kept by librpc per connection -- and the state is torn down when the connection ends:
 open transactions are rolled back and the handle goes back to the pool. Rows are encoded by a per-worker `BufsWriter`
 whose `onBatch` hands each batch straight to `rpc::ServerWriter` (one copy, into the frame); the stream's trailer
-(`StatementEnd`) carries the counters. Errors cross the wire as an `rpc::Status` whose code is the nearest gRPC-style
+(`StatementEnd`) carries the counters. With `hints` bit 1 (AllResults, outside a transaction of the protocol) Exec
+runs `Database::execAll` with the writer as its consumer: every result set of a Transact-SQL batch streams back, each
+ending with a batch whose `more` is false, and the trailer carries the batch's messages (`PRINT`). Errors cross the wire as an `rpc::Status` whose code is the nearest gRPC-style
 code and whose `detail` holds the exact `ErrorCode` and `Constraint`, so the client throws what the server raised.
 
 **Flow control.** librpc's window: the server sends at most a window of stream bytes before the client credits what

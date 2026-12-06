@@ -913,6 +913,28 @@ void runFrame(ScriptEnv& env, Batch& b, std::vector<Value>& vars, ScriptReturn& 
     }
 }
 
+/// Gives `consumer` a result the way the statement that made it would have: its columns and rows when it has
+/// columns, then the end.
+void replay(ResultConsumer& consumer, const Result& r)
+{
+    if (!r.columns().empty()) {
+        Result scratch;
+        ResultBuilder rows(scratch);
+        rows.consumer = &consumer;
+        rows.declTypes = &r.declaredTypes();
+        rows.columns(r.columns(), r.qualifiedColumns());
+        const std::size_t width = r.columns().size();
+        for (const Row& row : r) {
+            std::vector<Value> values;
+            values.reserve(width);
+            for (std::size_t i = 0; i < width; ++i)
+                values.push_back(row.at(i));
+            rows.row(std::move(values));
+        }
+    }
+    finish(&consumer, r);
+}
+
 /// Runs a batch the way Database::exec does: the result is the last result set, or, with none, the result of the
 /// last statement. In \`fixed\`, the batch runs in that transaction.
 Result execScript(const std::shared_ptr<DatabaseImpl>& dbp, TxnImpl* fixed, Batch& b, const std::vector<Value>& params,
@@ -944,21 +966,8 @@ Result execScript(const std::shared_ptr<DatabaseImpl>& dbp, TxnImpl* fixed, Batc
         commit(*env.implicit.t);
     raised();
     Result out = env.anyRows ? std::move(env.rows) : std::move(env.written);
-    if (consumer && !out.columns().empty()) {
-        Result scratch;
-        ResultBuilder replay(scratch);
-        replay.consumer = consumer;
-        replay.columns(out.columns(), out.qualifiedColumns());
-        const std::size_t width = out.columns().size();
-        for (const Row& row : out) {
-            std::vector<Value> values;
-            values.reserve(width);
-            for (std::size_t i = 0; i < width; ++i)
-                values.push_back(row.at(i));
-            replay.row(std::move(values));
-        }
-    }
-    finish(consumer, out);
+    if (consumer)
+        replay(*consumer, out);
     return out;
 }
 

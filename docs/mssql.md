@@ -218,8 +218,11 @@ data. Keep the default address 127.0.0.1, or set `--token`.
 4. To encrypt the connections, add `--tls-cert cert.pem --tls-key key.pem`. Clients can then use
    `Encrypt=true` (the default of Microsoft.Data.SqlClient) and `Encrypt=Strict`.
 5. To refuse all writes, add `--readonly`.
-6. To serve the web interface too, add `--listen PORT`. The two servers share the database.
+6. To serve the web interface too, add `--listen PORT`. The two servers share the database. The page shows the TDS
+   address, and Execute SQL shows each result set of a batch and its `PRINT` messages.
 7. To stop the server, push Ctrl-C.
+8. To run the server as a service (systemd), see
+   [Running as a service](../tools/sql/README.md#running-as-a-service).
 
 | Part of TDS | What the server does |
 |---|---|

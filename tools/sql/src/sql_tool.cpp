@@ -16,8 +16,10 @@
 #include <chrono>
 #include <csignal>
 #include <cstdio>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -26,6 +28,12 @@
 #include <io.h>
 #define SQL_ISATTY _isatty(_fileno(stdin))
 #else
+#include <cerrno>
+
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #define SQL_ISATTY isatty(fileno(stdin))
 #endif
@@ -85,6 +93,10 @@ constexpr const char* kUsage =
     "  --ws-path P   with --listen, the WebSocket route (default /api/v1/ws/sql; the page looks for that one)\n"
     "  --tls-cert F  with --listen, serve https and wss with this certificate (PEM); needs --tls-key\n"
     "  --tls-key F   the private key (PEM) of --tls-cert\n"
+    "  --daemon      with --listen or --tds, serve in the background: exit once the server listens, and print its\n"
+    "                process id (stop it with kill); for systemd's Type=forking\n"
+    "  --pid-file F  with --listen or --tds, write the server's process id to F once it listens; removed on exit\n"
+    "                (systemd: Type=notify needs neither option: the tool tells NOTIFY_SOCKET when it is ready)\n"
     "  --ca FILE     with a wss:// URL, trust the certificates in FILE (PEM) instead of the system's\n"
     "  --insecure    with a wss:// URL, accept any certificate (testing only)\n"
     "  -h, --help    this text\n"
@@ -468,6 +480,130 @@ void requestStop(int)
 {
     stopRequested = 1;
 }
+
+/// --daemon: the pipe on which the background process tells the waiting parent that it serves; -1 otherwise.
+int daemonPipe = -1;
+/// --pid-file.
+std::string pidFile;
+
+/// Tells systemd (Type=notify) how the service is, when it started this process with NOTIFY_SOCKET set.
+void notifySystemd(const std::string& state)
+{
+#ifndef _WIN32
+    const char* socketPath = std::getenv("NOTIFY_SOCKET");
+    if (!socketPath || (socketPath[0] != '/' && socketPath[0] != '@'))
+        return;
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    const std::size_t length = std::strlen(socketPath);
+    if (length >= sizeof(address.sun_path))
+        return;
+    std::memcpy(address.sun_path, socketPath, length);
+    if (address.sun_path[0] == '@')
+        address.sun_path[0] = '\0';  // an abstract socket
+    const int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return;
+    (void)!sendto(fd, state.data(), state.size(), 0, reinterpret_cast<const sockaddr*>(&address),
+                  socklen_t(offsetof(sockaddr_un, sun_path) + length));
+    close(fd);
+#else
+    (void)state;
+#endif
+}
+
+/// How the serving lines say to stop the server.
+std::string howToStop()
+{
+#ifndef _WIN32
+    if (daemonPipe >= 0)
+        return "kill " + std::to_string(getpid()) + " to stop";
+#endif
+    return "Ctrl-C to stop";
+}
+
+/// Called once every server listens: writes --pid-file, tells systemd, and with --daemon lets the parent exit and
+/// lets go of the terminal. Output that goes elsewhere (the journal, under systemd) stays.
+void serving()
+{
+#ifndef _WIN32
+    if (!pidFile.empty()) {
+        if (std::FILE* f = std::fopen(pidFile.c_str(), "w")) {
+            std::fprintf(f, "%d\n", int(getpid()));
+            std::fclose(f);
+        } else {
+            std::fprintf(stderr, "sql: --pid-file: cannot write %s\n", pidFile.c_str());
+        }
+    }
+    std::fflush(stdout);
+    std::fflush(stderr);
+    notifySystemd("READY=1\nMAINPID=" + std::to_string(getpid()));
+    if (daemonPipe < 0)
+        return;
+    const char ready = 0;
+    (void)!write(daemonPipe, &ready, 1);
+    close(daemonPipe);
+    daemonPipe = -1;
+    const int null = open("/dev/null", O_RDWR);
+    if (null >= 0) {
+        dup2(null, STDIN_FILENO);
+        for (const int fd : {STDOUT_FILENO, STDERR_FILENO})
+            if (isatty(fd))
+                dup2(null, fd);
+        if (null > STDERR_FILENO)
+            close(null);
+    }
+#endif
+}
+
+/// Called when the servers stop.
+void stopping()
+{
+    notifySystemd("STOPPING=1");
+    if (!pidFile.empty())
+        std::remove(pidFile.c_str());
+}
+
+#ifndef _WIN32
+/// Forks for --daemon, before the database opens (its locks belong to the process that holds them) and before any
+/// thread starts. Returns -1 in the background process, which starts a session of its own. The parent waits until
+/// that process serves and returns 0, or returns its exit status when it fails first.
+int daemonize()
+{
+    int fds[2];
+    if (pipe(fds) != 0) {
+        std::fprintf(stderr, "sql: --daemon: %s\n", std::strerror(errno));
+        return kStatementError;
+    }
+    std::fflush(stdout);
+    std::fflush(stderr);
+    const pid_t pid = fork();
+    if (pid < 0) {
+        std::fprintf(stderr, "sql: --daemon: %s\n", std::strerror(errno));
+        return kStatementError;
+    }
+    if (pid == 0) {
+        close(fds[0]);
+        setsid();
+        daemonPipe = fds[1];
+        return -1;
+    }
+    close(fds[1]);
+    char ready = 1;
+    ssize_t n;
+    while ((n = read(fds[0], &ready, 1)) < 0 && errno == EINTR) {
+    }
+    close(fds[0]);
+    if (n == 1 && ready == 0) {
+        std::printf("sql: serving in the background as process %d\n", int(pid));
+        return kOk;
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) != kOk ? WEXITSTATUS(status) : kStatementError;
+}
+#endif
 #endif
 
 #ifdef SQL_TOOL_WEB
@@ -480,12 +616,14 @@ int serve(Database& db, sqlweb::WebOptions options)
         std::signal(SIGTERM, requestStop);
         // Said once the sockets are bound: scripts wait for this line before they connect.
         server.run([] { return stopRequested != 0; }, [&] {
-            std::printf("sql: serving %s on %s://%s:%u/ (Ctrl-C to stop)\n", db.path().string().c_str(),
-                        options.tlsCertificate.empty() ? "http" : "https", options.host.c_str(), unsigned(options.port));
+            std::printf("sql: serving %s on %s://%s:%u/ (%s)\n", db.path().string().c_str(),
+                        options.tlsCertificate.empty() ? "http" : "https", options.host.c_str(), unsigned(options.port),
+                        howToStop().c_str());
             if (options.token.empty() && options.host != "127.0.0.1" && options.host != "localhost" && options.host != "::1")
                 std::printf(
                     "sql: warning: no --token is set; anyone who can reach this address can change the data\n");
             std::fflush(stdout);
+            serving();
         });
     } catch (const std::exception& e) {
         std::fprintf(stderr, "sql: %s\n", e.what());
@@ -513,6 +651,7 @@ int main(int argc, char** argv)
     std::string tlsCertificate, tlsKey, caFile;
     std::string importFile, exportFile;
     bool insecure = false;
+    bool daemon = false;
     long statementTimeoutSeconds = 300;
 
     for (int i = 1; i < argc; ++i) {
@@ -611,6 +750,16 @@ int main(int argc, char** argv)
             caFile = value("--ca");
         } else if (arg == "--insecure") {
             insecure = true;
+        } else if (arg == "--daemon") {
+            daemon = true;
+        } else if (arg == "--pid-file") {
+#if defined(SQL_TOOL_WEB) || defined(SQL_TOOL_TDS)
+            pidFile = value("--pid-file");
+#else
+            value("--pid-file");
+            std::fprintf(stderr, "sql: this build serves nothing (--pid-file)\n");
+            return kUsageError;
+#endif
         } else if (!arg.empty() && arg[0] == '-') {
             std::fprintf(stderr, "sql: unknown option: %s\n\n", argv[i]);
             std::fputs(kUsage, stderr);
@@ -660,6 +809,33 @@ int main(int argc, char** argv)
         std::fprintf(stderr, "sql: --import and --export need a database file; %s is a remote database\n", path.c_str());
         return kUsageError;
     }
+#if defined(SQL_TOOL_WEB) || defined(SQL_TOOL_TDS)
+    if (!pidFile.empty() && listenPort == 0 && tdsPort == 0) {
+        std::fprintf(stderr, "sql: --pid-file needs --listen or --tds\n");
+        return kUsageError;
+    }
+    // Relative to the directory the tool started in, as the other paths are.
+    if (!pidFile.empty() && pidFile[0] != '/')
+        pidFile = (std::filesystem::current_path() / pidFile).string();
+#endif
+    if (daemon) {
+#if defined(_WIN32) || !(defined(SQL_TOOL_WEB) || defined(SQL_TOOL_TDS))
+        std::fprintf(stderr, "sql: this build cannot serve in the background (--daemon)\n");
+        return kUsageError;
+#else
+        if (listenPort == 0 && tdsPort == 0) {
+            std::fprintf(stderr, "sql: --daemon needs --listen or --tds\n");
+            return kUsageError;
+        }
+        if (interactive) {
+            std::fprintf(stderr, "sql: --daemon and -i do not go together\n");
+            return kUsageError;
+        }
+        const int parent = daemonize();
+        if (parent != -1)
+            return parent;
+#endif
+    }
     Database db;
     try {
         if (remote) {
@@ -703,14 +879,16 @@ int main(int argc, char** argv)
         std::signal(SIGINT, requestStop);
         std::signal(SIGTERM, requestStop);
         // Said once the socket is bound: scripts wait for this line before they connect.
-        std::printf("sql: serving %s over TDS on %s:%u (Ctrl-C to stop)\n", db.path().string().c_str(), host.c_str(),
-                    unsigned(tdsServer->port()));
+        std::printf("sql: serving %s over TDS on %s:%u (%s)\n", db.path().string().c_str(), host.c_str(),
+                    unsigned(tdsServer->port()), howToStop().c_str());
         if (token.empty() && host != "127.0.0.1" && host != "localhost" && host != "::1")
             std::printf("sql: warning: no --token is set; anyone who can reach this address can change the data\n");
         std::fflush(stdout);
         if (listenPort == 0) {
+            serving();
             while (stopRequested == 0)
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            stopping();
             tdsServer->stop();
             return status;
         }
@@ -729,11 +907,18 @@ int main(int argc, char** argv)
         options.tlsCertificate = tlsCertificate;
         options.tlsKey = tlsKey;
         options.token = token;
+#ifdef SQL_TOOL_TDS
+        if (tdsServer) {
+            options.tdsPort = tdsServer->port();
+            options.tdsTls = !tlsCertificate.empty();
+        }
+#endif
         if (!publicDir.empty()) {
             options.publicDir = publicDir;
             options.publicDirOverridden = true;
         }
         const int served = serve(db, std::move(options));
+        stopping();
         return served != kOk ? served : status;
     }
 #endif

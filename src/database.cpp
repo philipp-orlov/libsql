@@ -2131,6 +2131,43 @@ std::vector<Result> Database::execAll(std::string_view text, const NamedParams& 
     return all;
 }
 
+std::uint64_t Database::execAll(std::string_view text, const Params& params, ResultConsumer& consumer)
+{
+    if (remote_ || !internal::kScripts)
+        return exec(text, params, consumer);
+    internal::DatabaseImpl& db = internal::open(impl_);
+    const std::shared_ptr<internal::Batch> b = db.cached(text);
+    internal::checkCount(*b, params);
+    const Params& bound = params;
+    if (!b->script)
+        return internal::execBatch(impl_, *b, bound, nullptr, &consumer).changes();
+    std::vector<Result> all;
+    Result last = internal::execScript(impl_, nullptr, *b, bound, nullptr, nullptr, &all);
+    if (all.empty())
+        all.push_back(std::move(last));
+    for (const Result& r : all)
+        internal::replay(consumer, r);
+    return all.back().changes();
+}
+
+std::uint64_t Database::execAll(std::string_view text, const NamedParams& params, ResultConsumer& consumer)
+{
+    if (remote_ || !internal::kScripts)
+        return exec(text, params, consumer);
+    internal::DatabaseImpl& db = internal::open(impl_);
+    const std::shared_ptr<internal::Batch> b = db.cached(text);
+    const std::vector<Value> bound = internal::bindNamed(*b, params);
+    if (!b->script)
+        return internal::execBatch(impl_, *b, bound, nullptr, &consumer).changes();
+    std::vector<Result> all;
+    Result last = internal::execScript(impl_, nullptr, *b, bound, nullptr, nullptr, &all);
+    if (all.empty())
+        all.push_back(std::move(last));
+    for (const Result& r : all)
+        internal::replay(consumer, r);
+    return all.back().changes();
+}
+
 std::uint64_t Database::exec(std::string_view text, const Params& params, ResultConsumer& consumer)
 {
     if (remote_)

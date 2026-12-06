@@ -1,5 +1,6 @@
 import { Component, inject, signal } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
+import { MatButtonToggleModule } from '@angular/material/button-toggle';
 import { MatIconModule } from '@angular/material/icon';
 import { MatTabsModule } from '@angular/material/tabs';
 import { MatTooltipModule } from '@angular/material/tooltip';
@@ -17,6 +18,8 @@ export interface Editor {
   sql: string;
   running: boolean;
   result: SqlResult | null;
+  /** The result set shown, of a batch that gave several. */
+  set: number;
   /** What the message pane says; an error when `failed`. */
   message: string;
   failed: boolean;
@@ -24,6 +27,9 @@ export interface Editor {
 
 export function describeRun(reply: SqlResult): string {
   const took = `${Math.round(reply.elapsedMs)}ms`;
+  if (reply.resultSets) {
+    return `${reply.resultSets.length} result sets returned in ${took}`;
+  }
   if (reply.columns.length > 0) {
     const shown = reply.truncated ? `, the first ${reply.rowCount} are shown` : '';
     return `${reply.totalRows} ${reply.totalRows === 1 ? 'row' : 'rows'} returned in ${took}${shown}`;
@@ -32,13 +38,24 @@ export function describeRun(reply: SqlResult): string {
 }
 
 function newEditor(id: number): Editor {
-  return { id, title: `SQL ${id}`, sql: '', running: false, result: null, message: '', failed: false };
+  return { id, title: `SQL ${id}`, sql: '', running: false, result: null, set: 0, message: '', failed: false };
+}
+
+/** The message pane after a run: the batch's messages, then what the run did. */
+export function runMessage(reply: SqlResult): string {
+  return [...(reply.messages ?? []), describeRun(reply)].join('\n');
+}
+
+/** The result set of `editor` that the grid shows. */
+export function shownResult(editor: Editor): SqlResult | null {
+  const result = editor.result;
+  return result?.resultSets ? (result.resultSets[editor.set] ?? null) : result;
 }
 
 /** The Execute SQL tab: editors in tabs, each with the result of its last run. */
 @Component({
   selector: 'app-execute-sql',
-  imports: [DataGridComponent, GridCellDirective, MatButtonModule, MatIconModule, MatTabsModule, MatTooltipModule, SqlEditorComponent],
+  imports: [DataGridComponent, GridCellDirective, MatButtonModule, MatButtonToggleModule, MatIconModule, MatTabsModule, MatTooltipModule, SqlEditorComponent],
   templateUrl: './execute-sql.component.html',
   styleUrl: './execute-sql.component.scss',
 })
@@ -46,6 +63,7 @@ export class ExecuteSqlComponent {
   protected readonly db = inject(DatabaseService);
 
   protected readonly kindOf = (value: unknown) => cellKind(value as Cell);
+  protected readonly shown = shownResult;
 
   protected readonly editors = signal<Editor[]>([newEditor(1)]);
   protected readonly selected = signal(0);
@@ -81,7 +99,7 @@ export class ExecuteSqlComponent {
     this.patch(editor.id, { running: true });
     try {
       const result = await this.db.execute(text);
-      this.patch(editor.id, { running: false, result, message: describeRun(result), failed: false });
+      this.patch(editor.id, { running: false, result, set: 0, message: runMessage(result), failed: false });
     } catch (failure) {
       const message = failure instanceof Error ? failure.message : String(failure);
       this.patch(editor.id, { running: false, result: null, message: `Execution aborted: ${message}`, failed: true });
@@ -107,9 +125,14 @@ export class ExecuteSqlComponent {
     return rows;
   }
 
+  protected showSet(id: number, set: number): void {
+    this.patch(id, { set });
+  }
+
   protected exportCsv(editor: Editor): void {
-    if (editor.result) {
-      downloadText(`${editor.title.replace(/\s+/g, '-').toLowerCase()}.csv`, toCsvOf(editor.result.columns, editor.result.rowCount, (r, c) => editor.result!.cell(r, c)), 'text/csv');
+    const result = shownResult(editor);
+    if (result) {
+      downloadText(`${editor.title.replace(/\s+/g, '-').toLowerCase()}.csv`, toCsvOf(result.columns, result.rowCount, (r, c) => result.cell(r, c)), 'text/csv');
     }
   }
 

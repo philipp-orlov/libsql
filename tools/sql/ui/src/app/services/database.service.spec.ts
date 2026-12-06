@@ -4,7 +4,19 @@ import { TestBed } from '@angular/core/testing';
 import { GOLDEN } from '../bufs/golden';
 import { ResultSetView } from '../bufs';
 import { Catalog, ErrorCode, ParamValue, Reply, ResultOptionsFields, SocketError, SocketResult } from '../remote';
-import { ApiError, DatabaseService, QuerySocket, SOCKET_PATH } from './database.service';
+import { ApiError, DatabaseService, QuerySocket, SOCKET_PATH, tdsConnectionString } from './database.service';
+
+describe('tdsConnectionString', () => {
+  const tds = { host: '127.0.0.1', port: 1433, tls: false, database: 'sales', password: false };
+  it('names the server, the database and the encryption', () => {
+    expect(tdsConnectionString(tds, 'db.example')).toBe('Server=127.0.0.1,1433;Database=sales;Encrypt=False');
+  });
+  it('puts the page’s host for a wildcard address, and asks for the token when the server wants one', () => {
+    expect(tdsConnectionString({ ...tds, host: '0.0.0.0', tls: true, password: true }, 'db.example')).toBe(
+      'Server=db.example,1433;Database=sales;User Id=sa;Password=<the token>;Encrypt=True',
+    );
+  });
+});
 
 describe('DatabaseService', () => {
   let service: DatabaseService;
@@ -37,6 +49,7 @@ describe('DatabaseService', () => {
       }
       return this.answer(sql) ?? { view: view(), done: done({ inTransaction: this.inTransaction }) };
     };
+    execAll = (sql: string, params?: ParamValue[], options?: ResultOptionsFields): Promise<SocketResult> => this.exec(sql, params, options);
     describe = async (_what: Catalog, _name?: string): Promise<SocketResult> => ({ view: null, done: done({ inTransaction: this.inTransaction }) });
     interrupt = jasmine.createSpy('interrupt');
     close = jasmine.createSpy('close');
@@ -92,7 +105,8 @@ describe('DatabaseService', () => {
       return { view: null, done: done() };
     };
     await service.load();
-    expect(service.info()).toEqual({ path: '/data/x.db', version: '1.2.3', readOnly: true, functions: ['abs', 'count'], inTransaction: false });
+    // The test server has no /api/v1/server: a server of the SQLite dialect without a TDS server.
+    expect(service.info()).toEqual({ path: '/data/x.db', version: '1.2.3', readOnly: true, functions: ['abs', 'count'], inTransaction: false, dialect: 'sqlite', tds: null });
     expect(service.schema().tables).toEqual([]);
   });
 

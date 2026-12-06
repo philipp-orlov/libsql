@@ -8,8 +8,8 @@ import { MatInputModule } from '@angular/material/input';
 import { MatSelectModule } from '@angular/material/select';
 
 import { TableInfo } from '../../models/api.models';
-import { ColumnDraft, addColumnSql, dropColumnSql, emptyColumn, renameColumnSql, renameTableSql } from '../../utils/sql-builder';
-import { COLUMN_TYPES } from '../create-table-dialog/create-table-dialog.component';
+import { DatabaseService } from '../../services/database.service';
+import { ColumnDraft, addColumnSql, columnTypes, dropColumnSql, emptyColumn, renameColumnSql, renameTableSql } from '../../utils/sql-builder';
 
 interface ExistingColumn {
   original: string;
@@ -27,7 +27,8 @@ interface ExistingColumn {
 })
 export class ModifyTableDialogComponent {
   protected readonly table = inject<TableInfo>(MAT_DIALOG_DATA);
-  protected readonly types = COLUMN_TYPES;
+  private readonly dialect = inject(DatabaseService).info()?.dialect ?? 'sqlite';
+  protected readonly types = columnTypes(this.dialect);
 
   protected readonly name = signal(this.table.name);
   protected readonly existing = signal<ExistingColumn[]>(
@@ -71,7 +72,7 @@ export class ModifyTableDialogComponent {
   }
 
   protected add(): void {
-    this.added.update(columns => [...columns, emptyColumn()]);
+    this.added.update(columns => [...columns, emptyColumn(this.dialect)]);
   }
 
   protected removeAdded(index: number): void {

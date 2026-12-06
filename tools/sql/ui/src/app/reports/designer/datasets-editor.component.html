@@ -16,7 +16,7 @@
           <button mat-icon-button class="delete" (click)="remove(index)" aria-label="Delete dataset"><mat-icon>delete</mat-icon></button>
         </span>
       </div>
-      <app-sql-editor class="sql" [value]="d.sql" (valueChange)="setSql(index, $event)" [schema]="db.schema()" [functions]="db.info()?.functions ?? []" (run)="run(index)" />
+      <app-sql-editor class="sql" [value]="d.sql" (valueChange)="setSql(index, $event)" [schema]="db.schema()" [functions]="db.info()?.functions ?? []" [dialect]="db.info()?.dialect ?? 'sqlite'" (run)="run(index)" />
       @if (error()) {
         <p class="error" role="alert">{{ error() }}</p>
       }

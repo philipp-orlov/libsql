@@ -28,6 +28,20 @@ export interface DatabaseInfo extends Pending {
   readOnly: boolean;
   /** Function names for the SQL editor to offer. */
   functions: string[];
+  /** The SQL dialect of the server's build; sqlite when it does not say. */
+  dialect?: 'sqlite' | 'mssql';
+  /** Where SQL Server clients reach the same database (sql --tds), if they can. */
+  tds?: TdsInfo | null;
+}
+
+/** The TDS server of the page's server (GET /api/v1/server). */
+export interface TdsInfo {
+  host: string;
+  port: number;
+  tls: boolean;
+  database: string;
+  /** A login needs the server's token as its password. */
+  password: boolean;
 }
 
 export interface ColumnInfo {
@@ -131,6 +145,10 @@ export interface SqlResult {
   elapsedMs: number;
   inTransaction: boolean;
   cell(row: number, column: number): Cell;
+  /** Every result set of the batch, when it gave more than one (a Transact-SQL batch); this result is the last. */
+  resultSets?: SqlResult[];
+  /** The messages of the batch: PRINT, and RAISERROR below severity 11 (Transact-SQL). */
+  messages?: string[];
 }
 
 export interface ChangeReply extends Pending {

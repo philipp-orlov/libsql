@@ -41,20 +41,30 @@ struct Abort
 };
 
 /// Forwards to a BufsWriter and remembers how the statement ended.
+/// Exec's hints bit 1: every result set of the batch, and its messages (see remote.bufs).
+constexpr std::uint32_t kHintAllResults = 2;
+
 struct Tee final : ResultConsumer
 {
     explicit Tee(BufsWriter& w) : writer(w) {}
-    void begin(const ResultShape& shape) override { writer.begin(shape); }
+    void begin(const ResultShape& shape) override
+    {
+        if (ended)
+            writer.reset();  // the next result set of the batch: its rows count from 0
+        writer.begin(shape);
+    }
     bool row(const RowView& r) override { return writer.row(r); }
     void end(std::uint64_t c, std::int64_t id) override
     {
         changes = c;
         lastInsertId = id;
+        ended = true;
         writer.end(c, id);
     }
     BufsWriter& writer;
     std::uint64_t changes = 0;
     std::int64_t lastInsertId = 0;
+    bool ended = false;
 };
 
 BufsWriter& workerWriter()
@@ -666,6 +676,8 @@ private:
         Tee tee(writer);
         bool managed = false;
         bool interceptorRan = false;
+        const bool allResults = !prepared && txnId == 0 && (hints & kHintAllResults);
+        std::vector<std::string> messages;
         // A cancel interrupts the statement at once and the watchdog keeps interrupting it until it is gone; the
         // statement timeout is the watchdog's too. The hook holds a raw pointer: it is cleared (under librpc's lock,
         // so it is not running any more) before this function lets go of the session state.
@@ -718,6 +730,10 @@ private:
                         st->bind(i + 1, std::move(s.params[i]));
                 }
                 txn ? st->exec(*txn, tee) : st->exec(tee);
+            } else if (allResults) {
+                handle->setMessageHook([&messages](std::string_view m) { messages.emplace_back(m); });
+                s.usesNamed ? handle->execAll(text, s.named, tee) : handle->execAll(text, s.params, tee);
+                handle->setMessageHook({});
             } else if (s.usesNamed) {
                 txn ? txn->exec(text, s.named, tee) : handle->exec(text, s.named, tee);
             } else {
@@ -730,6 +746,8 @@ private:
             if (managed)
                 impl_.o.interceptor_->after(*handle, text, hints, false);
         } catch (...) {
+            if (allResults)
+                handle->setMessageHook({});
             // A batch can open a transaction and then fail: the owner is recorded on this path too.
             try {
                 trackSqlTransaction(s, handle);
@@ -762,6 +780,11 @@ private:
         unwatch();
         ctx.onCancel({});
         endOf(s, trailer, started, tee.changes, tee.lastInsertId);
+        if (!messages.empty()) {
+            auto list = trailer.initMessages(messages.size());
+            for (std::size_t i = 0; i < messages.size(); ++i)
+                list.set(i, messages[i]);
+        }
         report(s, op, text, started, outcome);
         compactIfBig(writer);
     }

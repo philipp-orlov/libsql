@@ -5,8 +5,10 @@
       <mat-label>Table name</mat-label>
       <input matInput #tableName [value]="name()" (input)="name.set(tableName.value)" />
     </mat-form-field>
-    <mat-checkbox [checked]="withoutRowid()" (change)="withoutRowid.set($event.checked)">Without rowid</mat-checkbox>
-    <mat-checkbox [checked]="strict()" (change)="strict.set($event.checked)">Strict</mat-checkbox>
+    @if (dialect !== 'mssql') {
+      <mat-checkbox [checked]="withoutRowid()" (change)="withoutRowid.set($event.checked)">Without rowid</mat-checkbox>
+      <mat-checkbox [checked]="strict()" (change)="strict.set($event.checked)">Strict</mat-checkbox>
+    }
   </div>
 
   <table class="columns">

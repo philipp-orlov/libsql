@@ -157,6 +157,7 @@ struct WebServer::Impl
 #endif
     {
         registerSocket(db);
+        registerServerInfo(db);
 #ifdef SQL_TOOL_REPORTS
         registerReports();
 #endif
@@ -342,6 +343,42 @@ struct WebServer::Impl
         std::ostringstream contents;
         contents << file.rdbuf();
         context.text(contents.str(), "text/html; charset=utf-8");
+    }
+
+    static std::string jsonString(std::string_view text)
+    {
+        std::string out = "\"";
+        for (const char c : text) {
+            if (c == '"' || c == '\\')
+                out += '\\';
+            if (static_cast<unsigned char>(c) >= 0x20)
+                out += c;
+        }
+        return out + "\"";
+    }
+
+    // GET /api/v1/server: what the page cannot learn over the SQL route. The dialect of the build, and where the TDS
+    // server of this process listens: {"dialect":"mssql","tds":{"host":"...","port":1433,"tls":false,
+    // "database":"...","password":true}}, "tds" null without one.
+    void registerServerInfo(sql::Database& db)
+    {
+#ifdef SQL_DIALECT_MSSQL
+        std::string body = "{\"dialect\":\"mssql\",\"tds\":";
+#else
+        std::string body = "{\"dialect\":\"sqlite\",\"tds\":";
+#endif
+        if (options.tdsPort == 0) {
+            body += "null}";
+        } else {
+            body += "{\"host\":" + jsonString(options.host) + ",\"port\":" + std::to_string(options.tdsPort) +
+                    ",\"tls\":" + (options.tdsTls ? "true" : "false") +
+                    ",\"database\":" + jsonString(db.path().stem().empty() ? "libsql" : db.path().stem().string()) +
+                    ",\"password\":" + (options.token.empty() ? "false" : "true") + "}}";
+        }
+        server.onGet("/api/v1/server", [body](http::HttpContext& context) {
+            context.status(200).header("Cache-Control", "no-store").header("X-Content-Type-Options", "nosniff");
+            context.text(body, "application/json; charset=utf-8");
+        });
     }
 
     void registerFrontEnd()

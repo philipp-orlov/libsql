@@ -9,7 +9,7 @@ import { MatToolbarModule } from '@angular/material/toolbar';
 import { MatTooltipModule } from '@angular/material/tooltip';
 
 import { ThemeToggleComponent } from '@web-ui-kit/angular/theme';
-import { DatabaseService } from '../../services/database.service';
+import { DatabaseService, tdsConnectionString } from '../../services/database.service';
 import { NoticeService } from '../../services/notice.service';
 import { WorkspaceService } from '../../services/workspace.service';
 import { ReportService } from '../../reports/report.service';
@@ -51,6 +51,21 @@ export class ShellComponent implements OnInit {
   protected readonly reports = inject(ReportService);
 
   protected readonly readOnly = computed(() => this.db.info()?.readOnly ?? false);
+  /** How SQL Server clients reach the database, when the server runs a TDS server (sql --tds). */
+  protected readonly tdsConnection = computed(() => {
+    const tds = this.db.info()?.tds;
+    return tds ? tdsConnectionString(tds, location.hostname) : '';
+  });
+  protected readonly tdsAddress = computed(() => /^Server=([^;]*)/.exec(this.tdsConnection())?.[1] ?? '');
+
+  protected async copyTds(): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(this.tdsConnection());
+      this.notice.info('Connection string copied.');
+    } catch {
+      this.notice.info(this.tdsConnection());
+    }
+  }
 
   async ngOnInit(): Promise<void> {
     void this.reports.probe();

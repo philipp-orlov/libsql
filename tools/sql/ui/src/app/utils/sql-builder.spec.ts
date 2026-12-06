@@ -1,6 +1,7 @@
 import {
   ColumnDraft,
   addColumnSql,
+  columnTypes,
   createIndexSql,
   createTableSql,
   dropColumnSql,
@@ -20,6 +21,21 @@ describe('sql-builder', () => {
     expect(quoteIdentifier('person')).toBe('"person"');
     expect(quoteIdentifier('a "b" c')).toBe('"a ""b"" c"');
     expect(quoteIdentifier('x; DROP TABLE y')).toBe('"x; DROP TABLE y"');
+  });
+
+  describe('the Transact-SQL dialect', () => {
+    it('offers T-SQL types and writes IDENTITY for the auto-increment key, without SQLite table options', () => {
+      expect(columnTypes('mssql')).toContain('NVARCHAR(100)');
+      expect(emptyColumn('mssql').type).toBe('NVARCHAR(100)');
+      const sql = createTableSql({
+        name: 't',
+        columns: [column({ name: 'id', type: 'INT', primaryKey: true, autoIncrement: true, notNull: true }), column({ name: 'n', type: 'NVARCHAR(100)' })],
+        withoutRowid: true,
+        strict: true,
+        dialect: 'mssql',
+      });
+      expect(sql).toBe('CREATE TABLE "t" (\n\t"id" INT IDENTITY(1,1) PRIMARY KEY NOT NULL,\n\t"n" NVARCHAR(100)\n);');
+    });
   });
 
   describe('createTableSql', () => {

@@ -76,12 +76,16 @@ table StatementEnd {
     sql:string;
     strict:bool;
     without_rowid:bool;
+    /// Exec with hint AllResults: the messages of the batch (PRINT, RAISERROR below severity 11), in order.
+    messages:[string];
 }
 
 rpc_service Sql {
     /// The first call of a session: gets it a database handle. `hints` bit 0: Managed (see ExecInterceptor).
     Open(read_only: bool, client: string, hints: uint): Opened;
     /// Runs text; the rows of the last statement stream back. `txn` runs it inside that transaction (0 = none).
+    /// `hints` bit 0: Managed. Bit 1, AllResults (with txn 0): every result set of the batch streams back, each
+    /// ending with a batch whose `more` is false, and the trailer carries the messages.
     Exec(text: string, params: ParamList, txn: uint, options: ResultOptions, hints: uint): stream sql.wire.ResultSet (trailer: "StatementEnd");
     /// Parses text and keeps it as statement `statement` (chosen by the client).
     Prepare(statement: uint, text: string): Prepared;

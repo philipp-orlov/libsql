@@ -6,7 +6,25 @@ import { FakeDatabase, databaseProviders, fakeDatabase, fakeNotice, query, settl
 import { ResultSetView } from '../../bufs';
 import { GOLDEN } from '../../bufs/golden';
 import { fromBufs } from '../../utils/sql-result';
-import { ExecuteSqlComponent, describeRun } from './execute-sql.component';
+import { Editor, ExecuteSqlComponent, describeRun, runMessage, shownResult } from './execute-sql.component';
+
+describe('a batch with several result sets', () => {
+  const first = sqlResult({ columns: ['a'], rows: [[1]], rowCount: 1, elapsedMs: 4 });
+  const last = sqlResult({ columns: ['b'], rows: [[2], [3]], rowCount: 2, elapsedMs: 4 });
+  const batch = { ...last, resultSets: [first, last], messages: ['hello', 'world'] };
+
+  it('says how many result sets came, after the messages', () => {
+    expect(runMessage(batch)).toBe('hello\nworld\n2 result sets returned in 4ms');
+    expect(runMessage(last)).toBe('2 rows returned in 4ms');
+  });
+
+  it('shows the result set that is picked', () => {
+    const editor = { result: batch, set: 0 } as Editor;
+    expect(shownResult(editor)).toBe(first);
+    expect(shownResult({ ...editor, set: 1 })).toBe(last);
+    expect(shownResult({ ...editor, result: last })).toBe(last);
+  });
+});
 
 describe('describeRun', () => {
   it('counts the rows of a query', () => {

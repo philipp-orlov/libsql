@@ -1,9 +1,11 @@
 // The real page in a real browser: starts `sql <db> --listen`, opens its page in headless Chrome (driven over the
 // DevTools protocol, no extra packages) and checks that the page talks to the server with librpc -- the WebSocket
 // is opened with sub-protocol librpc.v1 and the database's tables show up on the page, so the front end's RPC
-// client works in a browser, not just under Node.
+// client works in a browser, not just under Node. A build with the TDS server (SQL_DIALECT=mssql) also serves the
+// database over TDS: the page names the TDS address and the dialect, and a batch shows each of its result sets and its
+// PRINT messages in Execute SQL.
 //   node scripts/browser-e2e.mjs path/to/sql [path/to/chrome]    (or CHROME_BIN)
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -29,7 +31,8 @@ for (const statement of ["CREATE TABLE zebra_stripes(id INTEGER PRIMARY KEY, nam
   await new Promise((resolve, reject) => spawn(binary, [file, '-c', statement], { stdio: 'ignore' }).on('exit', c => (c === 0 ? resolve() : reject(new Error('seeding failed')))));
 }
 const port = await freePort();
-const server = spawn(binary, [file, '--listen', String(port)], { stdio: ['ignore', 'pipe', 'inherit'] });
+const tdsPort = spawnSync(binary, ['--help'], { encoding: 'utf8' }).stdout.includes('--tds PORT') ? await freePort() : 0;
+const server = spawn(binary, [file, '--listen', String(port), ...(tdsPort ? ['--tds', String(tdsPort)] : [])], { stdio: ['ignore', 'pipe', 'inherit'] });
 await new Promise((resolve, reject) => {
   server.stdout.once('data', resolve);
   server.on('exit', code => reject(new Error(`the server exited with ${code}`)));
@@ -104,4 +107,32 @@ assert.equal(handshake.params.response.status, 101);
 const frames = events.filter(e => e.method === 'Network.webSocketFrameReceived').length;
 assert(frames > 2, 'no frames came back');
 console.log(`the page opened ${created.params.url} with sub-protocol librpc.v1, exchanged frames, and shows the tables: ok`);
+
+if (tdsPort) {
+  assert(text.includes(`TDS 127.0.0.1,${tdsPort}`), `the page does not name the TDS server; it shows: ${text.slice(-300)}`);
+  assert(text.includes('Transact-SQL'), 'the page does not name the dialect');
+  console.log('the page names the TDS server and the dialect: ok');
+  const clickText = async label =>
+    evaluate(`(() => { const e = [...document.querySelectorAll('[role=tab], button')].find(b => b.innerText.trim().endsWith(${JSON.stringify(label)})); if (e) e.click(); return !!e; })()`);
+  assert(await clickText('Execute SQL'), 'no Execute SQL tab');
+  await sleep(300);
+  await evaluate("document.querySelector('.cm-content').focus()");
+  await send('Input.insertText', { text: "PRINT 'hello'; SELECT id FROM zebra_stripes WHERE id < 3; SELECT name FROM zebra_stripes WHERE id = 3" });
+  assert(await clickText('Execute'), 'no Execute button');
+  for (let i = 0; i < 100 && !text.includes('2 result sets returned'); i++) {
+    await sleep(100);
+    text = (await evaluate('document.body.innerText')) ?? '';
+  }
+  assert(text.includes('2 result sets returned') && text.includes('hello'), `the batch's run is not shown: ${text.slice(-400)}`);
+  assert(text.includes('Result 1 (2)') && text.includes('Result 2 (1)'), 'the result sets are not offered');
+  await evaluate("[...document.querySelectorAll('mat-button-toggle button')][1].click()");
+  await sleep(300);
+  text = (await evaluate('document.body.innerText')) ?? '';
+  assert(/name\s*\n[\s\S]*\bc\b/.test(text), 'the second result set is not shown');
+  if (process.env.SQL_SCREENSHOT) {
+    const shot = await send('Page.captureScreenshot', { format: 'png' });
+    fs.writeFileSync(process.env.SQL_SCREENSHOT, Buffer.from(shot.result.data, 'base64'));
+  }
+  console.log('Execute SQL shows each result set of a batch and its messages: ok');
+}
 await finish(0);

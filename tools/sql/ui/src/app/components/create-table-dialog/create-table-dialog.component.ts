@@ -1,4 +1,4 @@
-import { Component, computed, signal } from '@angular/core';
+import { Component, computed, inject, signal } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
 import { MatCheckboxModule } from '@angular/material/checkbox';
 import { MatDialogModule } from '@angular/material/dialog';
@@ -7,9 +7,8 @@ import { MatIconModule } from '@angular/material/icon';
 import { MatInputModule } from '@angular/material/input';
 import { MatSelectModule } from '@angular/material/select';
 
-import { ColumnDraft, createTableSql, emptyColumn } from '../../utils/sql-builder';
-
-export const COLUMN_TYPES = ['INTEGER', 'TEXT', 'REAL', 'NUMERIC', 'BLOB', 'DATETIME'];
+import { DatabaseService } from '../../services/database.service';
+import { ColumnDraft, columnTypes, createTableSql, emptyColumn } from '../../utils/sql-builder';
 
 /** Edits a new table the way DB Browser's Create Table window does. Closes with the CREATE TABLE statement. */
 @Component({
@@ -19,16 +18,17 @@ export const COLUMN_TYPES = ['INTEGER', 'TEXT', 'REAL', 'NUMERIC', 'BLOB', 'DATE
   styleUrl: './create-table-dialog.component.scss',
 })
 export class CreateTableDialogComponent {
-  protected readonly types = COLUMN_TYPES;
+  protected readonly dialect = inject(DatabaseService).info()?.dialect ?? 'sqlite';
+  protected readonly types = columnTypes(this.dialect);
   protected readonly name = signal('');
   protected readonly withoutRowid = signal(false);
   protected readonly strict = signal(false);
   protected readonly columns = signal<ColumnDraft[]>([
-    { ...emptyColumn(), name: 'id', type: 'INTEGER', notNull: true, primaryKey: true, autoIncrement: true },
+    { ...emptyColumn(this.dialect), name: 'id', type: this.dialect === 'mssql' ? 'INT' : 'INTEGER', notNull: true, primaryKey: true, autoIncrement: true },
   ]);
 
   protected readonly sql = computed(() =>
-    createTableSql({ name: this.name(), columns: this.columns(), withoutRowid: this.withoutRowid(), strict: this.strict() }),
+    createTableSql({ name: this.name(), columns: this.columns(), withoutRowid: this.withoutRowid(), strict: this.strict(), dialect: this.dialect }),
   );
   protected readonly valid = computed(
     () => this.name().trim() !== '' && this.columns().length > 0 && this.columns().every(column => column.name.trim() !== ''),
@@ -39,7 +39,7 @@ export class CreateTableDialogComponent {
   }
 
   protected add(): void {
-    this.columns.update(columns => [...columns, emptyColumn()]);
+    this.columns.update(columns => [...columns, emptyColumn(this.dialect)]);
   }
 
   protected remove(index: number): void {
