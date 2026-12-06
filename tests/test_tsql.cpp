@@ -596,6 +596,90 @@ TEST(catalogViewsAndAllResultSets)
     CHECK_EQ(flatten(db.exec("EXEC P1")), "2|3");
 }
 
+TEST(triggers)
+{
+    tst::Scratch scratch("tsql-triggers");
+    {
+        Database db = scratch.open();
+        db.exec("CREATE TABLE Acc (Id INT IDENTITY PRIMARY KEY, Owner VARCHAR(20), Bal INT)");
+        db.exec("CREATE TABLE Log (What VARCHAR(10), Id INT, Old INT, New INT)");
+        db.exec("CREATE TRIGGER trAcc ON dbo.Acc AFTER INSERT, UPDATE, DELETE AS\n"
+                "BEGIN\n"
+                "    SET NOCOUNT ON\n"
+                "    IF @@ROWCOUNT = 0 RETURN\n"
+                "    INSERT INTO Log SELECT CASE WHEN d.Id IS NULL THEN 'ins' ELSE 'upd' END, i.Id, d.Bal, i.Bal\n"
+                "        FROM inserted i LEFT JOIN deleted d ON d.Id = i.Id\n"
+                "    INSERT INTO Log SELECT 'del', d.Id, d.Bal, NULL FROM deleted d\n"
+                "        WHERE NOT EXISTS (SELECT 1 FROM inserted WHERE inserted.Id = d.Id)\n"
+                "END");
+        // The trigger runs one time for a statement, with all rows of the statement.
+        db.exec("INSERT INTO Acc (Owner, Bal) VALUES ('ann', 10), ('bob', 20)");
+        db.exec("UPDATE Acc SET Bal = Bal + 5 WHERE Owner = 'ann'");
+        db.exec("DELETE FROM Acc WHERE Owner = 'bob'");
+        CHECK_EQ(flatten(db.exec("SELECT * FROM Log")), "ins|1|NULL|10;ins|2|NULL|20;upd|1|10|15;del|2|20|NULL");
+        // @@ROWCOUNT of the statement stays after the trigger.
+        CHECK_EQ(only(db.exec("UPDATE Acc SET Bal = Bal; SELECT @@ROWCOUNT")), "1");
+        // An error in a trigger undoes the statement.
+        db.exec("CREATE TRIGGER trNeg ON Acc FOR UPDATE AS\n"
+                "IF UPDATE(Bal) AND EXISTS (SELECT 1 FROM inserted WHERE Bal < 0) THROW 50001, 'negative', 1");
+        CHECK_THROWS(db.exec("UPDATE Acc SET Bal = -1"), ErrorCode::Runtime);
+        CHECK_EQ(only(db.exec("SELECT Bal FROM Acc")), "15");
+        db.exec("UPDATE Acc SET Owner = 'Ann'");
+        CHECK_EQ(only(db.exec("BEGIN TRANSACTION; UPDATE Acc SET Bal = 99;\n"
+                              "BEGIN TRY UPDATE Acc SET Bal = -1 END TRY BEGIN CATCH PRINT ERROR_MESSAGE() END CATCH\n"
+                              "COMMIT; SELECT Bal FROM Acc")),
+                 "99");
+        // ROLLBACK in a trigger ends the transaction and the batch.
+        db.exec("CREATE TRIGGER trKeep ON Log FOR DELETE AS BEGIN RAISERROR('the log stays', 16, 1); ROLLBACK TRANSACTION END");
+        const std::string logged = only(db.exec("SELECT COUNT(*) FROM Log"));
+        CHECK_THROWS(db.exec("BEGIN TRANSACTION; INSERT INTO Acc (Owner, Bal) VALUES ('cid', 1); DELETE FROM Log; COMMIT"),
+                     ErrorCode::Runtime);
+        CHECK_EQ(flatten(db.exec("SELECT @@TRANCOUNT, (SELECT COUNT(*) FROM Acc)")), "0|1");
+        CHECK_EQ(only(db.exec("SELECT COUNT(*) FROM Log")), logged);
+        // A statement of a procedure, a prepared statement and a transaction of the caller fire the trigger too.
+        db.exec("CREATE PROCEDURE AddAcc @o VARCHAR(20) AS INSERT INTO Acc (Owner, Bal) VALUES (@o, 0)");
+        db.exec("EXEC AddAcc 'dan'");
+        Statement st = db.prepare("INSERT INTO Acc (Owner, Bal) VALUES (@o, 1)");
+        st.bind("@o", "eve");
+        st.exec();
+        {
+            Transaction tx = db.begin();
+            tx.exec("INSERT INTO Acc (Owner, Bal) VALUES ('fay', 2)");
+            tx.commit();
+        }
+        CHECK_EQ(only(db.exec("SELECT COUNT(*) FROM Log WHERE What = 'ins'")), "5");
+        // A trigger that changes its own table does not start again; a trigger on another table does.
+        db.exec("CREATE TABLE Total (N INT)");
+        db.exec("INSERT INTO Total VALUES (0)");
+        db.exec("CREATE TRIGGER trLog ON Log AFTER INSERT AS BEGIN UPDATE Total SET N = N + (SELECT COUNT(*) FROM inserted);\n"
+                "INSERT INTO Log VALUES ('seen', 0, 0, 0) END");
+        db.exec("INSERT INTO Acc (Owner, Bal) VALUES ('gus', 3), ('hal', 4)");
+        CHECK_EQ(only(db.exec("SELECT N FROM Total")), "2");
+        CHECK_EQ(only(db.exec("SELECT COUNT(*) FROM Log WHERE What = 'seen'")), "1");
+        CHECK_EQ(flatten(db.exec("SELECT name FROM sys.triggers ORDER BY name")), "trAcc;trKeep;trLog;trNeg");
+        db.exec("ALTER TRIGGER trNeg ON Acc FOR UPDATE AS RETURN");
+        db.exec("UPDATE Acc SET Bal = -1 WHERE Owner = 'gus'");
+        db.exec("CREATE OR ALTER TRIGGER trNeg ON Acc FOR UPDATE AS THROW 50002, 'no updates', 1");
+        CHECK_THROWS(db.exec("CREATE TRIGGER trNeg ON Acc FOR UPDATE AS RETURN"), ErrorCode::InvalidArgument);
+        CHECK_THROWS(db.exec("CREATE TRIGGER trV ON Acc INSTEAD OF INSERT AS RETURN"), ErrorCode::Unsupported);
+    }
+    // The catalog keeps the trigger; a change of the table changes inserted and deleted.
+    Database db = scratch.open();
+    CHECK_THROWS(db.exec("UPDATE Acc SET Bal = 0"), ErrorCode::Runtime);
+    db.exec("DROP TRIGGER trNeg");
+    db.exec("ALTER TABLE Acc ADD Note VARCHAR(10)");
+    db.exec("CREATE TRIGGER trNote ON Acc AFTER UPDATE AS INSERT INTO Log SELECT Note, Id, 0, 0 FROM inserted WHERE UPDATE(Note)");
+    db.exec("UPDATE Acc SET Note = 'n' WHERE Owner = 'gus'; UPDATE Acc SET Bal = 7 WHERE Owner = 'gus'");
+    CHECK_EQ(only(db.exec("SELECT COUNT(*) FROM Log WHERE What = 'n'")), "1");
+    db.exec("DROP TABLE Acc");
+    CHECK_EQ(flatten(db.exec("SELECT name FROM sys.triggers ORDER BY name")), "trKeep;trLog");
+    // The SQLite form stays.
+    db.exec("CREATE TABLE A (x INT)");
+    db.exec("CREATE TRIGGER trA AFTER INSERT ON A BEGIN UPDATE Total SET N = NEW.x; END");
+    db.exec("INSERT INTO A VALUES (41)");
+    CHECK_EQ(only(db.exec("SELECT N FROM Total")), "41");
+}
+
 int main()
 {
     return tst::runAll("tsql");

@@ -107,6 +107,9 @@ Trigger buildTrigger(const Record& r)
     t.event = s.event;
     t.updateOf = s.updateOf;
     t.id = r.id;
+    t.script = s.script;
+    t.events = s.events;
+    t.bodyBegin = s.bodyBegin;
     return t;
 }
 

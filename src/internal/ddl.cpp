@@ -407,6 +407,20 @@ struct CreateTriggerPlan final : ExecPlan
         auto& st = std::get<CreateTriggerStmt>(p->node->body);
         std::size_t store = storeFor(s, st.schema, st.temp);
         Catalog* cat = &s.catalog(store);
+        if (st.script) {
+            const Trigger* old = nullptr;
+            for (std::size_t i = 0; i < s.stores.size() && !old; ++i) {
+                if (s.stores[i].catalog && (old = s.catalog(i).findTrigger(st.name)))
+                    cat = &s.catalog(i);
+            }
+            if (st.mustExist && !old)
+                error("Invalid object name '" + st.name + "'.");
+            if (old && !st.orAlter && !st.mustExist)
+                error("There is already an object named '" + st.name + "' in the database.");
+            if (old)
+                cat->dropTrigger(st.name);
+            cat = &s.catalog(store);
+        }
         if (cat->findTrigger(st.name)) {
             if (st.ifNotExists)
                 return 0;
@@ -435,6 +449,8 @@ struct CreateTriggerPlan final : ExecPlan
                   " trigger on view: " + st.table);
         if (t && st.time == TriggerTime::InsteadOf)
             error("cannot create INSTEAD OF trigger on table: " + st.table);
+        if (v && st.script)
+            error("cannot create a Transact-SQL trigger on view: " + st.table);
         Trigger tr;
         tr.name = st.name;
         tr.table = t ? t->name : v->name;
@@ -442,6 +458,12 @@ struct CreateTriggerPlan final : ExecPlan
         tr.time = st.time;
         tr.event = st.event;
         tr.updateOf = st.updateOf;
+        if (st.script) {
+            tr.script = true;
+            tr.events = st.events;
+            const StatementNode stored = parseOne(tr.sql);
+            tr.bodyBegin = std::get<CreateTriggerStmt>(stored.body).bodyBegin;
+        }
         tr.id = cat->newId();
         cat->addTrigger(std::move(tr));
         return 0;

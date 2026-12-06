@@ -661,6 +661,34 @@ bool Writer::fire(TablePlan& tp, Ctx& c, TriggerTime time, TriggerEvent event,
         return true;
     for (TriggerPlan& tr : tp.triggers) {
         const Trigger& t = *tr.trigger;
+        if (t.script) {
+            // A Transact-SQL trigger runs after the statement: keep the row for its inserted and deleted tables.
+            if (time != TriggerTime::After || !(t.events & (1u << unsigned(event))) || !c.session->conn)
+                continue;
+            auto& all = c.session->conn->tsql.changed;
+            ConnectionState::Tsql::Changed* ch = nullptr;
+            for (auto& one : all)
+                if (one.trigger == t.name)
+                    ch = &one;
+            if (!ch) {
+                all.emplace_back();
+                ch = &all.back();
+                ch->trigger = t.name;
+                ch->store = tp.store;
+                ch->width = tp.table->columns.size();
+            }
+            if (event == TriggerEvent::Insert || (event == TriggerEvent::Update && !changed))
+                ch->allColumns = true;
+            else if (event == TriggerEvent::Update)
+                for (const int col : *changed)
+                    if (std::find(ch->columns.begin(), ch->columns.end(), col) == ch->columns.end())
+                        ch->columns.push_back(col);
+            if (event != TriggerEvent::Delete)
+                ch->inserted.insert(ch->inserted.end(), c.slots + tp.newBase, c.slots + tp.newBase + ch->width);
+            if (event != TriggerEvent::Insert)
+                ch->deleted.insert(ch->deleted.end(), c.slots + tp.oldBase, c.slots + tp.oldBase + ch->width);
+            continue;
+        }
         if (t.time != time || t.event != event)
             continue;
         if (event == TriggerEvent::Update && !tr.updateOf.empty() && changed) {

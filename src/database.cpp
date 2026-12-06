@@ -374,6 +374,8 @@ struct DatabaseImpl
     StatementPool statements;
     /// Transact-SQL: the stored procedures and functions made ready to run, by lowercase name.
     std::unordered_map<std::string, std::shared_ptr<CompiledRoutine>> routines;
+    /// The columns of the inserted and deleted tables of each Transact-SQL trigger that ran.
+    std::unordered_map<std::string, std::string> triggerTables;
     /// The table-valued functions that a statement used, by name in lower case, with the id of the routine. A plan
     /// keeps a pointer to the definition, so a definition stays until the connection closes.
     std::unordered_map<std::string, std::pair<std::uint64_t, const TableFunctionDef*>> tableRoutines;
@@ -733,6 +735,7 @@ void checkWritable(DatabaseImpl& db, const StatementMeta& m, const TxnImpl* t)
 
 const FunctionDef* routineFunction(Session& s, std::string_view name, int argc);
 const TableFunctionDef* routineTableFunction(Session& s, std::string_view name);
+void fireScriptTriggers(DatabaseImpl& db, TxnImpl& t);
 
 /// Runs statement k of `b` in `t`. With `atomic`, a writing statement runs in
 /// a nested level of its own so that a failure undoes it alone; DML opens
@@ -831,11 +834,25 @@ Result runOne(Batch& b, std::size_t k, TxnImpl& t, const std::vector<Value>& par
         db.conn.tsql.session = &t.session;
         db.conn.tsql.txn = &t;
     }
+    // The rows that a failed statement kept for the Transact-SQL triggers go away with it.
+    struct Kept
+    {
+        std::vector<ConnectionState::Tsql::Changed>& changed;
+        std::size_t before;
+        ~Kept()
+        {
+            if (changed.size() > before)
+                changed.erase(changed.begin() + std::ptrdiff_t(before), changed.end());
+        }
+    } kept{db.conn.tsql.changed, db.conn.tsql.changed.size()};
     try {
         runProgram(p, t.session, params, out, t.fctx);
         if (kScripts && !each && !consumer)
             db.conn.tsql.rowCount = (into ? *into : fresh).columns().empty() ? std::int64_t((into ? *into : fresh).changes())
                                                                              : std::int64_t((into ? *into : fresh).size());
+        // The Transact-SQL triggers run in the nested level of the statement: an error undoes the two together.
+        if (kScripts && !db.conn.tsql.changed.empty())
+            fireScriptTriggers(db, t);
     } catch (const RollbackError&) {
         if (nested)
             popLevel(t, false);

@@ -146,6 +146,13 @@
             e->end = prevEnd();
             return e;
         }
+        // UPDATE(column) in a trigger: the statement set the column.
+        if (!body_.trigger.empty() && t.isKeyword("UPDATE") && peek().isPunct("(")) {
+            at_ += 2;
+            std::string column = toLower(name());
+            expectPunct(")");
+            return call("tsql_updated", begin, literal(Value(std::move(column)), begin));
+        }
         if (!t.quoted && !peek().isPunct("(") && !peek().isPunct(".") &&
             (t.isKeyword("CURRENT_USER") || t.isKeyword("SYSTEM_USER") || t.isKeyword("SESSION_USER"))) {
             ++at_;
@@ -530,6 +537,19 @@
             (void)name();
         } else if ((t.isKeyword("CREATE") || t.isKeyword("ALTER")) && routineAhead()) {
             createRoutine(out);
+        } else if (t.isKeyword("ALTER") && peek().isKeyword("TRIGGER")) {
+            StatementNode node;
+            node.arena = std::make_unique<Arena>(tArenaBlock);
+            node.begin = cur().offset;
+            at_ += 2;
+            CreateTriggerStmt s;
+            s.mustExist = true;
+            qualifiedName(s.schema, s.name, &s.nameBegin);
+            if (!cur().isKeyword("ON"))
+                fail();
+            node.body = scriptTrigger(std::move(s));
+            node.end = prevEnd();
+            out.push_back(std::move(node));
         } else if (t.isKeyword("OPEN") || t.isKeyword("CLOSE") || t.isKeyword("DEALLOCATE")) {
             const ScriptStep::Kind kind = t.isKeyword("OPEN")    ? ScriptStep::Kind::CursorOpen
                                           : t.isKeyword("CLOSE") ? ScriptStep::Kind::CursorClose
@@ -1038,6 +1058,52 @@
         node.body = std::move(s);
         node.end = prevEnd();
         out.push_back(std::move(node));
+    }
+
+    /// CREATE TRIGGER name ON table AFTER events AS batch: the text goes to the end of the batch.
+    CreateTriggerStmt scriptTrigger(CreateTriggerStmt s)
+    {
+        ++at_;
+        std::string schema;
+        qualifiedName(schema, s.table);
+        if (cur().isKeyword("INSTEAD"))
+            throw Error(ErrorCode::Unsupported, "INSTEAD OF triggers in the Transact-SQL form are not supported");
+        if (!acceptKeyword("AFTER"))
+            expectKeyword("FOR");
+        do {
+            if (acceptKeyword("INSERT")) {
+                s.events |= std::uint8_t(1u << unsigned(TriggerEvent::Insert));
+            } else if (acceptKeyword("UPDATE")) {
+                s.events |= std::uint8_t(1u << unsigned(TriggerEvent::Update));
+            } else {
+                expectKeyword("DELETE");
+                s.events |= std::uint8_t(1u << unsigned(TriggerEvent::Delete));
+            }
+        } while (acceptPunct(","));
+        if (acceptKeyword("NOT")) {
+            expectKeyword("FOR");
+            expectKeyword("REPLICATION");
+        }
+        expectKeyword("AS");
+        s.script = true;
+        s.time = TriggerTime::After;
+        s.bodyBegin = cur().offset;
+        std::size_t end = at_;
+        while (toks_[end].kind != Tok::End && !goAt(end))
+            ++end;
+        const std::uint32_t bodyEnd = toks_[end].kind == Tok::End ? std::uint32_t(text_.size()) : toks_[end].offset;
+        if (end == at_)
+            fail();
+        {
+            // The errors of the body show now, not when the trigger first runs.
+            Parser body(text_.substr(s.bodyBegin, bodyEnd - s.bodyBegin));
+            BodyKind kind;
+            kind.trigger = toLower(s.name);
+            body.bodyKind(kind);
+            (void)body.tsqlAll();
+        }
+        at_ = end;
+        return s;
     }
 
     RoutineDef routine()

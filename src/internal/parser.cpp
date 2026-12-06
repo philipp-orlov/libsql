@@ -374,6 +374,11 @@ private:
         // dbo is the one schema of a database.
         if (kMssql && equalsNoCase(schema, "dbo"))
             schema.clear();
+        // In the body of a trigger, inserted and deleted are temporary tables of the trigger.
+        if (kMssql && !body_.trigger.empty() && schema.empty() && (equalsNoCase(nm, "inserted") || equalsNoCase(nm, "deleted"))) {
+            schema = "temp";
+            nm = toLower(nm) + "#" + body_.trigger;
+        }
         if (nameBegin)
             *nameBegin = at;
     }

@@ -62,6 +62,13 @@ void scriptTransaction(ScriptEnv& env, const TransactionStmt& st)
     DatabaseImpl& db = *env.dbp;
     ConnectionState::Tsql& ts = db.conn.tsql;
     bool done = false;
+    if (!ts.triggers.empty() && (st.kind == TransactionStmt::Kind::Rollback || st.kind == TransactionStmt::Kind::RollbackTo)) {
+        // The statement of the trigger is still running: the transaction ends when the error gets out.
+        static_cast<TxnImpl*>(ts.txn)->doomed = true;
+        ts.thrown = {3609, 16, 1, "The transaction ended in the trigger. The batch has been aborted."};
+        ts.thrownSet = true;
+        throw Error(ErrorCode::Runtime, ts.thrown.message);
+    }
     if (env.fixed) {
         if (env.function)
             throw Error(ErrorCode::Runtime, "a function cannot control a transaction");
@@ -475,6 +482,104 @@ void insertRows(ScriptEnv& env, const std::string& head, const Result& rows)
 }
 
 void runFrame(ScriptEnv& env, Batch& b, std::vector<Value>& vars, ScriptReturn& ret, ScriptFrame& frame);
+void runScript(ScriptEnv& env, Batch& b, std::vector<Value>& vars, ScriptReturn& ret);
+
+/// Runs the Transact-SQL triggers of the tables that the statement changed. The rows are in the temporary tables
+/// inserted#name and deleted#name of each trigger.
+void fireScriptTriggers(DatabaseImpl& db, TxnImpl& t)
+{
+    ConnectionState::Tsql& ts = db.conn.tsql;
+    std::vector<ConnectionState::Tsql::Changed> all = std::move(ts.changed);
+    ts.changed.clear();
+    // The body runs in the transaction of the statement, as the body of a function does.
+    ScriptEnv env;
+    env.dbp = std::shared_ptr<DatabaseImpl>(std::shared_ptr<DatabaseImpl>(), &db);
+    env.fixed = &t;
+    env.depth = ts.nestLevel;
+    const std::int64_t rowCount = ts.rowCount;
+    for (const auto& ch : all) {
+        const std::string key = toLower(ch.trigger);
+        // A trigger does not start again while it runs.
+        if (std::find(ts.triggers.begin(), ts.triggers.end(), key) != ts.triggers.end())
+            continue;
+        if (ch.store >= t.session.stores.size() || !t.session.stores[ch.store].catalog)
+            continue;
+        const Trigger* tr = t.session.catalog(ch.store).findTrigger(ch.trigger);
+        const Table* table = tr ? t.session.catalog(ch.store).findTable(tr->table) : nullptr;
+        if (!tr || !tr->script || !table || table->columns.size() != ch.width)
+            continue;
+        std::shared_ptr<CompiledRoutine>& slot = db.routines["trigger " + key];
+        if (!slot || slot->id != tr->id) {
+            auto c = std::make_shared<CompiledRoutine>();
+            c->id = tr->id;
+            c->name = tr->name;
+            c->def.body.trigger = key;
+            c->body = tr->sql.substr(tr->bodyBegin);
+            slot = c;
+        }
+        const std::shared_ptr<CompiledRoutine> compiled = slot;
+        std::string columns, marks;
+        for (const Column& col : table->columns) {
+            columns += (columns.empty() ? "[" : ", [") + col.name + "] " + col.declType;
+            marks += marks.empty() ? "?" : ", ?";
+        }
+        const std::string inserted = "temp.[inserted#" + key + "]", deleted = "temp.[deleted#" + key + "]";
+        std::string& made = db.triggerTables[key];
+        if (made != columns) {
+            runHidden(env, "DROP TABLE IF EXISTS " + inserted + "; DROP TABLE IF EXISTS " + deleted);
+            made = columns;
+        }
+        runHidden(env, "CREATE TABLE IF NOT EXISTS " + inserted + " (" + columns + "); DELETE FROM " + inserted +
+                           "; CREATE TABLE IF NOT EXISTS " + deleted + " (" + columns + "); DELETE FROM " + deleted);
+        const auto fill = [&](const std::string& target, const std::vector<Value>& values) {
+            if (values.empty())
+                return;
+            const auto batch = db.cache.get("INSERT INTO " + target + " VALUES (" + marks + ")");
+            std::vector<Value> vars(batch->parameters);
+            for (std::size_t at = 0; at + ch.width <= values.size(); at += ch.width) {
+                for (std::size_t i = 0; i < ch.width && i < vars.size(); ++i)
+                    vars[i] = values[at + i];
+                scriptStatement(env, *batch, 0, vars, false);
+            }
+        };
+        fill(inserted, ch.inserted);
+        fill(deleted, ch.deleted);
+        ts.triggers.push_back(key);
+        ts.updated.emplace_back();
+        struct Done
+        {
+            ConnectionState::Tsql& ts;
+            ~Done()
+            {
+                ts.triggers.pop_back();
+                ts.updated.pop_back();
+            }
+        } done{ts};
+        for (std::size_t i = 0; i < table->columns.size(); ++i)
+            if (ch.allColumns || std::find(ch.columns.begin(), ch.columns.end(), int(i)) != ch.columns.end())
+                ts.updated.back().push_back(toLower(table->columns[i].name));
+        BodyLease lease(compiled, db.options.arenaBlock);
+        std::vector<Value> local(lease.body->parameters);
+        ScriptReturn ret;
+        const Nested nested(env, ts);
+        ts.rowCount = rowCount;
+        const auto raised = [&] {
+            // An error that RAISERROR left for the end of the batch ends the trigger and its statement.
+            if (!ts.pendingSet || ts.tryDepth > 0)
+                return;
+            ts.pendingSet = false;
+            scriptThrow(ts, std::move(ts.pending));
+        };
+        try {
+            runScript(env, *lease.body, local, ret);
+        } catch (const Error&) {
+            raised();
+            throw;
+        }
+        raised();
+    }
+    ts.rowCount = rowCount;
+}
 
 void runScript(ScriptEnv& env, Batch& b, std::vector<Value>& vars, ScriptReturn& ret)
 {
@@ -520,8 +625,15 @@ void runFrame(ScriptEnv& env, Batch& b, std::vector<Value>& vars, ScriptReturn& 
         std::size_t base;
         ~Handling() { ts.handling.resize(base); }
     } handling{ts, ts.handling.size()};
+    struct Tries
+    {
+        ConnectionState::Tsql& ts;
+        int base;
+        ~Tries() { ts.tryDepth = base; }
+    } outerTries{ts, ts.tryDepth};
     const std::size_t n = b.meta.size();
     for (std::size_t pc = 0; pc < n;) {
+        ts.tryDepth = outerTries.base + int(tries.size());
         const ScriptStep* step = b.steps[pc].get();
         std::size_t next = pc + 1;
         try {
@@ -594,8 +706,17 @@ void runFrame(ScriptEnv& env, Batch& b, std::vector<Value>& vars, ScriptReturn& 
                     info.severity = columns > 1 && !row->at(1).isNull() ? int(row->at(1).toInteger()) : 16;
                     info.state = columns > 2 && !row->at(2).isNull() ? int(row->at(2).toInteger()) : 1;
                     info.number = 50000;
-                    if (info.severity > 10)
-                        scriptThrow(ts, std::move(info));
+                    if (info.severity > 10) {
+                        if (ts.tryDepth > 0)
+                            scriptThrow(ts, std::move(info));
+                        // With no TRY block, the batch goes on. The error goes out when the batch ends.
+                        ts.lastError = info.number;
+                        if (!ts.pendingSet) {
+                            ts.pending = std::move(info);
+                            ts.pendingSet = true;
+                        }
+                        break;
+                    }
                     if (ts.onMessage)
                         ts.onMessage(info.message);
                     break;
@@ -747,9 +868,23 @@ Result execScript(const std::shared_ptr<DatabaseImpl>& dbp, TxnImpl* fixed, Batc
     std::vector<Value> vars(params);
     vars.resize(b.parameters);
     ScriptReturn ret;
-    runScript(env, b, vars, ret);
+    ConnectionState::Tsql& ts = dbp->conn.tsql;
+    ts.pendingSet = false;
+    const auto raised = [&] {
+        if (!ts.pendingSet)
+            return;
+        ts.pendingSet = false;
+        scriptThrow(ts, std::move(ts.pending));
+    };
+    try {
+        runScript(env, b, vars, ret);
+    } catch (const Error&) {
+        raised();
+        throw;
+    }
     if (env.implicit.t)
         commit(*env.implicit.t);
+    raised();
     Result out = env.anyRows ? std::move(env.rows) : std::move(env.written);
     if (consumer && !out.columns().empty()) {
         Result scratch;

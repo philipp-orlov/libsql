@@ -132,6 +132,10 @@ struct Trigger
     TriggerEvent event = TriggerEvent::Insert;
     std::vector<std::string> updateOf;
     std::uint64_t id = 0;
+    /// The Transact-SQL form: the writer keeps the changed rows, and the body runs as a batch after the statement.
+    bool script = false;
+    std::uint8_t events = 0;      ///< a bit for each TriggerEvent
+    std::uint32_t bodyBegin = 0;  ///< where the batch starts in `sql`
 };
 
 /// A stored procedure or a function (Transact-SQL): its CREATE text.

@@ -38,6 +38,7 @@ struct BodyKind
     bool inlineTable = false;                ///< RETURNS TABLE AS RETURN (select): the body gives the rows
     std::string returnTable;                 ///< RETURNS @name TABLE (...): the name, in lower case
     std::vector<std::string> returnColumns;  ///< the columns of that table
+    std::string trigger;                     ///< the body of a trigger: its name, in lower case
 };
 
 /// The head of a CREATE PROCEDURE or CREATE FUNCTION text, and where its body is.

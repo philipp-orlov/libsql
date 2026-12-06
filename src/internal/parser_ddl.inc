@@ -14,6 +14,14 @@
             return createTrigger(temp);
         if (temp)
             fail();
+        if (kMssql && cur().isKeyword("OR") && peek().isKeyword("ALTER") && peek(2).isKeyword("TRIGGER")) {
+            at_ += 3;
+            CreateTriggerStmt s = createTrigger(false);
+            if (!s.script)
+                fail();
+            s.orAlter = true;
+            return s;
+        }
         if (cur().isKeyword("VIRTUAL")) {
             ++at_;
             expectKeyword("TABLE");
@@ -394,6 +402,8 @@
         s.temp = temp;
         s.ifNotExists = acceptIfNotExists();
         qualifiedName(s.schema, s.name, &s.nameBegin);
+        if (kMssql && cur().isKeyword("ON"))
+            return scriptTrigger(std::move(s));
         if (acceptKeyword("BEFORE")) {
             s.time = TriggerTime::Before;
         } else if (acceptKeyword("AFTER")) {

@@ -384,6 +384,10 @@
             item.alias = name();
         else if (atAlias())
             item.alias = alias();
+        else if (kMssql && !body_.trigger.empty() && item.kind == FromItem::Kind::Table && item.schema == "temp" &&
+                 item.name.size() > body_.trigger.size() && item.name.compare(item.name.size() - body_.trigger.size() - 1,
+                                                                             std::string::npos, "#" + body_.trigger) == 0)
+            item.alias = item.name.substr(0, item.name.size() - body_.trigger.size() - 1);
         if (kMssql && item.kind == FromItem::Kind::Subquery && !item.alias.empty() && cur().isPunct("("))
             derivedColumns(item);
         if (kMssql && cur().isKeyword("WITH") && peek().isPunct("(")) {

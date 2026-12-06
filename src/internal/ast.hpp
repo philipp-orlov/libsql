@@ -523,6 +523,12 @@ struct CreateTriggerStmt
     std::vector<std::string> updateOf;
     ExprPtr when;
     std::vector<std::unique_ptr<StatementNode>> body;
+    /// The Transact-SQL form (ON table AFTER events AS batch): the body is a batch that runs after the statement.
+    bool script = false;
+    std::uint8_t events = 0;      ///< a bit for each TriggerEvent
+    std::uint32_t bodyBegin = 0;  ///< where the batch starts in the text
+    bool orAlter = false;         ///< CREATE OR ALTER
+    bool mustExist = false;       ///< ALTER
 };
 
 struct DropStmt

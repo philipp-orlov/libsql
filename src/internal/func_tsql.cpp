@@ -622,6 +622,17 @@ void fnXactState(FuncContext& ctx, int, Args, Value& out)
 {
     out.setInteger(ctx.conn && ctx.conn->tsql.tranCount > 0 ? 1 : 0);
 }
+/// UPDATE(column) in a trigger.
+void fnUpdated(FuncContext& ctx, int, Args argv, Value& out)
+{
+    bool hit = false;
+    if (ctx.conn && !ctx.conn->tsql.updated.empty() && argv[0]->type() == Type::Text) {
+        const std::string_view name = argv[0]->text();
+        for (const std::string& column : ctx.conn->tsql.updated.back())
+            hit = hit || column == name;
+    }
+    out.setInteger(hit ? 1 : 0);
+}
 void fnNestlevel(FuncContext& ctx, int, Args, Value& out)
 {
     out.setInteger(ctx.conn ? ctx.conn->tsql.nestLevel : 0);
@@ -1207,6 +1218,7 @@ void registerTsqlFunctions(FunctionRegistry& r)
     add(r, "@@trancount", 0, 0, fnTrancount, 0);
     add(r, "xact_state", 0, 0, fnXactState, 0);
     add(r, "@@nestlevel", 0, 0, fnNestlevel, 0);
+    add(r, "tsql_updated", 1, 1, fnUpdated, 0);
     add(r, "@@error", 0, 0, fnLastError, 0);
     add(r, "@@identity", 0, 0, fnIdentity, 0);
     add(r, "scope_identity", 0, 0, fnIdentity, 0);

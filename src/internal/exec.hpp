@@ -819,12 +819,30 @@ struct ConnectionState
         /// The error that THROW or RAISERROR is raising: the C++ exception carries only its message.
         TsqlError thrown;
         bool thrownSet = false;
+        /// The first error of a RAISERROR outside TRY: the batch goes on, and the error goes out at its end.
+        TsqlError pending;
+        bool pendingSet = false;
+        int tryDepth = 0;  ///< the TRY blocks that run now
         /// PRINT, and RAISERROR below severity 11.
         std::function<void(std::string_view)> onMessage;
         /// The session of the statement that runs now, and its transaction (a TxnImpl).
         Session* session = nullptr;
         void* txn = nullptr;
         void* owner = nullptr;  ///< the DatabaseImpl
+        /// The rows that the statement that runs now changed in a table with a Transact-SQL trigger.
+        struct Changed
+        {
+            std::string trigger;
+            std::size_t store = 0;
+            std::size_t width = 0;  ///< the columns of the table
+            std::vector<Value> inserted, deleted;
+            std::vector<int> columns;  ///< the columns that the statement set
+            bool allColumns = false;
+        };
+        /// UPDATE(column) in the triggers that run now: the names of the columns that the statement set.
+        std::vector<std::vector<std::string>> updated;
+        std::vector<Changed> changed;
+        std::vector<std::string> triggers;  ///< the Transact-SQL triggers that run now, in lower case
         /// Finds a function of the database for the planner, as a function of this connection.
         const FunctionDef* (*findFunction)(Session&, std::string_view name, int argc) = nullptr;
         /// The same for a table-valued function in FROM.
