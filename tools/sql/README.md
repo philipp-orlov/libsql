@@ -29,16 +29,17 @@ The top bar shows which database the page edits and whether it is read-write or 
 | Option | Meaning |
 | --- | --- |
 | `--listen PORT` | Serve the front end on PORT, after any `-c` or `-f`. The tool then waits for Ctrl-C. |
+| `--tds PORT` | A `mssql` build: serve the database to the clients of SQL Server (TDS) on PORT, after any `-c` or `-f`. The tool then waits for Ctrl-C. See [SQL Server clients](#sql-server-clients). |
 | `--host ADDR` | Address to bind to. The default is `127.0.0.1`. |
 | `--public DIR` | Serve `index.html` and the other files of DIR instead of the page built into the binary. |
 | `--readonly` | Open the database read-only. The front end turns editing off. |
 | `--import FILE` | Load the SQLite 3 database FILE into the database, before any `-c` or `-f`. See [SQLite files](#sqlite-files). |
 | `--export FILE` | Write the database as the SQLite 3 database FILE, after any `-c` or `-f`. FILE must not exist. |
-| `--token T` | With `--listen`: the database needs T. With a `ws://` URL: the token to present. |
+| `--token T` | With `--listen`: the database needs T. With `--tds`: the password of a login. With a `ws://` URL: the token to present. |
 | `--auth VALUE` | With a `ws://` URL: sent as the `Authorization` header, e.g. `"Bearer abc"`. |
 | `--reports DIR` | With `--listen`: keep report definitions (one JSON file each) in DIR. The default is `<database file>.reports`. |
 | `--ws-path P` | With `--listen`: where the WebSocket route is served. The default is `/api/v1/ws/sql`, which is where the page looks, so move it only for other clients. |
-| `--tls-cert F`, `--tls-key F` | With `--listen`: serve https and wss on PORT with this certificate and key (PEM). Needs OpenSSL at build time. |
+| `--tls-cert F`, `--tls-key F` | With `--listen`: serve https and wss on PORT with this certificate and key (PEM). With `--tds`: encrypt the TDS connections. Needs OpenSSL at build time. |
 | `--ca FILE` | With a `wss://` URL: trust the certificates in FILE instead of the system's. |
 | `--insecure` | With a `wss://` URL: accept any certificate. For tests only. |
 
@@ -141,6 +142,22 @@ stopped. A session that asks to be read-only (or `--readonly`) gets a reader of 
 server wants one the page shows a field for it and keeps the token in the tab's `sessionStorage`. Without
 `--token` anyone who can reach the address can change the data, so keep the default loopback address unless the
 network is trusted. On loopback only this page's own origin may open the socket.
+
+## SQL Server clients
+
+A build for the Transact-SQL dialect (`-DSQL_DIALECT=mssql`) serves the database over TDS, the protocol of SQL
+Server. Microsoft.Data.SqlClient and python-tds connect to it (the clients that were tested). Each connection has its own session:
+its own transactions, temporary tables and variables.
+
+```
+sql app.sqldb --tds 1433                                   # Encrypt=false in the client
+sql app.sqldb --tds 1433 --token s3cret                    # the password of every login
+sql app.sqldb --tds 1433 --tls-cert cert.pem --tls-key key.pem   # Encrypt=true and Encrypt=Strict
+sql app.sqldb --tds 1433 --listen 8080                     # and the web interface
+```
+
+[The Transact-SQL dialect](../../docs/mssql.md#the-tds-server) tells what the server reads and the types that the
+columns get.
 
 ## Pending changes
 

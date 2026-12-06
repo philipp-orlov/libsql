@@ -201,6 +201,72 @@ END
 - `sys.triggers` and `sys.objects` list the triggers.
 - The SQLite form (`CREATE TRIGGER name AFTER INSERT ON table BEGIN ... END`, for each row) stays.
 
+## The TDS server
+
+The `sql` tool of a `mssql` build serves a database over TDS, the protocol of SQL Server. Programs that use a
+client of SQL Server connect to it. Microsoft.Data.SqlClient and python-tds are tested; ODBC, JDBC and sqlcmd use
+the same protocol, but nobody has tried them yet. The C++ class is
+`sql::tds::Server` (`include/sql/tds/server.hpp`) in the library `sql_tds`. CMake builds it only for
+`SQL_DIALECT=mssql`.
+
+WARNING: Without `--token` the server accepts every login, and anyone who can reach the address can change the
+data. Keep the default address 127.0.0.1, or set `--token`.
+
+1. Start the server: `sql app.sqldb --tds 1433`.
+2. Connect a client: `Server=127.0.0.1,1433;User Id=sa;Password=x;Encrypt=false`.
+3. To require a password, add `--token T`. A login must then give T as its password. The user name has no effect.
+4. To encrypt the connections, add `--tls-cert cert.pem --tls-key key.pem`. Clients can then use
+   `Encrypt=true` (the default of Microsoft.Data.SqlClient) and `Encrypt=Strict`.
+5. To refuse all writes, add `--readonly`.
+6. To serve the web interface too, add `--listen PORT`. The two servers share the database.
+7. To stop the server, push Ctrl-C.
+
+| Part of TDS | What the server does |
+|---|---|
+| Versions | TDS 7.2, 7.3 and 7.4. TDS 8.0 (`Encrypt=Strict`) when it has a certificate. |
+| Encryption | Without a certificate: none. The client must allow that (`Encrypt=false`). With a certificate: all of the connection (`Encrypt=true`), TLS before TDS (`Encrypt=Strict`), or only the login (`Encrypt=false`). TDS 7 uses TLS 1.2. |
+| Login | SQL logins. The server refuses Windows authentication (SSPI) and Microsoft Entra ID. |
+| SQL batch | All result sets of the batch, the row counts, `PRINT` and the errors. A batch that only has `USE` or `SET` options gives no result and no error. |
+| RPC | `sp_executesql`, `sp_prepare`, `sp_prepexec`, `sp_execute`, `sp_unprepare`, and stored procedures by name. `OUTPUT` parameters and the return status. |
+| Transactions | `BEGIN TRANSACTION` in a batch, and the transaction requests of a client (`SqlTransaction`, python-tds with `autocommit=False`). The server tells the client when a transaction begins and ends. |
+| Attention | Stops the request that runs (`SqlCommand.Cancel`). |
+| Sessions | Each connection has its own handle (`Database::openHandle`): its transactions, `#` tables and variables. A connection pool that resets a connection gets a new handle. |
+| Not read | MARS, bulk load (`SqlBulkCopy`), server cursors (`sp_cursoropen` and the like), table-valued parameters, `sql_variant` and CLR types as parameters, Always Encrypted, distributed transactions. |
+
+The engine gives values, not types. For each column of a result set, the server picks the type that holds all of
+its values:
+
+| Values of the column | Type on the wire |
+|---|---|
+| Integers that fit in 32 bits | `INT` |
+| Other integers | `BIGINT` |
+| Numbers with a fraction, or numbers of the two kinds | `FLOAT` |
+| Texts, or values of more than one storage class | `NVARCHAR(4000)`; `NVARCHAR(MAX)` when a value is longer |
+| Blobs | `VARBINARY(8000)`; `VARBINARY(MAX)` when a value is longer |
+| Only `NULL` | `INT` |
+
+Thus a `DECIMAL` column arrives as `FLOAT`, a `DATETIME` column as text, and a `BIT` column as `INT`. An
+`OUTPUT` parameter arrives in the type that the client gave it when that type is `INT`, `BIGINT`, `SMALLINT`,
+`TINYINT`, `BIT`, `FLOAT`, `REAL`, `DECIMAL`, `MONEY`, a text type or `VARBINARY`. Other types arrive in the type of
+the value.
+
+A parameter becomes a value of the engine:
+
+- Integer types and `BIT`: an integer. `DECIMAL` with no scale: an integer when it fits in 64 bits.
+- `FLOAT`, `REAL`, `DECIMAL`, `MONEY`: a floating-point number.
+- `NVARCHAR`, `NCHAR`, `NTEXT`, `XML`: text. `VARCHAR`, `CHAR` and `TEXT` are read as Windows-1252.
+- `VARBINARY`, `BINARY`, `IMAGE`: a blob.
+- `DATE`: the text `YYYY-MM-DD`. `DATETIME`, `SMALLDATETIME` and `DATETIME2`: the text
+  `YYYY-MM-DD HH:MM:SS.fff`, which is the form of the engine. Fractions below a millisecond are lost. `TIME`: the
+  text `HH:MM:SS`, with `.fff` when there are milliseconds. `DATETIMEOFFSET`: the local text with `+hh:mm` at the end.
+- `UNIQUEIDENTIFIER`: the text in upper case.
+
+An error has the number of the table in "Differences from SQL Server". `THROW` and `RAISERROR` arrive with the
+number 50000.
+
+The test `tds` (`tests/test_tds.cpp`) runs a TDS client of its own. Microsoft.Data.SqlClient 8.0 on .NET 10 (with
+the four kinds of encryption) and python-tds 1.17 were run against the server by hand.
+
 ## Differences from SQL Server
 
 | Subject | libsql |
@@ -237,7 +303,8 @@ In the order of the plan:
 4. `PIVOT`, `TOP ... PERCENT`, `WITH TIES`, `FOR XML`, `FOR JSON`, sequences (`NEXT VALUE FOR`).
 5. `INSTEAD OF` triggers, cursor variables, `sp_help` and the other system procedures.
 6. Exact `DECIMAL` arithmetic, and `DATETIMEOFFSET` with its zone.
-7. The TDS protocol, for the client programs of SQL Server.
+7. In the TDS server: bulk load, server cursors, table-valued parameters, and the types of the declared columns
+   in the column data of a result set.
 8. The `sql` tool: its demo database is a file of the SQLite dialect.
 
 ## How it works

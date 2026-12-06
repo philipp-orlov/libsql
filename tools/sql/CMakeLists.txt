@@ -24,6 +24,11 @@ endif()
 add_executable(sql_cli src/sql_tool.cpp)
 target_link_libraries(sql_cli PRIVATE sql sqlitefile)
 set_target_properties(sql_cli PROPERTIES OUTPUT_NAME sql)
+# --tds: the TDS server of a build for the Transact-SQL dialect.
+if(TARGET sql_tds)
+    target_link_libraries(sql_cli PRIVATE sql_tds)
+    target_compile_definitions(sql_cli PRIVATE SQL_TOOL_TDS=1)
+endif()
 install(TARGETS sql_cli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # --import and --export against the real SQLite: the oracle of the conformance harness (added after this directory).

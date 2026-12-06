@@ -36,10 +36,24 @@
 #ifdef SQL_TOOL_WEB
 #include "web_server.hpp"
 #endif
+#ifdef SQL_TOOL_TDS
+#include <memory>
+#include <thread>
+
+#include "sql/tds/server.hpp"
+#endif
 
 namespace {
 
 using namespace sql;
+
+#ifdef SQL_TOOL_TDS
+#define SQL_TDS_USAGE \
+    "  --tds PORT    serve the database to SQL Server clients (TDS) on PORT, after any -c or -f; --host,\n" \
+    "                --token (the password of a login) and --readonly apply\n"
+#else
+#define SQL_TDS_USAGE ""
+#endif
 
 constexpr const char* kUsage =
     "sql -- libsql command line\n"
@@ -59,6 +73,7 @@ constexpr const char* kUsage =
     "  --import FILE load the SQLite 3 database FILE into the database, before any -c or -f\n"
     "  --export FILE write the database as the SQLite 3 database FILE, after any -c or -f; FILE must not exist\n"
     "  --listen PORT serve a web interface on PORT, after any -c or -f\n"
+    SQL_TDS_USAGE
     "  --host ADDR   with --listen, bind to ADDR (default 127.0.0.1; use --token when it is not loopback)\n"
     "  --public DIR  with --listen, serve the files of DIR instead of the built-in page\n"
     "  --token T     with --listen, the WebSocket route (/api/v1/ws/sql) needs T; with a ws:// URL, the\n"
@@ -446,13 +461,16 @@ int prompt(Database& db, Settings& settings)
     return kOk;
 }
 
-#ifdef SQL_TOOL_WEB
+#if defined(SQL_TOOL_WEB) || defined(SQL_TOOL_TDS)
 volatile std::sig_atomic_t stopRequested = 0;
 
 void requestStop(int)
 {
     stopRequested = 1;
 }
+#endif
+
+#ifdef SQL_TOOL_WEB
 
 int serve(Database& db, sqlweb::WebOptions options)
 {
@@ -488,6 +506,7 @@ int main(int argc, char** argv)
     bool readOnly = false;
     bool modeGiven = false;
     int listenPort = 0;
+    int tdsPort = 0;
     std::string host = "127.0.0.1";
     std::string publicDir;
     std::string token, authorization, socketPath = "/api/v1/ws/sql", unixSocket, reportsDir;
@@ -550,6 +569,13 @@ int main(int argc, char** argv)
                 std::fprintf(stderr, "sql: --listen wants a port from 1 to 65535\n");
                 return kUsageError;
             }
+        } else if (arg == "--tds") {
+            const std::string_view text = value("--tds");
+            const auto parsed = std::from_chars(text.data(), text.data() + text.size(), tdsPort);
+            if (parsed.ec != std::errc() || parsed.ptr != text.data() + text.size() || tdsPort < 1 || tdsPort > 65535) {
+                std::fprintf(stderr, "sql: --tds wants a port from 1 to 65535\n");
+                return kUsageError;
+            }
         } else if (arg == "--host") {
             host = value("--host");
         } else if (arg == "--public") {
@@ -607,6 +633,12 @@ int main(int argc, char** argv)
         return kUsageError;
     }
 #endif
+#ifndef SQL_TOOL_TDS
+    if (tdsPort != 0) {
+        std::fprintf(stderr, "sql: this build has no TDS server (it needs SQL_DIALECT=mssql)\n");
+        return kUsageError;
+    }
+#endif
     // Piped batches default to something a script can parse.
     if (!modeGiven && !batches.empty())
         settings.mode = Mode::List;
@@ -620,6 +652,10 @@ int main(int argc, char** argv)
         std::fprintf(stderr, "sql: --listen serves a database file; %s is a remote database\n", path.c_str());
         return kUsageError;
     }
+    if (remote && tdsPort != 0) {
+        std::fprintf(stderr, "sql: --tds serves a database file; %s is a remote database\n", path.c_str());
+        return kUsageError;
+    }
     if (remote && !(importFile.empty() && exportFile.empty())) {
         std::fprintf(stderr, "sql: --import and --export need a database file; %s is a remote database\n", path.c_str());
         return kUsageError;
@@ -631,7 +667,7 @@ int main(int argc, char** argv)
             options.readOnly(readOnly).token(token).authorization(authorization).caFile(caFile).insecureSkipVerify(insecure);
             db = Database::connect(path, options);
         } else {
-            db = Database::configure().readOnly(readOnly).createIfMissing(!readOnly).allowAttach(listenPort == 0).open(path);
+            db = Database::configure().readOnly(readOnly).createIfMissing(!readOnly).allowAttach(listenPort == 0 && tdsPort == 0).open(path);
         }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "sql: %s\n", e.what());
@@ -647,6 +683,39 @@ int main(int argc, char** argv)
     }
     if (!convert(db, exportFile, false))
         return kStatementError;
+#ifdef SQL_TOOL_TDS
+    std::unique_ptr<tds::Server> tdsServer;
+    if (tdsPort != 0) {
+        tds::ServerOptions options;
+        options.host = host;
+        options.port = static_cast<std::uint16_t>(tdsPort);
+        options.readOnly = readOnly;
+        options.password = token;
+        options.tlsCertificate = tlsCertificate;
+        options.tlsKey = tlsKey;
+        try {
+            tdsServer = std::make_unique<tds::Server>(db, options);
+            tdsServer->start();
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "sql: --tds: %s\n", e.what());
+            return kStatementError;
+        }
+        std::signal(SIGINT, requestStop);
+        std::signal(SIGTERM, requestStop);
+        // Said once the socket is bound: scripts wait for this line before they connect.
+        std::printf("sql: serving %s over TDS on %s:%u (Ctrl-C to stop)\n", db.path().string().c_str(), host.c_str(),
+                    unsigned(tdsServer->port()));
+        if (token.empty() && host != "127.0.0.1" && host != "localhost" && host != "::1")
+            std::printf("sql: warning: no --token is set; anyone who can reach this address can change the data\n");
+        std::fflush(stdout);
+        if (listenPort == 0) {
+            while (stopRequested == 0)
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            tdsServer->stop();
+            return status;
+        }
+    }
+#endif
 #ifdef SQL_TOOL_WEB
     if (listenPort != 0) {
         sqlweb::WebOptions options;

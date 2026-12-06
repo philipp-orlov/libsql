@@ -284,6 +284,29 @@ set_target_properties(sql PROPERTIES
     OUTPUT_NAME sql
 )
 
+# The TDS server (include/sql/tds/server.hpp): SQL Server's clients reach a database of the Transact-SQL dialect.
+# Its connections run on libnet's loop and its requests on libsched's pool.
+if(SQL_DIALECT STREQUAL "mssql")
+    if(NOT TARGET core::net)
+        message(FATAL_ERROR "the TDS server needs libnet of libcore (core::net)")
+    endif()
+    add_library(sql_tds STATIC src/tds/protocol.cpp src/tds/server.cpp)
+    add_library(sql::tds ALIAS sql_tds)
+    target_include_directories(sql_tds PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(sql_tds PUBLIC sql PRIVATE core::net core::sched core::base)
+    # Encryption with libhttp's TLS context, on OpenSSL.
+    if(TARGET http AND HTTP_WITH_SSL AND NOT HTTP_TLS_SCHANNEL)
+        target_link_libraries(sql_tds PRIVATE http)
+        target_compile_definitions(sql_tds PRIVATE SQL_TDS_TLS=1)
+    endif()
+    if(MSVC)
+        target_compile_options(sql_tds PRIVATE /W4 /permissive- /Zc:__cplusplus)
+        target_compile_definitions(sql_tds PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    else()
+        target_compile_options(sql_tds PRIVATE -Wall -Wextra -Wpedantic -Wshadow)
+    endif()
+endif()
+
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
