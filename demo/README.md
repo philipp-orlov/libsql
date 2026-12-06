@@ -7,6 +7,14 @@ reports on it for the `sql` tool's [reporting module](../docs/reports.md). Every
 sql demo/sales_demo.sqldb --listen 8080
 ```
 
+A `sql` tool built for the Transact-SQL dialect (`-DSQL_DIALECT=mssql`) opens `sales_demo_mssql.sqldb`: the same data,
+with Transact-SQL types (`INT`, `NVARCHAR`, `DECIMAL(18,2)`, `DATE`) and a view written in Transact-SQL. The reports
+give the same results on it. Give it the reports of `sales_demo.sqldb`:
+
+```
+sql demo/sales_demo_mssql.sqldb --listen 8080 --reports demo/sales_demo.sqldb.reports --tds 1433
+```
+
 Open <http://127.0.0.1:8080/> and choose the **Reports** tab (or <http://127.0.0.1:8080/reports> for the customer view). The reports are in
 `sales_demo.sqldb.reports/`, where the tool looks for them by default; **Report Designer** edits them. (The tool locks the database file: work
 on a copy if you want to keep the original untouched.)
@@ -44,10 +52,11 @@ The database file is about 1 MB.
 
 ## Rebuilding
 
-`generate.py` writes `sales_demo.sql` (always the same data: the seed is fixed; the pictures come from `assets.py`, which also makes the PNG banner without libraries), `build.sh` builds the database from it, and `make_reports.py`
+`generate.py` writes `sales_demo.sql`, and with `--dialect mssql` writes `sales_demo_mssql.sql` (always the same data: the seed is fixed; the pictures come from `assets.py`, which also makes the PNG banner without libraries), `build.sh` builds the database from it, and `make_reports.py`
 writes the report definitions, which are plain JSON you can also edit by hand or in the designer.
 
 ```
-./build.sh path/to/sql      # generate.py, then sql sales_demo.sqldb -f sales_demo.sql
+./build.sh path/to/sql [path/to/mssql/sql]   # generate.py, then sql sales_demo.sqldb -f sales_demo.sql
+                                            # with a mssql build of the tool, also sales_demo_mssql.sqldb
 python3 make_reports.py
 ```

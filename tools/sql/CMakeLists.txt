@@ -117,16 +117,19 @@ if(SQL_TOOL_WEB)
                 add_test(NAME web_ui_reports COMMAND ${SQL_NODE} scripts/reports-e2e.mjs $<TARGET_FILE:sql_cli> ${SQL_CHROME}
                          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/ui)
                 set_tests_properties(web_ui_reports PROPERTIES TIMEOUT 180)
-                # The demo database is a file of the SQLite dialect.
-                if(SQL_DIALECT STREQUAL "sqlite")
+                # The demo database of the build's dialect: sales_demo, or sales_demo_mssql (the same data in Transact-SQL).
+                if(SQL_DIALECT STREQUAL "mssql")
+                    set(SQL_DEMO_DATABASE sales_demo_mssql)
+                else()
+                    set(SQL_DEMO_DATABASE sales_demo)
+                endif()
                 add_test(NAME web_ui_demo COMMAND ${SQL_NODE} scripts/demo-e2e.mjs $<TARGET_FILE:sql_cli> ${SQL_CHROME}
-                         ${CMAKE_CURRENT_SOURCE_DIR}/../../demo WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/ui)
+                         ${CMAKE_CURRENT_SOURCE_DIR}/../../demo ${SQL_DEMO_DATABASE} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/ui)
                 set_tests_properties(web_ui_demo PROPERTIES TIMEOUT 180)
                 # The mouse on the charts and tables, and the designer's click, drag and undo.
                 add_test(NAME web_ui_interactive COMMAND ${SQL_NODE} scripts/interactive-e2e.mjs $<TARGET_FILE:sql_cli> ${SQL_CHROME}
-                         ${CMAKE_CURRENT_SOURCE_DIR}/../../demo WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/ui)
+                         ${CMAKE_CURRENT_SOURCE_DIR}/../../demo ${SQL_DEMO_DATABASE} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/ui)
                 set_tests_properties(web_ui_interactive PROPERTIES TIMEOUT 240)
-                endif()
             endif()
             # The TypeScript generated from remote.bufs and the vendored librpc runtime match their sources.
             add_test(NAME ui_wire_up_to_date COMMAND ${SQL_NODE} scripts/vendor-librpc.mjs $<TARGET_FILE:rpcc> --check

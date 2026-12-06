@@ -2,7 +2,9 @@
 // follows the pointer over a bar, the highlight of a category in every chart, a click that selects it, the legend that
 // switches a series off, a table sorted by a click on its heading and a group folded by a click on its heading; in the
 // designer, a click on an item of the preview that opens it, a field dragged onto a shelf, and undo.
-//   node scripts/interactive-e2e.mjs path/to/sql path/to/chrome path/to/demo
+//   node scripts/interactive-e2e.mjs path/to/sql path/to/chrome path/to/demo [database]
+// database: the demo database's name, sales_demo (default) or sales_demo_mssql (a build with SQL_DIALECT=mssql); the
+// reports are those of sales_demo either way.
 import { spawn } from 'node:child_process';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -10,16 +12,16 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
-const [binary, chrome, demo] = process.argv.slice(2);
+const [binary, chrome, demo, database = 'sales_demo'] = process.argv.slice(2);
 assert(binary && chrome && demo, 'usage: node scripts/interactive-e2e.mjs path/to/sql path/to/chrome path/to/demo');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const freePort = () => new Promise(res => { const p = net.createServer().listen(0, '127.0.0.1', () => { const { port } = p.address(); p.close(() => res(port)); }); });
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sql-interactive-'));
-fs.copyFileSync(path.join(demo, 'sales_demo.sqldb'), path.join(dir, 'sales_demo.sqldb'));
-fs.cpSync(path.join(demo, 'sales_demo.sqldb.reports'), path.join(dir, 'sales_demo.sqldb.reports'), { recursive: true });
+fs.copyFileSync(path.join(demo, `${database}.sqldb`), path.join(dir, `${database}.sqldb`));
+fs.cpSync(path.join(demo, 'sales_demo.sqldb.reports'), path.join(dir, `${database}.sqldb.reports`), { recursive: true });
 const port = await freePort();
-const server = spawn(binary, [path.join(dir, 'sales_demo.sqldb'), '--listen', String(port)], { stdio: ['ignore', 'pipe', 'inherit'] });
+const server = spawn(binary, [path.join(dir, `${database}.sqldb`), '--listen', String(port)], { stdio: ['ignore', 'pipe', 'inherit'] });
 await new Promise((resolve, reject) => { server.stdout.once('data', resolve); server.on('exit', c => reject(new Error(`the server exited with ${c}`))); });
 const debugPort = await freePort();
 const browser = spawn(chrome, [`--remote-debugging-port=${debugPort}`, '--headless=new', '--no-sandbox', '--disable-gpu', `--user-data-dir=${dir}/profile`, '--window-size=1500,1050', 'about:blank'], { stdio: 'ignore' });
