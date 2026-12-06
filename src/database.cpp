@@ -167,6 +167,9 @@ struct Batch
     bool anyControl = false;
     bool anyConnection = false;
     bool needsWrite = false;
+    /// needsWrite, or the batch runs a text (EXEC (text), sp_executesql): its transaction starts as a writer.
+    bool mayWrite = false;
+    bool calls = false;  ///< the batch calls a procedure (EXEC name)
     std::size_t parameters = 0;
     // Transact-SQL (see tsql_script.inc).
     std::vector<std::unique_ptr<ScriptStep>> steps;         ///< by statement; null for a plain statement
@@ -217,6 +220,9 @@ struct Batch
             needsWrite = needsWrite || m.mutating || m.writesPragma;
             if (kScripts) {
                 script = script || node.step || m.control;
+                mayWrite = mayWrite || m.mutating || m.writesPragma ||
+                           (node.step && node.step->kind == ScriptStep::Kind::ExecSql);
+                calls = calls || (node.step && node.step->kind == ScriptStep::Kind::Exec);
                 steps.push_back(std::move(node.step));
                 controls.push_back(m.control ? std::make_unique<TransactionStmt>(std::get<TransactionStmt>(node.body))
                                              : nullptr);
@@ -350,6 +356,8 @@ struct CompiledRoutine
     std::vector<Value> defaults;  ///< by parameter
     /// Bodies that no call runs now. A call inside a call of the same routine takes another.
     std::vector<std::unique_ptr<Batch>> idle;
+    /// The body can write, or it calls a procedure: a batch that calls this one starts its transaction as a writer.
+    bool mayWrite = true;
 };
 
 struct DatabaseImpl
@@ -711,6 +719,14 @@ void ensureStarted(TxnImpl& t, bool write)
         start(t, write && !t.readOnly);
     if (write && !t.writer)
         upgrade(t);
+}
+
+/// A transaction that has not started yet starts as a writer: it waits for the writer slot now, and so never reads a
+/// snapshot that another writer makes old before this one writes (that upgrade fails with Busy).
+void startAsWriter(TxnImpl& t)
+{
+    if (!t.started && !t.readOnly && t.levels.empty())
+        start(t, true);
 }
 
 // ---------------------------------------------------------------- run ----
@@ -1216,6 +1232,8 @@ Result execBatch(const std::shared_ptr<DatabaseImpl>& dbp, Batch& b,
         if (db.sqlTxn) {
             // No count of the transaction for the run: while a statement runs, nothing may end it (db.running).
             TxnImpl& t = *db.sqlTxn;
+            if (kScripts && b.needsWrite)
+                startAsWriter(t);
             try {
                 if (n == 1) {
                     // No Result moved into `last` and dropped.

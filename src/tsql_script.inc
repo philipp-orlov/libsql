@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Philipp Orlov
+// SPDX-License-Identifier: Apache-2.0
+
 // Included in database.cpp: how a Transact-SQL batch runs (SQL_DIALECT=mssql).
 //
 // The parser gives a batch as a flat list of statements, some with a step (ScriptStep): a jump, an assignment,
@@ -11,6 +14,8 @@ struct ScriptEnv
     /// that calls a function.
     TxnImpl* fixed = nullptr;
     bool function = false;
+    /// The batch can write (Batch::mayWrite): a transaction that starts in it starts as a writer.
+    bool mayWrite = false;
     /// The transaction of the statements that run outside BEGIN TRANSACTION. It commits at the end of the batch.
     Parked implicit;
     const RowVisitor* each = nullptr;
@@ -51,11 +56,15 @@ TxnImpl& scriptTxn(ScriptEnv& env)
     DatabaseImpl& db = *env.dbp;
     if (env.fixed)
         return *env.fixed;
-    if (db.sqlTxn)
-        return *db.sqlTxn;
-    if (!env.implicit.t)
-        env.implicit.t = newTxn(env.dbp, db.readOnly);
-    return *env.implicit.t;
+    TxnImpl* t = db.sqlTxn.get();
+    if (!t) {
+        if (!env.implicit.t)
+            env.implicit.t = newTxn(env.dbp, db.readOnly);
+        t = env.implicit.t.get();
+    }
+    if (env.mayWrite)
+        startAsWriter(*t);
+    return *t;
 }
 
 void scriptTransaction(ScriptEnv& env, const TransactionStmt& st)
@@ -221,6 +230,7 @@ std::shared_ptr<CompiledRoutine> compiledRoutine(ScriptEnv& env, Session& s, std
     c->def = parseRoutine(r->sql);
     c->body = r->sql.substr(c->def.bodyBegin, c->def.bodyEnd - c->def.bodyBegin);
     auto first = std::make_unique<Batch>(c->body, db.options.arenaBlock, &c->def.body);
+    c->mayWrite = first->mayWrite || first->calls;
     for (const RoutineParam& p : c->def.params) {
         int at = -1;
         for (std::size_t i = 0; i < first->parameterNames.size(); ++i)
@@ -937,12 +947,26 @@ void replay(ResultConsumer& consumer, const Result& r)
 
 /// Runs a batch the way Database::exec does: the result is the last result set, or, with none, the result of the
 /// last statement. In \`fixed\`, the batch runs in that transaction.
+/// Whether a procedure that the batch calls can write. A procedure not compiled yet can.
+bool callsMayWrite(DatabaseImpl& db, const Batch& b)
+{
+    for (const auto& step : b.steps) {
+        if (!step || step->kind != ScriptStep::Kind::Exec)
+            continue;
+        const auto it = db.routines.find(toLower(step->name));
+        if (it == db.routines.end() || !it->second || it->second->mayWrite)
+            return true;
+    }
+    return false;
+}
+
 Result execScript(const std::shared_ptr<DatabaseImpl>& dbp, TxnImpl* fixed, Batch& b, const std::vector<Value>& params,
                   const RowVisitor* each, ResultConsumer* consumer, std::vector<Result>* all = nullptr)
 {
     ScriptEnv env;
     env.dbp = dbp;
     env.fixed = fixed;
+    env.mayWrite = b.mayWrite || (b.calls && callsMayWrite(*dbp, b));
     env.each = each;
     env.collect = all;
     std::vector<Value> vars(params);

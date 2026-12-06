@@ -4,7 +4,10 @@
 // The Transact-SQL dialect (SQL_DIALECT=mssql): queries, batches with variables and control flow, stored
 // procedures and functions.
 
+#include <chrono>
+#include <exception>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "sql_test.hpp"
@@ -818,4 +821,49 @@ TEST(execAllGivesEachResultSetToAConsumer)
     Log none;
     CHECK_EQ(db.execAll("DECLARE @a INT = 1; UPDATE t SET n = 'c' WHERE id = @a", Params{}, none), std::uint64_t(1));
     CHECK_EQ(none.text, std::string("end1] "));
+}
+
+TEST(batchThatReadsThenWritesWaitsForTheWriter)
+{
+    tst::Scratch scratch("tsql-writer");
+    Database db = scratch.open();
+    db.exec("CREATE TABLE t (a INT)");
+    db.exec("CREATE PROCEDURE ReadSlow AS BEGIN SELECT COUNT(*) FROM t; WAITFOR DELAY '00:00:00.500' END");
+    Database first = db.openHandle(), second = db.openHandle();
+    // The batch of `first` reads, waits, then writes. A writer of `second` commits while it waits. The batch took the
+    // writer slot at its start, so `second` waits for it, and neither fails with Busy.
+    const auto race = [&](const char* batch) {
+        std::exception_ptr failed;
+        std::thread one([&] {
+            try {
+                first.exec(batch);
+            } catch (...) {
+                failed = std::current_exception();
+            }
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        bool wrote = true;
+        try {
+            second.exec("INSERT INTO t VALUES (1)");
+        } catch (const Error&) {
+            wrote = false;
+        }
+        one.join();
+        CHECK(wrote);
+        CHECK(!failed);
+    };
+    race("DECLARE @n INT; SELECT @n = COUNT(*) FROM t; WAITFOR DELAY '00:00:00.300'; INSERT INTO t VALUES (@n + 100)");
+    race("BEGIN TRAN; DECLARE @n INT; SELECT @n = COUNT(*) FROM t; WAITFOR DELAY '00:00:00.300';\n"
+         "UPDATE t SET a = a + @n; COMMIT");
+    CHECK_EQ(only(db.exec("SELECT COUNT(*) FROM t")), "3");
+    // A procedure that only reads does not take the writer slot: a writer does not wait for it (after its first call,
+    // which compiles it).
+    first.exec("EXEC ReadSlow");
+    std::thread reader([&] { first.exec("EXEC ReadSlow"); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const auto start = std::chrono::steady_clock::now();
+    second.exec("INSERT INTO t VALUES (2)");
+    const auto waited = std::chrono::steady_clock::now() - start;
+    reader.join();
+    CHECK(waited < std::chrono::milliseconds(300));
 }
