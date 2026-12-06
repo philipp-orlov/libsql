@@ -230,7 +230,11 @@ ColumnType readType(tds::Reader& r)
         case tds::kIntN:
         case tds::kBitN:
         case tds::kFloatN:
-        case tds::kMoneyN: t.maxLength = r.u8(); break;
+        case tds::kMoneyN:
+        case tds::kDatetimeN:
+        case tds::kGuid: t.maxLength = r.u8(); break;
+        case tds::kDateN: break;
+        case tds::kTimeN: t.scale = r.u8(); break;
         case tds::kDecimalN:
             t.maxLength = r.u8();
             r.u8();
@@ -277,21 +281,63 @@ std::string readValue(tds::Reader& r, const ColumnType& t)
         return "NULL";
     const std::uint8_t* p = r.bytes(n);
     std::uint64_t v = 0;
-    for (int i = (t.type == tds::kDatetime2N ? 5 : n) - 1; i >= 0; --i)
-        v = (v << 8) | p[i];
+    auto le = [&](int from, int count) {
+        std::uint64_t x = 0;
+        for (int i = from + count - 1; i >= from; --i)
+            x = (x << 8) | p[i];
+        return x;
+    };
+    if (t.type != tds::kDecimalN && t.type != tds::kGuid)
+        v = le(0, t.type == tds::kDatetime2N ? 5 : t.type == tds::kMoneyN ? 0 : n);
+    char buf[64];
     switch (t.type) {
         case tds::kIntN:
+            if (n == 1)
+                return std::to_string(v);
+            if (n == 2)
+                return std::to_string(std::int16_t(v));
             if (n == 4)
                 return std::to_string(std::int32_t(v));
             return std::to_string(std::int64_t(v));
+        case tds::kBitN: return std::to_string(v);
         case tds::kFloatN: {
-            double d;
-            std::memcpy(&d, &v, 8);
-            char buf[32];
-            std::snprintf(buf, sizeof buf, "%g", d);
+            if (n == 4) {
+                float f;
+                const std::uint32_t bits = std::uint32_t(v);
+                std::memcpy(&f, &bits, 4);
+                std::snprintf(buf, sizeof buf, "%g", double(f));
+            } else {
+                double d;
+                std::memcpy(&d, &v, 8);
+                std::snprintf(buf, sizeof buf, "%g", d);
+            }
             return buf;
         }
-        case tds::kDatetime2N: return "dt" + std::to_string(v);
+        case tds::kDecimalN: {
+            std::string digits = std::to_string(le(1, 8));
+            while (digits.size() <= t.scale)
+                digits.insert(0, "0");
+            if (t.scale)
+                digits.insert(digits.size() - t.scale, ".");
+            return (p[0] ? "" : "-") + digits;
+        }
+        case tds::kMoneyN: {
+            const std::int64_t m = n == 8 ? std::int64_t((le(0, 4) << 32) | le(4, 4)) : std::int32_t(le(0, 4));
+            std::snprintf(buf, sizeof buf, "%.4f", double(m) / 10000);
+            return buf;
+        }
+        case tds::kDatetimeN: return "days1900:" + std::to_string(le(0, 4)) + "/ticks:" + std::to_string(le(4, 4));
+        case tds::kDateN: return "days:" + std::to_string(v);
+        case tds::kTimeN: return "time:" + std::to_string(v);
+        case tds::kDatetime2N: return "days:" + std::to_string(le(5, 3)) + "/time:" + std::to_string(v);
+        case tds::kGuid: {
+            std::string hex;
+            for (int i = 0; i < 16; ++i) {
+                std::snprintf(buf, sizeof buf, "%02X", p[i]);
+                hex += buf;
+            }
+            return hex;
+        }
         default: return "?";
     }
 }
@@ -441,6 +487,32 @@ TEST(batchesGiveTheirResultSets)
         ab += "ab";
     CHECK_EQ(c.ask(tds::kSqlBatch, batch("SELECT REPLICATE('ab', 3000) AS long")), "COLS(long) ROW('" + ab + "') DONE:1");
     CHECK_EQ(c.ask(tds::kSqlBatch, batch("SET NOCOUNT ON")), std::string("DONE"));
+}
+
+TEST(columnsGetTheTypesOfTheirDeclarations)
+{
+    Served s("tds-types");
+    Client c(s.server->port());
+    c.login();
+    c.receive();
+    c.ask(tds::kSqlBatch, batch("CREATE TABLE t (i TINYINT, s SMALLINT, b BIT, r REAL, d DECIMAL(10,2), m MONEY, "
+                                "dt DATETIME, d2 DATETIME2, da DATE, ti TIME, g UNIQUEIDENTIFIER, v VARBINARY(10), "
+                                "n NVARCHAR(10))"));
+    c.ask(tds::kSqlBatch, batch("INSERT INTO t VALUES (7, -3, 1, 1.5, 12.5, 3.25, '2024-07-04 10:00:00.000', "
+                                "'2024-07-04 10:00:00', '2024-07-04', '10:30:00', "
+                                "'6F9619FF-8B86-D011-B42D-00C04FC964FF', X'0102', 42), "
+                                "(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"));
+    CHECK_EQ(c.ask(tds::kSqlBatch, batch("SELECT * FROM t")),
+             std::string("COLS(i,s,b,r,d,m,dt,d2,da,ti,g,v,n) ROW(7|-3|1|1.5|12.50|3.2500|days1900:45475/ticks:10800000|"
+                         "days:739070/time:360000000000|days:739070|time:378000000000|FF19966F868B11D0B42D00C04FC964FF|0x0102|'42') "
+                         "ROW(NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL) DONE:2"));
+    // A value that its declaration cannot carry: the column gets the type of its values.
+    c.ask(tds::kSqlBatch, batch("CREATE TABLE u (i INT, d DATETIME); INSERT INTO u VALUES (1, 'soon'), (2, NULL)"));
+    CHECK_EQ(c.ask(tds::kSqlBatch, batch("SELECT i, d, i * 2 AS twice FROM u ORDER BY i")),
+             std::string("COLS(i,d,twice) ROW(1|'soon'|2) ROW(2|NULL|4) DONE:2"));
+    c.ask(tds::kSqlBatch, batch("INSERT INTO u VALUES ('x', NULL)"));
+    CHECK_EQ(c.ask(tds::kSqlBatch, batch("SELECT i FROM u ORDER BY i")),
+             std::string("COLS(i) ROW('1') ROW('2') ROW('x') DONE:3"));
 }
 
 TEST(errorsAndMessagesAreTokens)

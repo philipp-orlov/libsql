@@ -233,10 +233,25 @@ data. Keep the default address 127.0.0.1, or set `--token`.
 | Sessions | Each connection has its own handle (`Database::openHandle`): its transactions, `#` tables and variables. A connection pool that resets a connection gets a new handle. |
 | Not read | MARS, bulk load (`SqlBulkCopy`), server cursors (`sp_cursoropen` and the like), table-valued parameters, `sql_variant` and CLR types as parameters, Always Encrypted, distributed transactions. |
 
-The engine gives values, not types. For each column of a result set, the server picks the type that holds all of
-its values:
+A column of a table arrives in the type of its declaration (`Result::declaredTypes`):
 
-| Values of the column | Type on the wire |
+| Declaration | Type on the wire |
+|---|---|
+| `TINYINT`, `SMALLINT`, `INT`, `BIGINT`, `BIT` | The same type |
+| `REAL`, `FLOAT` | The same type |
+| `DECIMAL(p, s)`, `NUMERIC(p, s)` | `DECIMAL(p, s)` |
+| `MONEY`, `SMALLMONEY` | The same type |
+| `DATETIME`, `SMALLDATETIME`, `DATE` | The same type |
+| `DATETIME2`, `TIME` | `DATETIME2(7)`, `TIME(7)` |
+| `UNIQUEIDENTIFIER` | `UNIQUEIDENTIFIER` |
+| `CHAR`, `VARCHAR`, `NCHAR`, `NVARCHAR`, `TEXT`, `NTEXT`, `XML` | `NVARCHAR(4000)`; `NVARCHAR(MAX)` when a value is longer |
+| `BINARY`, `VARBINARY`, `IMAGE` | `VARBINARY(8000)`; `VARBINARY(MAX)` when a value is longer |
+
+The engine keeps a value that its column cannot convert without loss, such as the text `'soon'` in a `DATETIME`
+column. A column with such a value, an expression (`COUNT(*)`, `CAST(...)`, `a + b`) and a column of another
+declared type get the type that holds all of their values:
+
+| Values | Type on the wire |
 |---|---|
 | Integers that fit in 32 bits | `INT` |
 | Other integers | `BIGINT` |
@@ -245,8 +260,9 @@ its values:
 | Blobs | `VARBINARY(8000)`; `VARBINARY(MAX)` when a value is longer |
 | Only `NULL` | `INT` |
 
-Thus a `DECIMAL` column arrives as `FLOAT`, a `DATETIME` column as text, and a `BIT` column as `INT`. An
-`OUTPUT` parameter arrives in the type that the client gave it when that type is `INT`, `BIGINT`, `SMALLINT`,
+Thus the type of an expression can change with its values: `SELECT CAST(x AS DECIMAL(10, 2))` arrives as `FLOAT`.
+
+An `OUTPUT` parameter arrives in the type that the client gave it when that type is `INT`, `BIGINT`, `SMALLINT`,
 `TINYINT`, `BIT`, `FLOAT`, `REAL`, `DECIMAL`, `MONEY`, a text type or `VARBINARY`. Other types arrive in the type of
 the value.
 
@@ -303,8 +319,8 @@ In the order of the plan:
 4. `PIVOT`, `TOP ... PERCENT`, `WITH TIES`, `FOR XML`, `FOR JSON`, sequences (`NEXT VALUE FOR`).
 5. `INSTEAD OF` triggers, cursor variables, `sp_help` and the other system procedures.
 6. Exact `DECIMAL` arithmetic, and `DATETIMEOFFSET` with its zone.
-7. In the TDS server: bulk load, server cursors, table-valued parameters, and the types of the declared columns
-   in the column data of a result set.
+7. In the TDS server: bulk load, server cursors, table-valued parameters, and the declared types of expressions
+   (`CAST`, `CONVERT`).
 8. The `sql` tool: its demo database is a file of the SQLite dialect.
 
 ## How it works

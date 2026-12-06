@@ -98,6 +98,9 @@ struct ColumnNames
     /// `alias.column` for a result column that is a plain column reference,
     /// else empty; `row["t.c"]` finds the column through it.
     std::vector<std::string> qualified;
+    /// The declared type of each column of a SELECT ("INTEGER", "DECIMAL(18,2)", ...), else empty; see
+    /// Result::declaredTypes().
+    std::vector<std::string> types;
 };
 
 // ------------------------------------------------------------- results ----
@@ -280,6 +283,10 @@ public:
     /// Per column, `alias.column` when it is a plain column reference, else
     /// empty: the names `row["t.c"]` also answers to.
     const std::vector<std::string>& qualifiedColumns() const;
+    /// Per column, the type that its declaration gives ("INTEGER", "NVARCHAR(40)", "DECIMAL(18,2)"), as
+    /// ResultShape::declTypes: empty for an expression. The vector is empty when the result is not of a SELECT, or
+    /// comes from a remote database. A value of the column can still be of another storage class.
+    const std::vector<std::string>& declaredTypes() const;
     std::size_t size() const noexcept { return rows_.size(); }
     bool empty() const noexcept { return rows_.empty(); }
 

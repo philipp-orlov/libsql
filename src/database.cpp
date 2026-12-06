@@ -1548,6 +1548,12 @@ const std::vector<std::string>& Result::qualifiedColumns() const
     return names_ ? names_->qualified : kNone;
 }
 
+const std::vector<std::string>& Result::declaredTypes() const
+{
+    static const std::vector<std::string> kNone;
+    return names_ ? names_->types : kNone;
+}
+
 const Row& Result::at(std::size_t i) const
 {
     if (i >= rows_.size())

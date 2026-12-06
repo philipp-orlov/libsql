@@ -7,6 +7,7 @@
 #include "tds/protocol.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -151,6 +152,112 @@ std::string guidText(const std::uint8_t* p)
                   unsigned(littleEndian(p + 4, 2)), unsigned(littleEndian(p + 6, 2)), p[8], p[9], p[10], p[11], p[12],
                   p[13], p[14], p[15]);
     return buf;
+}
+
+/// The day number from 1970-01-01 of a calendar date (H. Hinnant's days_from_civil).
+std::int64_t daysFromCivil(std::int64_t y, unsigned m, unsigned d)
+{
+    y -= m <= 2;
+    const std::int64_t era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = unsigned(y - era * 400);
+    const unsigned doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + std::int64_t(doe) - 719468;
+}
+
+constexpr std::int64_t kDay = 86400000000;  // microseconds
+
+/// Microseconds since 1970-01-01 of a DATETIME value or of a text in the engine's form ("YYYY-MM-DD[ HH:MM:SS.fff]").
+bool toUsec(const Value& v, std::int64_t& usec)
+{
+    if (v.type() == Type::Datetime) {
+        usec = v.datetime().usec;
+        return true;
+    }
+    if (v.type() != Type::Text)
+        return false;
+    try {
+        usec = parseDatetime(v.text()).usec;
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+/// The time of day in units of 100 ns: of a date and time, or of a text "HH:MM:SS[.fff]".
+bool timeOfDay(const Value& v, std::uint64_t& time)
+{
+    std::int64_t usec = 0;
+    if (v.type() == Type::Text && v.text().find('-') == std::string_view::npos) {
+        try {
+            usec = parseDatetime("1970-01-01 " + std::string(v.text())).usec;
+        } catch (const std::exception&) {
+            return false;
+        }
+    } else if (!toUsec(v, usec)) {
+        return false;
+    }
+    time = std::uint64_t(usec - floorDiv(usec, kDay) * kDay) * 10;
+    return true;
+}
+
+/// The 16 bytes of a UNIQUEIDENTIFIER text ("6F9619FF-8B86-D011-B42D-00C04FC964FF"), in the order of the wire.
+bool guidBytes(const Value& v, std::uint8_t out[16])
+{
+    if (v.type() != Type::Text || v.text().size() != 36)
+        return false;
+    const std::string_view t = v.text();
+    std::uint8_t raw[16];
+    std::size_t k = 0;
+    for (std::size_t i = 0; i < 36;) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (t[i] != '-')
+                return false;
+            ++i;
+            continue;
+        }
+        int pair = 0;
+        for (int half = 0; half < 2; ++half, ++i) {
+            const char c = t[i];
+            const int digit = c >= '0' && c <= '9'   ? c - '0'
+                              : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                              : c >= 'A' && c <= 'F' ? c - 'A' + 10
+                                                     : -1;
+            if (digit < 0)
+                return false;
+            pair = pair * 16 + digit;
+        }
+        raw[k++] = std::uint8_t(pair);
+    }
+    // Data1, Data2 and Data3 are little-endian on the wire; the last 8 bytes are as written.
+    const std::uint8_t order[16] = {3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15};
+    for (int i = 0; i < 16; ++i)
+        out[i] = raw[order[i]];
+    return true;
+}
+
+/// The magnitude of a number times 10^scale, rounded. False when it does not fit in 64 bits.
+bool scaled(const Value& v, std::uint8_t scale, std::uint64_t& magnitude, bool& negative)
+{
+    if (v.type() == Type::Integer && scale == 0) {
+        const std::int64_t i = v.integer();
+        negative = i < 0;
+        magnitude = negative ? std::uint64_t(0) - std::uint64_t(i) : std::uint64_t(i);
+        return true;
+    }
+    if (v.type() != Type::Integer && v.type() != Type::Real)
+        return false;
+    const long double s = std::round(static_cast<long double>(v.toReal()) * std::pow(10.0L, scale));
+    if (!(std::fabs(s) < 1.8e19L))
+        return false;
+    negative = s < 0;
+    magnitude = std::uint64_t(std::fabs(s));
+    return true;
+}
+
+std::uint8_t decimalLength(std::uint8_t precision)
+{
+    return precision <= 9 ? 5 : precision <= 19 ? 9 : precision <= 28 ? 13 : 17;
 }
 
 /// A value of `type` in its `n` bytes (2.2.5.5).
@@ -712,6 +819,130 @@ bool parseTransactionRequest(const std::uint8_t* data, std::size_t size, Transac
 
 // --------------------------------------------------------------- replies ----
 
+bool declaredKind(std::string_view declaration, Column& out)
+{
+    // The name in upper case with single spaces, and the numbers in parentheses.
+    std::string name;
+    std::vector<int> args;
+    std::size_t i = 0;
+    for (; i < declaration.size() && declaration[i] != '('; ++i) {
+        const char c = declaration[i];
+        if (std::isspace(static_cast<unsigned char>(c))) {
+            if (!name.empty() && name.back() != ' ')
+                name += ' ';
+        } else {
+            name += char(std::toupper(static_cast<unsigned char>(c)));
+        }
+    }
+    while (!name.empty() && name.back() == ' ')
+        name.pop_back();
+    for (int n = -1; i < declaration.size(); ++i) {
+        const char c = declaration[i];
+        if (c >= '0' && c <= '9') {
+            n = (n < 0 ? 0 : n) * 10 + (c - '0');
+            if (n > 1000000)
+                return false;
+        } else {
+            if (n >= 0)
+                args.push_back(n);
+            n = -1;
+        }
+    }
+    struct Name
+    {
+        const char* name;
+        Kind kind;
+    };
+    static const Name kNames[] = {
+        {"TINYINT", Kind::TinyInt},       {"SMALLINT", Kind::SmallInt},
+        {"INT", Kind::Int},               {"INTEGER", Kind::Int},
+        {"BIGINT", Kind::BigInt},         {"BIT", Kind::Bit},
+        {"REAL", Kind::Real},             {"FLOAT", Kind::Float},
+        {"DOUBLE", Kind::Float},          {"DOUBLE PRECISION", Kind::Float},
+        {"DECIMAL", Kind::Decimal},       {"NUMERIC", Kind::Decimal},
+        {"DEC", Kind::Decimal},           {"MONEY", Kind::Money},
+        {"SMALLMONEY", Kind::SmallMoney}, {"DATETIME", Kind::Datetime},
+        {"SMALLDATETIME", Kind::SmallDatetime}, {"DATETIME2", Kind::Datetime2},
+        {"DATE", Kind::Date},             {"TIME", Kind::Time},
+        {"UNIQUEIDENTIFIER", Kind::Guid}, {"CHAR", Kind::Text},
+        {"VARCHAR", Kind::Text},          {"NCHAR", Kind::Text},
+        {"NVARCHAR", Kind::Text},         {"TEXT", Kind::Text},
+        {"NTEXT", Kind::Text},            {"SYSNAME", Kind::Text},
+        {"XML", Kind::Text},              {"BINARY", Kind::Binary},
+        {"VARBINARY", Kind::Binary},      {"IMAGE", Kind::Binary},
+    };
+    for (const Name& n : kNames) {
+        if (name != n.name)
+            continue;
+        out.kind = n.kind;
+        if (n.kind == Kind::Float && name == "FLOAT" && !args.empty() && args[0] <= 24)
+            out.kind = Kind::Real;
+        if (n.kind == Kind::Decimal) {
+            out.precision = std::uint8_t(args.empty() ? 18 : args[0]);
+            out.scale = std::uint8_t(args.size() < 2 ? 0 : args[1]);
+            if (args.size() > 2 || (!args.empty() && (args[0] < 1 || args[0] > 38)) ||
+                (args.size() == 2 && args[1] > args[0]))
+                return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+bool fits(const Column& c, const Value& v)
+{
+    if (v.isNull())
+        return true;
+    const bool integer = v.type() == Type::Integer, number = integer || v.type() == Type::Real;
+    switch (c.kind) {
+        case Kind::TinyInt: return integer && v.integer() >= 0 && v.integer() <= 255;
+        case Kind::SmallInt: return integer && v.integer() >= -32768 && v.integer() <= 32767;
+        case Kind::Int:
+            return integer && v.integer() >= std::numeric_limits<std::int32_t>::min() &&
+                   v.integer() <= std::numeric_limits<std::int32_t>::max();
+        case Kind::BigInt:
+        case Kind::Bit: return integer;
+        case Kind::Real:
+        case Kind::Float: return number;
+        case Kind::Decimal: {
+            std::uint64_t magnitude;
+            bool negative;
+            if (!scaled(v, c.scale, magnitude, negative))
+                return false;
+            return c.precision >= 19 || static_cast<long double>(magnitude) < std::pow(10.0L, c.precision);
+        }
+        case Kind::Money: return number && std::fabs(v.toReal()) < 9.2e14;
+        case Kind::SmallMoney: return number && std::fabs(v.toReal()) <= 214748.3647;
+        case Kind::Text:
+        case Kind::TextMax: return true;
+        case Kind::Binary:
+        case Kind::BinaryMax: return v.type() == Type::Blob;
+        case Kind::Datetime:
+        case Kind::SmallDatetime:
+        case Kind::Datetime2:
+        case Kind::Date: {
+            std::int64_t usec;
+            if (!toUsec(v, usec))
+                return false;
+            const std::int64_t days = floorDiv(usec, kDay);
+            if (c.kind == Kind::Datetime)
+                return days >= daysFromCivil(1753, 1, 1) && days <= daysFromCivil(9999, 12, 31);
+            if (c.kind == Kind::SmallDatetime)
+                return days >= kDaysTo1900 && days < daysFromCivil(2079, 6, 6);
+            return days >= kDaysTo0001 && days <= daysFromCivil(9999, 12, 31);
+        }
+        case Kind::Time: {
+            std::uint64_t time;
+            return timeOfDay(v, time);
+        }
+        case Kind::Guid: {
+            std::uint8_t bytes[16];
+            return guidBytes(v, bytes);
+        }
+    }
+    return false;
+}
+
 std::vector<Column> describe(const Result& result)
 {
     const std::size_t count = result.columns().size();
@@ -753,21 +984,41 @@ std::vector<Column> describe(const Result& result)
             }
         }
     }
+    const std::vector<std::string>& declared = result.declaredTypes();
     std::vector<Column> columns(count);
     for (std::size_t c = 0; c < count; ++c) {
         const Seen& s = seen[c];
-        columns[c].name = result.columns()[c];
+        Column& column = columns[c];
+        column.name = result.columns()[c];
+        // The type of the declaration, when every value fits it.
+        if (declared.size() == count && !declared[c].empty() && declaredKind(declared[c], column)) {
+            if (column.kind == Kind::Text && s.units > 4000)
+                column.kind = Kind::TextMax;
+            if (column.kind == Kind::Binary && s.bytes > 8000)
+                column.kind = Kind::BinaryMax;
+            bool all = true;
+            for (const Row& row : result) {
+                if (c < row.size() && !fits(column, row[c])) {
+                    all = false;
+                    break;
+                }
+            }
+            if (all)
+                continue;
+            column.precision = column.scale = 0;
+        }
+        // Else the narrowest type that holds every value.
         const int classes = int(s.integer || s.real) + int(s.text) + int(s.blob) + int(s.datetime);
         if (classes > 1 || s.text)
-            columns[c].kind = s.units <= 4000 ? Kind::Text : Kind::TextMax;
+            column.kind = s.units <= 4000 ? Kind::Text : Kind::TextMax;
         else if (s.blob)
-            columns[c].kind = s.bytes <= 8000 ? Kind::Binary : Kind::BinaryMax;
+            column.kind = s.bytes <= 8000 ? Kind::Binary : Kind::BinaryMax;
         else if (s.datetime)
-            columns[c].kind = Kind::Datetime;
+            column.kind = Kind::Datetime2;
         else if (s.real)
-            columns[c].kind = Kind::Float;
+            column.kind = Kind::Float;
         else
-            columns[c].kind = s.wide ? Kind::BigInt : Kind::Int;
+            column.kind = s.wide ? Kind::BigInt : Kind::Int;
     }
     return columns;
 }
@@ -906,35 +1157,64 @@ void TokenWriter::done(std::uint8_t token, std::uint16_t status, std::uint16_t c
     u64(rows);
 }
 
-void TokenWriter::typeInfo(Kind kind)
+void TokenWriter::typeInfo(const Column& c)
 {
-    switch (kind) {
+    switch (c.kind) {
+        case Kind::TinyInt:
+        case Kind::SmallInt:
         case Kind::Int:
-            u8(kIntN);
-            u8(4);
-            break;
         case Kind::BigInt:
             u8(kIntN);
-            u8(8);
+            u8(c.kind == Kind::TinyInt ? 1 : c.kind == Kind::SmallInt ? 2 : c.kind == Kind::Int ? 4 : 8);
             break;
+        case Kind::Bit:
+            u8(kBitN);
+            u8(1);
+            break;
+        case Kind::Real:
         case Kind::Float:
             u8(kFloatN);
-            u8(8);
+            u8(c.kind == Kind::Real ? 4 : 8);
+            break;
+        case Kind::Decimal:
+            u8(kDecimalN);
+            u8(decimalLength(c.precision));
+            u8(c.precision);
+            u8(c.scale);
+            break;
+        case Kind::Money:
+        case Kind::SmallMoney:
+            u8(kMoneyN);
+            u8(c.kind == Kind::Money ? 8 : 4);
             break;
         case Kind::Text:
         case Kind::TextMax:
             u8(kNVarChar);
-            u16(kind == Kind::Text ? 8000 : 0xFFFF);
+            u16(c.kind == Kind::Text ? 8000 : 0xFFFF);
             out_.insert(out_.end(), kCollation, kCollation + 5);
             break;
         case Kind::Binary:
         case Kind::BinaryMax:
             u8(kBigVarBinary);
-            u16(kind == Kind::Binary ? 8000 : 0xFFFF);
+            u16(c.kind == Kind::Binary ? 8000 : 0xFFFF);
             break;
         case Kind::Datetime:
+        case Kind::SmallDatetime:
+            u8(kDatetimeN);
+            u8(c.kind == Kind::Datetime ? 8 : 4);
+            break;
+        case Kind::Datetime2:
             u8(kDatetime2N);
             u8(7);
+            break;
+        case Kind::Date: u8(kDateN); break;
+        case Kind::Time:
+            u8(kTimeN);
+            u8(7);
+            break;
+        case Kind::Guid:
+            u8(kGuid);
+            u8(16);
             break;
     }
 }
@@ -949,41 +1229,88 @@ void TokenWriter::plp(const std::uint8_t* data, std::size_t size)
     u32(0);
 }
 
-void TokenWriter::value(Kind kind, const Value& v)
+void TokenWriter::decimal(std::uint8_t precision, std::uint8_t scale, const Value& v)
 {
-    switch (kind) {
+    std::uint64_t magnitude = 0;
+    bool negative = false;
+    if (v.isNull() || !scaled(v, scale, magnitude, negative)) {
+        u8(0);
+        return;
+    }
+    const std::uint8_t n = decimalLength(precision);
+    u8(n);
+    u8(negative ? 0 : 1);
+    for (int k = 0; k < n - 1; ++k)
+        u8(k < 8 ? std::uint8_t(magnitude >> (8 * k)) : 0);
+}
+
+void TokenWriter::value(const Column& c, const Value& v)
+{
+    switch (c.kind) {
+        case Kind::TinyInt:
+        case Kind::SmallInt:
         case Kind::Int:
         case Kind::BigInt: {
             if (v.isNull()) {
                 u8(0);
                 break;
             }
-            const std::int64_t i = v.toInteger();
-            if (kind == Kind::Int) {
-                u8(4);
-                u32(std::uint32_t(std::int32_t(i)));
+            const int n = c.kind == Kind::TinyInt ? 1 : c.kind == Kind::SmallInt ? 2 : c.kind == Kind::Int ? 4 : 8;
+            const std::uint64_t i = std::uint64_t(v.toInteger());
+            u8(std::uint8_t(n));
+            for (int k = 0; k < n; ++k)
+                u8(std::uint8_t(i >> (8 * k)));
+            break;
+        }
+        case Kind::Bit:
+            if (v.isNull()) {
+                u8(0);
             } else {
+                u8(1);
+                u8(v.truthy() ? 1 : 0);
+            }
+            break;
+        case Kind::Real:
+        case Kind::Float: {
+            if (v.isNull()) {
+                u8(0);
+            } else if (c.kind == Kind::Real) {
+                const float f = float(v.toReal());
+                std::uint32_t bits;
+                std::memcpy(&bits, &f, 4);
+                u8(4);
+                u32(bits);
+            } else {
+                const double d = v.toReal();
+                std::uint64_t bits;
+                std::memcpy(&bits, &d, 8);
                 u8(8);
-                u64(std::uint64_t(i));
+                u64(bits);
             }
             break;
         }
-        case Kind::Float: {
+        case Kind::Decimal: decimal(c.precision, c.scale, v); break;
+        case Kind::Money:
+        case Kind::SmallMoney: {
             if (v.isNull()) {
                 u8(0);
                 break;
             }
-            const double d = v.toReal();
-            std::uint64_t bits;
-            std::memcpy(&bits, &d, 8);
-            u8(8);
-            u64(bits);
+            const std::int64_t m = std::llround(v.toReal() * 10000.0);
+            if (c.kind == Kind::Money) {
+                u8(8);
+                u32(std::uint32_t(std::uint64_t(m) >> 32));
+                u32(std::uint32_t(m));
+            } else {
+                u8(4);
+                u32(std::uint32_t(std::int32_t(m)));
+            }
             break;
         }
         case Kind::Text:
         case Kind::TextMax: {
             if (v.isNull()) {
-                if (kind == Kind::Text)
+                if (c.kind == Kind::Text)
                     u16(0xFFFF);
                 else
                     u64(~std::uint64_t(0));
@@ -992,12 +1319,12 @@ void TokenWriter::value(Kind kind, const Value& v)
             const std::string owned = v.type() == Type::Text ? std::string() : v.toText();
             std::u16string wide;
             base::appendUtf16FromUtf8(v.type() == Type::Text ? v.text() : std::string_view(owned), wide);
-            if (kind == Kind::Text) {
+            if (c.kind == Kind::Text) {
                 if (wide.size() > 4000)
                     wide.resize(4000);
                 u16(std::uint16_t(wide.size() * 2));
-                for (const char16_t c : wide)
-                    u16(c);
+                for (const char16_t ch : wide)
+                    u16(ch);
             } else {
                 std::vector<std::uint8_t> bytes(wide.size() * 2);
                 for (std::size_t i = 0; i < wide.size(); ++i) {
@@ -1011,7 +1338,7 @@ void TokenWriter::value(Kind kind, const Value& v)
         case Kind::Binary:
         case Kind::BinaryMax: {
             if (v.isNull()) {
-                if (kind == Kind::Binary)
+                if (c.kind == Kind::Binary)
                     u16(0xFFFF);
                 else
                     u64(~std::uint64_t(0));
@@ -1022,7 +1349,7 @@ void TokenWriter::value(Kind kind, const Value& v)
                                                                   v.blob().size())
                                                : v.text();
             const auto* p = reinterpret_cast<const std::uint8_t*>(bytes.data());
-            if (kind == Kind::Binary) {
+            if (c.kind == Kind::Binary) {
                 const std::size_t n = std::min<std::size_t>(bytes.size(), 8000);
                 u16(std::uint16_t(n));
                 out_.insert(out_.end(), p, p + n);
@@ -1031,21 +1358,68 @@ void TokenWriter::value(Kind kind, const Value& v)
             }
             break;
         }
-        case Kind::Datetime: {
-            if (v.isNull()) {
+        case Kind::Datetime:
+        case Kind::SmallDatetime:
+        case Kind::Datetime2:
+        case Kind::Date: {
+            std::int64_t usec;
+            if (v.isNull() || !toUsec(v, usec)) {
                 u8(0);
                 break;
             }
-            const std::int64_t usec = v.type() == Type::Datetime ? v.datetime().usec : 0;
-            const std::int64_t day = 86400000000;
-            const std::int64_t days = floorDiv(usec, day);
-            const std::uint64_t time = std::uint64_t(usec - days * day) * 10;  // units of 100 ns
-            const std::uint64_t date = std::uint64_t(days - kDaysTo0001);
-            u8(8);
+            std::int64_t days = floorDiv(usec, kDay);
+            const std::int64_t timeUsec = usec - days * kDay;
+            if (c.kind == Kind::Datetime) {
+                // Days from 1900-01-01, and the time in 1/300 s.
+                std::int64_t ticks = (timeUsec * 3 + 5000) / 10000;
+                if (ticks >= 25920000) {
+                    ticks = 0;
+                    ++days;
+                }
+                u8(8);
+                u32(std::uint32_t(std::int32_t(days - kDaysTo1900)));
+                u32(std::uint32_t(ticks));
+            } else if (c.kind == Kind::SmallDatetime) {
+                std::int64_t minutes = (timeUsec + 30000000) / 60000000;
+                if (minutes >= 1440) {
+                    minutes = 0;
+                    ++days;
+                }
+                u8(4);
+                u16(std::uint16_t(days - kDaysTo1900));
+                u16(std::uint16_t(minutes));
+            } else {
+                const std::uint64_t date = std::uint64_t(days - kDaysTo0001);
+                const std::uint64_t time = std::uint64_t(timeUsec) * 10;  // units of 100 ns
+                u8(c.kind == Kind::Date ? 3 : 8);
+                if (c.kind == Kind::Datetime2) {
+                    for (int i = 0; i < 5; ++i)
+                        u8(std::uint8_t(time >> (8 * i)));
+                }
+                for (int i = 0; i < 3; ++i)
+                    u8(std::uint8_t(date >> (8 * i)));
+            }
+            break;
+        }
+        case Kind::Time: {
+            std::uint64_t time;
+            if (v.isNull() || !timeOfDay(v, time)) {
+                u8(0);
+                break;
+            }
+            u8(5);
             for (int i = 0; i < 5; ++i)
                 u8(std::uint8_t(time >> (8 * i)));
-            for (int i = 0; i < 3; ++i)
-                u8(std::uint8_t(date >> (8 * i)));
+            break;
+        }
+        case Kind::Guid: {
+            std::uint8_t bytes[16];
+            if (v.isNull() || !guidBytes(v, bytes)) {
+                u8(0);
+                break;
+            }
+            u8(16);
+            out_.insert(out_.end(), bytes, bytes + 16);
             break;
         }
     }
@@ -1058,7 +1432,7 @@ void TokenWriter::colMetadata(const std::vector<Column>& columns)
     for (const Column& c : columns) {
         u32(0);       // the user type
         u16(0x0001);  // nullable
-        typeInfo(c.kind);
+        typeInfo(c);
         bVarChar(c.name);
     }
 }
@@ -1068,7 +1442,7 @@ void TokenWriter::row(const std::vector<Column>& columns, const Value* values, s
     static const Value null;
     u8(kRow);
     for (std::size_t c = 0; c < columns.size(); ++c)
-        value(columns[c].kind, c < count ? values[c] : null);
+        value(columns[c], c < count ? values[c] : null);
 }
 
 void TokenWriter::returnStatus(std::int32_t status)
@@ -1155,35 +1529,15 @@ bool TokenWriter::typedValue(const TypeInfo& t, const Value& v)
         case kNumericN: {
             if (t.precision < 1 || t.precision > 38 || t.scale > t.precision)
                 return false;
-            std::uint64_t magnitude = 0;
-            bool negative = false;
-            if (!v.isNull()) {
-                if (v.type() == Type::Integer && t.scale == 0) {
-                    const std::int64_t i = v.integer();
-                    negative = i < 0;
-                    magnitude = negative ? std::uint64_t(0) - std::uint64_t(i) : std::uint64_t(i);
-                } else {
-                    const long double scaled = std::round(static_cast<long double>(v.toReal()) *
-                                                          std::pow(10.0L, t.scale));
-                    if (!(std::fabs(scaled) < 1.8e19L))
-                        return false;  // wider than this writer goes: the type of the value instead
-                    negative = scaled < 0;
-                    magnitude = std::uint64_t(std::fabs(scaled));
-                }
-            }
-            const std::uint8_t n = t.precision <= 9 ? 5 : t.precision <= 19 ? 9 : t.precision <= 28 ? 13 : 17;
+            std::uint64_t magnitude;
+            bool negative;
+            if (!v.isNull() && !scaled(v, t.scale, magnitude, negative))
+                return false;  // wider than this writer goes: the type of the value instead
             u8(kDecimalN);
-            u8(n);
+            u8(decimalLength(t.precision));
             u8(t.precision);
             u8(t.scale);
-            if (v.isNull()) {
-                u8(0);
-                return true;
-            }
-            u8(n);
-            u8(negative ? 0 : 1);
-            for (int k = 0; k < n - 1; ++k)
-                u8(k < 8 ? std::uint8_t(magnitude >> (8 * k)) : 0);
+            decimal(t.precision, t.scale, v);
             return true;
         }
         case kNVarChar:
@@ -1260,16 +1614,16 @@ void TokenWriter::returnValue(std::uint16_t ordinal, std::string_view name, cons
     u16(0x0001);
     if (typedValue(type, v))
         return;
-    Kind kind = Kind::Text;
+    Column column;
     switch (v.type()) {
-        case Type::Integer: kind = Kind::BigInt; break;
-        case Type::Real: kind = Kind::Float; break;
-        case Type::Blob: kind = Kind::BinaryMax; break;
-        case Type::Datetime: kind = Kind::Datetime; break;
-        default: kind = Kind::TextMax; break;
+        case Type::Integer: column.kind = Kind::BigInt; break;
+        case Type::Real: column.kind = Kind::Float; break;
+        case Type::Blob: column.kind = Kind::BinaryMax; break;
+        case Type::Datetime: column.kind = Kind::Datetime2; break;
+        default: column.kind = Kind::TextMax; break;
     }
-    typeInfo(kind);
-    value(kind, v);
+    typeInfo(column);
+    value(column, v);
 }
 
 void appendPackets(std::vector<std::uint8_t>& out, std::uint8_t type, const std::uint8_t* payload, std::size_t size,

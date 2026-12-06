@@ -1018,6 +1018,7 @@ void runProgram(Program& p, Session& s, const std::vector<Value>& params, Result
             auto names = std::make_shared<ColumnNames>();
             names->names = sp.names;
             names->qualified = sp.qualified;
+            names->types = sp.columnTypes;
             sp.sharedNames = std::move(names);
         }
         out.declTypes = &sp.columnTypes;

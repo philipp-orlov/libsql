@@ -47,6 +47,18 @@ TEST(namesResultColumns)
     CHECK_EQ(r.columns()[0], std::string("pay + 1"));
 }
 
+TEST(givesTheDeclaredTypesOfTheColumns)
+{
+    tst::Scratch s("query");
+    Database db = seeded(s);
+    Result r = db.exec("SELECT id, name, pay * 2 AS doubled FROM staff WHERE id = 1");
+    CHECK_EQ(r.declaredTypes().size(), std::size_t(3));
+    CHECK_EQ(r.declaredTypes()[0], std::string("INTEGER"));
+    CHECK_EQ(r.declaredTypes()[1], std::string("TEXT"));
+    CHECK_EQ(r.declaredTypes()[2], std::string());
+    CHECK(db.exec("INSERT INTO staff VALUES (6, 'x', 'y', 1)").declaredTypes().empty());
+}
+
 TEST(filtersWithTheUsualOperators)
 {
     tst::Scratch s("query");

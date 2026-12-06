@@ -249,27 +249,45 @@ bool parseTransactionRequest(const std::uint8_t* data, std::size_t size, Transac
 
 // -------------------------------------------------------------- replies ----
 
-/// The wire type of a result column. The engine gives values, not types: the server picks the type that holds every
-/// value of the column (see describe()).
+/// The wire type of a result column (see describe()).
 enum class Kind : std::uint8_t
 {
-    Int,        ///< INT
-    BigInt,     ///< BIGINT
-    Float,      ///< FLOAT
-    Text,       ///< NVARCHAR(4000)
-    TextMax,    ///< NVARCHAR(MAX)
-    Binary,     ///< VARBINARY(8000)
-    BinaryMax,  ///< VARBINARY(MAX)
-    Datetime,   ///< DATETIME2(7)
+    TinyInt,
+    SmallInt,
+    Int,
+    BigInt,
+    Bit,
+    Real,
+    Float,
+    Decimal,        ///< DECIMAL(precision, scale)
+    Money,
+    SmallMoney,
+    Text,           ///< NVARCHAR(4000)
+    TextMax,        ///< NVARCHAR(MAX)
+    Binary,         ///< VARBINARY(8000)
+    BinaryMax,      ///< VARBINARY(MAX)
+    Datetime,       ///< DATETIME
+    SmallDatetime,  ///< SMALLDATETIME
+    Datetime2,      ///< DATETIME2(7)
+    Date,
+    Time,           ///< TIME(7)
+    Guid,           ///< UNIQUEIDENTIFIER
 };
 
 struct Column
 {
     std::string name;
     Kind kind = Kind::Int;
+    std::uint8_t precision = 0, scale = 0;  ///< Kind::Decimal
 };
 
-/// The columns of a result set, each with the narrowest type that holds all of its values.
+/// The type of a column from its declaration ("DECIMAL(18,2)", "NVARCHAR(40)"); false for a declaration that maps
+/// to no wire type. A text type gives Kind::Text: describe() picks Kind::TextMax for long values.
+bool declaredKind(std::string_view declaration, Column& out);
+/// True when `value` can go to the client in the type of `column` (NULL always can).
+bool fits(const Column& column, const Value& value);
+/// The columns of a result set. A column gets the type of its declaration when all of its values fit that type; an
+/// expression, and a column with a value that does not fit, get the narrowest type that holds all of its values.
 std::vector<Column> describe(const Result& result);
 
 /// Writes the tokens of a reply.
@@ -304,8 +322,9 @@ private:
     void utf16(std::string_view text);  ///< UTF-16LE, no length
     void bVarChar(std::string_view text);
     void usVarChar(std::string_view text);
-    void typeInfo(Kind kind);
-    void value(Kind kind, const Value& v);
+    void typeInfo(const Column& column);
+    void value(const Column& column, const Value& v);
+    void decimal(std::uint8_t precision, std::uint8_t scale, const Value& v);
     void plp(const std::uint8_t* data, std::size_t size);
     bool typedValue(const TypeInfo& type, const Value& v);
     std::size_t mark();          ///< a u16 length, filled in later
