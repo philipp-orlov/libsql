@@ -327,6 +327,12 @@ TEST(textIgnoresCaseAndDivisionByZeroFails)
     CHECK_EQ(flatten(db.exec("SELECT City, COUNT(*) FROM Users GROUP BY City ORDER BY City")), "Oslo|2;Rome|1");
     CHECK_EQ(only(db.exec("SELECT COUNT(DISTINCT City) FROM Users")), "2");
     CHECK_EQ(only(db.exec("SELECT COUNT(*) FROM Users WHERE Code = 'x'")), "1");
+    // The spaces at the end do not count, in a comparison and in an index.
+    CHECK_EQ(flatten(db.exec("SELECT CASE WHEN 'a' = 'A  ' THEN 1 ELSE 0 END, CASE WHEN ' a' = 'a' THEN 1 ELSE 0 END, "
+                             "CASE WHEN 'a' = 'a ' COLLATE BINARY THEN 1 ELSE 0 END")),
+             "1|0|0");
+    CHECK_EQ(only(db.exec("SELECT COUNT(*) FROM Users WHERE City = 'OSLO   ' AND Login IN ('ann ', 'BOB')")), "2");
+    CHECK_THROWS(db.exec("INSERT INTO Users VALUES ('ann  ', 'Rome', 'z')"), ErrorCode::ConstraintViolation);
     CHECK_EQ(flatten(db.exec("SELECT 'a' = 'A', 'a' < 'B', 'a' = 'A' COLLATE BINARY")), "1|1|0");
     CHECK_EQ(only(db.exec("DECLARE @a VARCHAR(5) = 'yes'; IF @a = 'YES' SELECT 1 ELSE SELECT 0")), "1");
     CHECK_EQ(only(db.exec("SELECT CHARINDEX('LO', 'hello')")), "4");

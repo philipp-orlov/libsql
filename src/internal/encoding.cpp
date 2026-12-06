@@ -131,6 +131,9 @@ void appendText(std::string& out, std::string_view s, Collation c)
             appendBytes(out, s.data(), s.size());
             return;
         case Collation::NoCase: {
+            if (kTextIgnoresTrailingSpaces)
+                while (!s.empty() && s.back() == ' ')
+                    s.remove_suffix(1);
             const std::size_t at = out.size();
             appendBytes(out, s.data(), s.size());
             for (std::size_t i = at; i < out.size(); ++i)

@@ -202,8 +202,8 @@ END
 
 | Subject | libsql |
 |---|---|
-| String comparison | A text ignores the case of the ASCII letters (`'a' = 'A'`), as SQL Server's default collation does. It does not ignore the case of other letters, or accents. `COLLATE BINARY` on a column or an expression compares bytes. The collation names of SQL Server are not known. |
-| Trailing spaces | `'a' = 'a '` is false. |
+| String comparison | A text ignores the case of the ASCII letters (`'a' = 'A'`) and the spaces at its end (`'a' = 'a '`), as SQL Server's default collation does. It does not ignore the case of other letters, or accents. `COLLATE BINARY` on a column or an expression compares bytes. The collation names of SQL Server are not known. |
+| Trailing spaces | `COLLATE BINARY` and `LIKE` do not ignore the spaces at the end of a text. |
 | `REPLACE`, `LIKE` | `LIKE` ignores the case of ASCII letters. `REPLACE` does not. |
 | Types | A column keeps a value of another type when it cannot convert it without loss (the type affinity of SQLite). `DECIMAL` is a floating-point number, not an exact decimal. A column does not cut a text to its length. |
 | `IDENTITY` | The column must be the primary key. It becomes a 64-bit integer key; seed and increment are 1. |
@@ -231,7 +231,7 @@ In the order that I would do it:
 1. Table variables and reads of the returned table in functions. A function runs in the transaction of a statement
    that reads, so it has no place to write now.
 2. `OUTPUT` in `MERGE`, an outer join to the target of `UPDATE ... FROM`, `APPLY` with a subquery.
-3. Comparison without trailing spaces, and without case for letters outside ASCII.
+3. Comparison without case for letters outside ASCII.
 4. `PIVOT`, `TOP ... PERCENT`, `WITH TIES`, `FOR XML`, `FOR JSON`, sequences (`NEXT VALUE FOR`).
 5. `INSTEAD OF` triggers, cursor variables, `sp_help` and the other system procedures.
 6. Exact `DECIMAL` arithmetic, and `DATETIMEOFFSET` with its zone.

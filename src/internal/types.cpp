@@ -629,6 +629,12 @@ int compareText(std::string_view a, std::string_view b, Collation c) noexcept
     switch (c) {
         case Collation::Binary: break;
         case Collation::NoCase: {
+            if (kTextIgnoresTrailingSpaces) {
+                while (!a.empty() && a.back() == ' ')
+                    a.remove_suffix(1);
+                while (!b.empty() && b.back() == ' ')
+                    b.remove_suffix(1);
+            }
             const std::size_t n = a.size() < b.size() ? a.size() : b.size();
             for (std::size_t i = 0; i < n; ++i) {
                 const unsigned char x = static_cast<unsigned char>(foldAscii(a[i]));

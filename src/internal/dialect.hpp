@@ -42,6 +42,8 @@ constexpr const char* dialectName(Dialect d) noexcept
 inline constexpr bool kScripts = kDialect != Dialect::Sqlite;
 /// A text compares without regard to case when nothing gives it a collation.
 inline constexpr bool kTextIgnoresCase = kMssql;
+/// The comparison that ignores case (NOCASE) ignores the spaces at the end too: 'a' = 'a '.
+inline constexpr bool kTextIgnoresTrailingSpaces = kMssql;
 /// A division by zero is an error, not NULL.
 inline constexpr bool kDivideByZeroFails = kDialect != Dialect::Sqlite;
 /// `a + b` joins two texts.
