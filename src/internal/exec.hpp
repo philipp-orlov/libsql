@@ -796,6 +796,35 @@ struct ConnectionState
     std::function<bool()> commitHook;
     /// Called after a write transaction rolled back.
     std::function<void()> rollbackHook;
+
+    /// What a Transact-SQL batch keeps between its statements (SQL_DIALECT=mssql).
+    struct TsqlError
+    {
+        int number = 0;
+        int severity = 0;
+        int state = 0;
+        std::string message;
+    };
+    struct Tsql
+    {
+        std::int64_t rowCount = 0;  ///< @@ROWCOUNT
+        int tranCount = 0;          ///< @@TRANCOUNT
+        int nestLevel = 0;          ///< @@NESTLEVEL
+        int lastError = 0;          ///< @@ERROR
+        /// The errors of the CATCH blocks that run now, innermost last (ERROR_MESSAGE and the others).
+        std::vector<TsqlError> handling;
+        /// The error that THROW or RAISERROR is raising: the C++ exception carries only its message.
+        TsqlError thrown;
+        bool thrownSet = false;
+        /// PRINT, and RAISERROR below severity 11.
+        std::function<void(std::string_view)> onMessage;
+        /// The session of the statement that runs now, and its transaction (a TxnImpl).
+        Session* session = nullptr;
+        void* txn = nullptr;
+        void* owner = nullptr;  ///< the DatabaseImpl
+        /// Finds a function of the database for the planner, as a function of this connection.
+        const FunctionDef* (*findFunction)(Session&, std::string_view name, int argc) = nullptr;
+    } tsql;
 };
 
 /// One open store (main, temp or attached) inside a session.

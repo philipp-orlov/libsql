@@ -25,6 +25,8 @@
             throw Error(ErrorCode::Unsupported, "no such module: " + module);
         }
         bool unique = acceptKeyword("UNIQUE");
+        if (kMssql && !acceptKeyword("CLUSTERED"))
+            acceptKeyword("NONCLUSTERED");
         expectKeyword("INDEX");
         CreateIndexStmt s;
         s.unique = unique;
@@ -33,8 +35,16 @@
         expectKeyword("ON");
         s.table = name();
         s.columns = indexedColumns();
+        if (kMssql && cur().isKeyword("INCLUDE") && peek().isPunct("(")) {
+            ++at_;
+            skipParenthesized();
+        }
         if (acceptKeyword("WHERE"))
             s.where = expr();
+        if (kMssql && cur().isKeyword("WITH") && peek().isPunct("(")) {
+            ++at_;
+            skipParenthesized();
+        }
         return s;
     }
 
@@ -121,6 +131,9 @@
             e->end = prevEnd();
             return e;
         }
+        // DEFAULT GETDATE(): a call needs no parentheses around it.
+        if (kMssql && cur().kind == Tok::Identifier && !cur().quoted && peek().isPunct("("))
+            return primary();
         if (cur().isPunct("-") || cur().isPunct("+")) {
             const bool neg = cur().isPunct("-");
             ++at_;
@@ -174,6 +187,8 @@
                 ++at_;
                 expectKeyword("KEY");
                 c.primaryKey = true;
+                if (kMssql && !acceptKeyword("CLUSTERED"))
+                    acceptKeyword("NONCLUSTERED");
                 if (acceptKeyword("DESC"))
                     c.pkDesc = true;
                 else
@@ -188,8 +203,15 @@
             } else if (cur().isKeyword("NULL")) {
                 ++at_;
                 (void)onConflict();
+            } else if (kMssql && cur().isKeyword("IDENTITY")) {
+                ++at_;
+                if (cur().isPunct("("))
+                    skipParenthesized();
+                c.identity = true;
             } else if (acceptKeyword("UNIQUE")) {
                 c.unique = true;
+                if (kMssql && !acceptKeyword("CLUSTERED"))
+                    acceptKeyword("NONCLUSTERED");
                 c.uniqueConflict = onConflict();
             } else if (acceptKeyword("CHECK")) {
                 expectPunct("(");
@@ -233,6 +255,8 @@
         s.temp = temp;
         s.ifNotExists = acceptIfNotExists();
         qualifiedName(s.schema, s.name, &s.nameBegin);
+        if (kMssql && s.name[0] == '#')
+            s.temp = true;
         if (acceptKeyword("AS")) {
             s.asSelect = std::make_unique<SelectStmt>(selectStatement());
             return s;
@@ -254,12 +278,16 @@
                     ++at_;
                     expectKeyword("KEY");
                     tc.kind = TableConstraint::Kind::PrimaryKey;
+                    if (kMssql && !acceptKeyword("CLUSTERED"))
+                        acceptKeyword("NONCLUSTERED");
                     tc.columns = indexedColumns();
                     if (acceptKeyword("AUTOINCREMENT"))
                         tc.autoincrement = true;
                     tc.conflict = onConflict();
                 } else if (acceptKeyword("UNIQUE")) {
                     tc.kind = TableConstraint::Kind::Unique;
+                    if (kMssql && !acceptKeyword("CLUSTERED"))
+                        acceptKeyword("NONCLUSTERED");
                     tc.columns = indexedColumns();
                     tc.conflict = onConflict();
                 } else if (acceptKeyword("CHECK")) {
@@ -306,6 +334,39 @@
             }
             if (!acceptPunct(","))
                 break;
+        }
+        if (kMssql) {
+            // An IDENTITY column is the integer key of its row: the engine gives the next number.
+            for (ColumnDef& c : s.columns) {
+                if (!c.identity)
+                    continue;
+                c.type = "INTEGER";
+                if (c.primaryKey) {
+                    c.autoincrement = true;
+                    continue;
+                }
+                bool keyed = false;
+                for (TableConstraint& tc : s.constraints) {
+                    if (tc.kind == TableConstraint::Kind::PrimaryKey && tc.columns.size() == 1 && tc.columns[0].expr &&
+                        tc.columns[0].expr->kind == ExprKind::Column && equalsNoCase(tc.columns[0].expr->name, c.name)) {
+                        tc.autoincrement = true;
+                        keyed = true;
+                    }
+                }
+                if (!keyed)
+                    throw Error(ErrorCode::Unsupported, "an IDENTITY column must be the primary key of its table");
+            }
+            // ON [PRIMARY], WITH (...): where and how SQL Server stores the table.
+            for (;;) {
+                if (cur().isKeyword("ON") && peek().kind == Tok::Identifier) {
+                    at_ += 2;
+                } else if (cur().isKeyword("WITH") && peek().isPunct("(")) {
+                    ++at_;
+                    skipParenthesized();
+                } else {
+                    break;
+                }
+            }
         }
         return s;
     }
@@ -406,6 +467,10 @@
             s.kind = DropStmt::Kind::Index;
         else if (acceptKeyword("VIEW"))
             s.kind = DropStmt::Kind::View;
+        else if (kMssql && (acceptKeyword("PROCEDURE") || acceptKeyword("PROC")))
+            s.kind = DropStmt::Kind::Procedure;
+        else if (kMssql && acceptKeyword("FUNCTION"))
+            s.kind = DropStmt::Kind::Function;
         else {
             expectKeyword("TRIGGER");
             s.kind = DropStmt::Kind::Trigger;

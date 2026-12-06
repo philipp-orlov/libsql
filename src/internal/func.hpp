@@ -192,6 +192,7 @@ void registerAggregateFunctions(FunctionRegistry& r);  // func_aggregate.cpp
 void registerJsonFunctions(FunctionRegistry& r);       // func_json.cpp
 void registerDateFunctions(FunctionRegistry& r);       // func_date.cpp
 void registerPrintfFunctions(FunctionRegistry& r);     // func_printf.cpp
+void registerTsqlFunctions(FunctionRegistry& r);       // func_tsql.cpp (SQL_DIALECT=mssql)
 
 /// SQLite's printf, shared by printf()/format() and anything else that wants
 /// it. `argv` supplies the arguments for the conversions after the format.

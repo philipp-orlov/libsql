@@ -8,6 +8,7 @@
 //
 //   'o' + lower(name)   table, index or view: kind, name, table, id, sql
 //   'g' + lower(name)   trigger: name, table, id, sql
+//   'R' + lower(name)   stored procedure ('P') or function ('F'): name, id, sql
 //   'a' + id            AUTOINCREMENT high-water mark (sqlite_sequence)
 //   'p' + name          persistent pragma (user_version, application_id)
 //   'v'                 schema version, bumped by every DDL statement
@@ -61,6 +62,7 @@ public:
     {
         return schema_->findTrigger(name);
     }
+    const Routine* findRoutine(std::string_view name) const noexcept { return schema_->findRoutine(name); }
 
     // --- DDL: each writes its records and edits this transaction's schema ---
     std::uint64_t newId();
@@ -72,6 +74,8 @@ public:
     void dropIndex(std::string_view name);  ///< and its entries
     void dropView(std::string_view name);
     void dropTrigger(std::string_view name);
+    void addRoutine(Routine r);
+    void dropRoutine(std::string_view name);
     /// Replaces a table's definition (ALTER TABLE): same id and data.
     void replaceTable(std::string_view oldName, Table t);
     void replaceIndex(std::string_view oldName, Index ix);

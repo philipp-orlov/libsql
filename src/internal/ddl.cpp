@@ -448,6 +448,33 @@ struct CreateTriggerPlan final : ExecPlan
     }
 };
 
+/// CREATE or ALTER of a stored procedure or a function: the catalog keeps the text.
+struct CreateRoutinePlan final : ExecPlan
+{
+    Program* p = nullptr;
+    std::int64_t run(Ctx& c, ResultBuilder*) override
+    {
+        Session& s = *c.session;
+        auto& st = std::get<CreateRoutineStmt>(p->node->body);
+        Catalog& cat = s.catalog(0);
+        const Routine* old = cat.findRoutine(st.name);
+        if (st.mustExist && !old)
+            error("Invalid object name '" + st.name + "'.");
+        if ((old && !st.orAlter && !st.mustExist) || (old && old->function != st.function) || cat.findTable(st.name) ||
+            cat.findView(st.name))
+            error("There is already an object named '" + st.name + "' in the database.");
+        if (old)
+            cat.dropRoutine(st.name);
+        Routine r;
+        r.name = st.name;
+        r.function = st.function;
+        r.sql = p->text.substr(p->node->begin, p->node->end - p->node->begin);
+        r.id = cat.newId();
+        cat.addRoutine(std::move(r));
+        return 0;
+    }
+};
+
 struct DropPlan final : ExecPlan
 {
     Program* p = nullptr;
@@ -542,6 +569,22 @@ struct DropPlan final : ExecPlan
                 for (const std::string& n : doomed)
                     cat.dropTrigger(n);
                 cat.dropView(st.name);
+                return 0;
+            }
+            case DropStmt::Kind::Procedure:
+            case DropStmt::Kind::Function: {
+                const bool function = st.kind == DropStmt::Kind::Function;
+                const int i = find([&](Catalog& cat) {
+                    const Routine* r = cat.findRoutine(st.name);
+                    return r && r->function == function;
+                });
+                if (i < 0) {
+                    if (st.ifExists)
+                        return 0;
+                    error("Cannot drop the " + std::string(function ? "function" : "procedure") + " '" + st.name +
+                          "', because it does not exist.");
+                }
+                s.catalog(std::size_t(i)).dropRoutine(st.name);
                 return 0;
             }
             case DropStmt::Kind::Trigger: {
@@ -1147,6 +1190,11 @@ std::unique_ptr<ExecPlan> planDdl(Program& p, Session& s)
     }
     if (std::holds_alternative<CreateTriggerStmt>(body)) {
         auto plan = std::make_unique<CreateTriggerPlan>();
+        plan->p = &p;
+        return plan;
+    }
+    if (std::holds_alternative<CreateRoutineStmt>(body)) {
+        auto plan = std::make_unique<CreateRoutinePlan>();
         plan->p = &p;
         return plan;
     }

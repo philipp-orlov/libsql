@@ -1,0 +1,646 @@
+// Included in database.cpp: how a Transact-SQL batch runs (SQL_DIALECT=mssql).
+//
+// The parser gives a batch as a flat list of statements, some with a step (ScriptStep): a jump, an assignment,
+// a call. The variables of the batch are its parameter slots. A stored procedure or a function is a batch of its
+// own, made from the text in the catalog, with slots of its own.
+
+struct ScriptEnv
+{
+    std::shared_ptr<DatabaseImpl> dbp;
+    /// A transaction that the batch cannot end: a Transaction of the caller's, or the transaction of the statement
+    /// that calls a function.
+    TxnImpl* fixed = nullptr;
+    bool function = false;
+    /// The transaction of the statements that run outside BEGIN TRANSACTION. It commits at the end of the batch.
+    Parked implicit;
+    const RowVisitor* each = nullptr;
+    Result rows;     ///< the last result set
+    bool anyRows = false;
+    Result written;  ///< the result of the last statement that gave no result set
+    int depth = 0;
+};
+
+struct ScriptReturn
+{
+    bool returned = false;
+    Value value;
+};
+
+void runScript(ScriptEnv& env, Batch& b, std::vector<Value>& vars, ScriptReturn& ret);
+
+TxnImpl& scriptTxn(ScriptEnv& env)
+{
+    DatabaseImpl& db = *env.dbp;
+    if (env.fixed)
+        return *env.fixed;
+    if (db.sqlTxn)
+        return *db.sqlTxn;
+    if (!env.implicit.t)
+        env.implicit.t = newTxn(env.dbp, db.readOnly);
+    return *env.implicit.t;
+}
+
+void scriptTransaction(ScriptEnv& env, const TransactionStmt& st)
+{
+    DatabaseImpl& db = *env.dbp;
+    ConnectionState::Tsql& ts = db.conn.tsql;
+    bool done = false;
+    if (env.fixed) {
+        if (env.function)
+            throw Error(ErrorCode::Runtime, "a function cannot control a transaction");
+        if (st.kind == TransactionStmt::Kind::Begin || st.kind == TransactionStmt::Kind::Commit ||
+            st.kind == TransactionStmt::Kind::Rollback)
+            throw Error(ErrorCode::BadTransaction, "use Transaction::commit() or rollback()");
+        savepointControl(*env.fixed, st, done);
+        return;
+    }
+    const auto end = [&] {
+        park(std::move(db.sqlTxn));
+        ts.tranCount = 0;
+    };
+    switch (st.kind) {
+        case TransactionStmt::Kind::Begin: {
+            if (db.sqlTxn) {
+                ++ts.tranCount;
+                return;
+            }
+            if (env.implicit.t) {
+                commit(*env.implicit.t);
+                park(std::move(env.implicit.t));
+            }
+            auto t = newTxn(env.dbp, db.readOnly);
+            t->sql = true;
+            if (st.mode != 0) {
+                if (db.readOnly)
+                    throw Error(ErrorCode::ReadOnly, "attempt to write a readonly database");
+                start(*t, true);
+            }
+            adoptSqlTxn(db, std::move(t));
+            ts.tranCount = 1;
+            return;
+        }
+        case TransactionStmt::Kind::Commit:
+            if (!db.sqlTxn)
+                throw Error(ErrorCode::Runtime, "The COMMIT TRANSACTION request has no corresponding BEGIN TRANSACTION.");
+            if (ts.tranCount > 1) {
+                --ts.tranCount;
+                return;
+            }
+            if (db.running)
+                throw Error(ErrorCode::Busy, "cannot commit transaction - SQL statements in progress");
+            commit(*db.sqlTxn);
+            end();
+            return;
+        case TransactionStmt::Kind::Rollback:
+            if (!db.sqlTxn)
+                throw Error(ErrorCode::Runtime, "The ROLLBACK TRANSACTION request has no corresponding BEGIN TRANSACTION.");
+            if (db.running)
+                throw Error(ErrorCode::Busy, "cannot rollback transaction - SQL statements in progress");
+            end();
+            return;
+        case TransactionStmt::Kind::RollbackTo:
+            if (!db.sqlTxn)
+                throw Error(ErrorCode::Runtime, "The ROLLBACK TRANSACTION request has no corresponding BEGIN TRANSACTION.");
+            try {
+                savepointControl(*db.sqlTxn, st, done);
+            } catch (const Error&) {
+                // No savepoint has the name: it is the name of the transaction.
+                end();
+                return;
+            }
+            if (done)
+                end();
+            return;
+        case TransactionStmt::Kind::Savepoint:
+            // With no transaction, the savepoint starts one, as in SQLite.
+            if (!db.sqlTxn) {
+                if (env.implicit.t) {
+                    commit(*env.implicit.t);
+                    park(std::move(env.implicit.t));
+                }
+                auto t = newTxn(env.dbp, db.readOnly);
+                t->sql = true;
+                t->bySavepoint = true;
+                adoptSqlTxn(db, std::move(t));
+                ts.tranCount = 1;
+            }
+            savepointControl(*db.sqlTxn, st, done);
+            return;
+        default:
+            if (!db.sqlTxn)
+                throw Error(ErrorCode::Runtime, "no such savepoint: " + st.name);
+            if (db.running)
+                throw Error(ErrorCode::Busy, "cannot release savepoint - SQL statements in progress");
+            savepointControl(*db.sqlTxn, st, done);
+            if (done)
+                end();
+            return;
+    }
+}
+
+/// Runs statement k. The rows of a step's hidden SELECT do not go to the caller's row function.
+Result scriptStatement(ScriptEnv& env, Batch& b, std::size_t k, const std::vector<Value>& vars, bool visible)
+{
+    DatabaseImpl& db = *env.dbp;
+    const StatementMeta& m = b.meta[k];
+    if (m.control) {
+        scriptTransaction(env, *b.controls[k]);
+        return Result();
+    }
+    if (m.connection)
+        throw Error(ErrorCode::Unsupported, "ATTACH, DETACH and VACUUM run only as a batch of their own");
+    const RowVisitor* each = visible ? env.each : nullptr;
+    if (env.fixed) {
+        if (env.function && (m.mutating || m.writesPragma))
+            throw Error(ErrorCode::Runtime, "a function cannot change the database");
+        return runOne(b, k, *env.fixed, vars, !env.function, each);
+    }
+    TxnImpl& t = scriptTxn(env);
+    try {
+        return runOne(b, k, t, vars, true, each);
+    } catch (...) {
+        if (t.doomed) {
+            if (&t == db.sqlTxn.get()) {
+                park(std::move(db.sqlTxn));
+                db.conn.tsql.tranCount = 0;
+            } else {
+                park(std::move(env.implicit.t));
+            }
+        }
+        throw;
+    }
+}
+
+/// The session of the transaction that the batch runs in now, for a look at the catalog.
+Session& scriptSession(ScriptEnv& env)
+{
+    TxnImpl& t = scriptTxn(env);
+    ensureStarted(t, false);
+    refreshSession(t);
+    return t.session;
+}
+
+std::shared_ptr<CompiledRoutine> compiledRoutine(ScriptEnv& env, Session& s, std::string_view name, bool function)
+{
+    DatabaseImpl& db = *env.dbp;
+    const Routine* r = s.stores.empty() || !s.stores[0].catalog ? nullptr : s.catalog(0).findRoutine(name);
+    if (!r || r->function != function)
+        return nullptr;
+    const std::string key = toLower(name);
+    std::shared_ptr<CompiledRoutine>& slot = db.routines[key];
+    if (slot && slot->id == r->id)
+        return slot;
+    auto c = std::make_shared<CompiledRoutine>();
+    c->id = r->id;
+    c->name = r->name;
+    c->def = parseRoutine(r->sql);
+    c->body = r->sql.substr(c->def.bodyBegin, c->def.bodyEnd - c->def.bodyBegin);
+    auto first = std::make_unique<Batch>(c->body, db.options.arenaBlock);
+    for (const RoutineParam& p : c->def.params) {
+        int at = -1;
+        for (std::size_t i = 0; i < first->parameterNames.size(); ++i)
+            if (equalsNoCase(first->parameterNames[i], p.name))
+                at = int(i);
+        c->slots.push_back(at);
+        Value v;
+        if (p.hasDefault) {
+            ExprPtr e = parseExpression(p.defaultSql);
+            v = evalConstant(db, *e, {});
+        }
+        c->defaults.push_back(std::move(v));
+    }
+    c->idle.push_back(std::move(first));
+    slot = c;
+    return c;
+}
+
+constexpr int kMaxRoutineDepth = 32;
+
+/// A body of the routine for one call; it goes back when the call ends.
+struct BodyLease
+{
+    std::shared_ptr<CompiledRoutine> routine;
+    std::unique_ptr<Batch> body;
+    BodyLease(std::shared_ptr<CompiledRoutine> r, std::size_t arenaBlock) : routine(std::move(r))
+    {
+        if (routine->idle.empty()) {
+            body = std::make_unique<Batch>(routine->body, arenaBlock);
+        } else {
+            body = std::move(routine->idle.back());
+            routine->idle.pop_back();
+        }
+    }
+    ~BodyLease()
+    {
+        if (routine->idle.size() < std::size_t(kMaxRoutineDepth))
+            routine->idle.push_back(std::move(body));
+    }
+};
+
+struct Nested
+{
+    ScriptEnv& env;
+    ConnectionState::Tsql& ts;
+    Nested(ScriptEnv& e, ConnectionState::Tsql& t) : env(e), ts(t)
+    {
+        if (env.depth >= kMaxRoutineDepth)
+            throw Error(ErrorCode::Runtime, "Maximum stored procedure, function, trigger, or view nesting level exceeded "
+                                            "(limit " + std::to_string(kMaxRoutineDepth) + ").");
+        ++env.depth;
+        ++ts.nestLevel;
+    }
+    ~Nested()
+    {
+        --env.depth;
+        --ts.nestLevel;
+    }
+};
+
+/// A value given to a parameter of the type: a text that is a number becomes the number, as a column does it.
+void bindAs(Value& v, const std::string& type)
+{
+    if (!v.isNull())
+        applyAffinity(v, affinityOfTypeName(type));
+}
+
+void execProcedure(ScriptEnv& env, const ScriptStep& step, const Row* args, std::vector<Value>& vars)
+{
+    DatabaseImpl& db = *env.dbp;
+    std::shared_ptr<CompiledRoutine> r = compiledRoutine(env, scriptSession(env), step.name, false);
+    if (!r)
+        throw Error(ErrorCode::Runtime, "Could not find stored procedure '" + step.name + "'.");
+    const std::vector<RoutineParam>& params = r->def.params;
+    std::vector<int> argOf(params.size(), -1), paramOf(step.names.size(), -1);
+    std::size_t positional = 0;
+    for (std::size_t i = 0; i < step.names.size(); ++i) {
+        std::size_t p = params.size();
+        if (step.names[i].empty()) {
+            p = positional++;
+        } else {
+            for (std::size_t k = 0; k < params.size(); ++k)
+                if (equalsNoCase(params[k].name, step.names[i]))
+                    p = k;
+        }
+        if (p >= params.size())
+            throw Error(ErrorCode::Runtime, step.names[i].empty()
+                                                ? "Procedure or function " + r->name + " has too many arguments specified."
+                                                : step.names[i] + " is not a parameter for procedure " + r->name + ".");
+        if (step.slots[i] != ScriptStep::kNoSlot && !params[p].output)
+            throw Error(ErrorCode::Runtime, "The formal parameter \"" + params[p].name +
+                                                "\" was not declared as an OUTPUT parameter, but the actual parameter "
+                                                "passed in requested output.");
+        argOf[p] = int(i);
+        paramOf[i] = int(p);
+    }
+    BodyLease lease(r, db.options.arenaBlock);
+    std::vector<Value> local(lease.body->parameters);
+    for (std::size_t p = 0; p < params.size(); ++p) {
+        Value v;
+        if (argOf[p] >= 0)
+            v = args->at(std::size_t(argOf[p]));
+        else if (params[p].hasDefault)
+            v = r->defaults[p];
+        else
+            throw Error(ErrorCode::Runtime, "Procedure or function '" + r->name + "' expects parameter '" + params[p].name +
+                                                "', which was not supplied.");
+        bindAs(v, params[p].type);
+        if (r->slots[p] >= 0)
+            local[std::size_t(r->slots[p])] = std::move(v);
+    }
+    ScriptReturn ret;
+    {
+        const Nested nested(env, db.conn.tsql);
+        runScript(env, *lease.body, local, ret);
+    }
+    for (std::size_t i = 0; i < step.slots.size(); ++i) {
+        if (step.slots[i] == ScriptStep::kNoSlot)
+            continue;
+        const int slot = r->slots[std::size_t(paramOf[i])];
+        if (slot >= 0)
+            vars[step.slots[i]] = local[std::size_t(slot)];
+    }
+    if (step.resultSlot != ScriptStep::kNoSlot)
+        vars[step.resultSlot] = ret.returned && !ret.value.isNull() ? ret.value : Value(std::int64_t(0));
+}
+
+/// EXEC (text), and sp_executesql text, declarations, arguments: the text runs as a batch with variables of its own.
+void execText(ScriptEnv& env, const ScriptStep& step, const Row* args, std::vector<Value>& vars)
+{
+    DatabaseImpl& db = *env.dbp;
+    if (!args || args->at(0).isNull())
+        return;
+    const std::string text = args->at(0).toText();
+    const auto batch = std::make_shared<Batch>(text, db.options.arenaBlock);
+    std::vector<Value> local(batch->parameters);
+    // The names of sp_executesql's declarations, in order, for the arguments given by position.
+    std::vector<std::string> declared;
+    if (step.names.size() > 1 && !args->at(1).isNull()) {
+        const std::string decl = args->at(1).toText();
+        for (std::size_t i = 0; i < decl.size(); ++i) {
+            if (decl[i] != '@')
+                continue;
+            std::size_t end = i + 1;
+            while (end < decl.size() && (std::isalnum(static_cast<unsigned char>(decl[end])) || decl[end] == '_'))
+                ++end;
+            declared.push_back(decl.substr(i, end - i));
+            i = decl.find(',', end);
+            if (i == std::string::npos)
+                break;
+        }
+    }
+    std::vector<int> slotOf(step.names.size(), -1);
+    for (std::size_t i = 2; i < step.names.size(); ++i) {
+        const std::string& name = !step.names[i].empty() ? step.names[i]
+                                  : i - 2 < declared.size() ? declared[i - 2]
+                                                            : step.names[i];
+        for (std::size_t k = 0; k < batch->parameterNames.size(); ++k)
+            if (equalsNoCase(batch->parameterNames[k], name))
+                slotOf[i] = int(k);
+        if (slotOf[i] >= 0)
+            local[std::size_t(slotOf[i])] = args->at(i);
+    }
+    ScriptReturn ret;
+    {
+        const Nested nested(env, db.conn.tsql);
+        runScript(env, *batch, local, ret);
+    }
+    for (std::size_t i = 2; i < step.slots.size(); ++i)
+        if (step.slots[i] != ScriptStep::kNoSlot && slotOf[i] >= 0)
+            vars[step.slots[i]] = local[std::size_t(slotOf[i])];
+}
+
+/// The Transact-SQL number, severity and state of an error.
+ConnectionState::TsqlError scriptError(ConnectionState::Tsql& ts, const Error& e)
+{
+    ConnectionState::TsqlError info;
+    if (ts.thrownSet && ts.thrown.message == e.what()) {
+        info = ts.thrown;
+        ts.thrownSet = false;
+        return info;
+    }
+    ts.thrownSet = false;
+    info.message = e.what();
+    info.severity = 16;
+    info.state = 1;
+    switch (e.code()) {
+        case ErrorCode::ConstraintViolation:
+            info.number = e.constraint() == Constraint::NotNull ? 515
+                          : e.constraint() == Constraint::PrimaryKey || e.constraint() == Constraint::Unique ? 2627
+                                                                                                           : 547;
+            break;
+        case ErrorCode::NoSuchTable: info.number = 208; break;
+        case ErrorCode::NoSuchColumn: info.number = 207; break;
+        case ErrorCode::SyntaxError: info.number = 102; break;
+        case ErrorCode::TypeMismatch: info.number = 245; break;
+        default: info.number = 50000; break;
+    }
+    return info;
+}
+
+[[noreturn]] void scriptThrow(ConnectionState::Tsql& ts, ConnectionState::TsqlError info)
+{
+    ts.thrown = std::move(info);
+    ts.thrownSet = true;
+    throw Error(ErrorCode::Runtime, ts.thrown.message);
+}
+
+/// RAISERROR's message: %d, %i, %s and %% of printf, with the arguments from column 3 on.
+std::string raiserrorText(const Row& row, std::size_t columns)
+{
+    const std::string format = row.at(0).isNull() ? std::string() : row.at(0).toText();
+    std::string out;
+    std::size_t arg = 3;
+    for (std::size_t i = 0; i < format.size(); ++i) {
+        if (format[i] != '%' || i + 1 >= format.size()) {
+            out += format[i];
+            continue;
+        }
+        const char c = format[++i];
+        if (c == '%')
+            out += '%';
+        else if ((c == 'd' || c == 'i' || c == 's' || c == 'u') && arg < columns)
+            out += row.at(arg).isNull() ? std::string("(null)") : row.at(arg).toText(), ++arg;
+        else
+            out += '%', out += c;
+    }
+    return out;
+}
+
+void runScript(ScriptEnv& env, Batch& b, std::vector<Value>& vars, ScriptReturn& ret)
+{
+    DatabaseImpl& db = *env.dbp;
+    ConnectionState::Tsql& ts = db.conn.tsql;
+    struct Try
+    {
+        std::size_t begin, end, handler;
+    };
+    std::vector<Try> tries;
+    // The CATCH blocks of this batch that an error or a RETURN leaves give their errors back.
+    struct Handling
+    {
+        ConnectionState::Tsql& ts;
+        std::size_t base;
+        ~Handling() { ts.handling.resize(base); }
+    } handling{ts, ts.handling.size()};
+    const std::size_t n = b.meta.size();
+    for (std::size_t pc = 0; pc < n;) {
+        const ScriptStep* step = b.steps[pc].get();
+        std::size_t next = pc + 1;
+        try {
+            if (!step) {
+                Result r = scriptStatement(env, b, pc, vars, true);
+                if (!b.meta[pc].control) {
+                    if (!r.columns().empty()) {
+                        ts.rowCount = std::int64_t(r.size());
+                        env.rows = std::move(r);
+                        env.anyRows = true;
+                    } else {
+                        ts.rowCount = std::int64_t(r.changes());
+                        env.written = std::move(r);
+                    }
+                }
+                ts.lastError = 0;
+                pc = next;
+                continue;
+            }
+            Result r;
+            if (step->query)
+                r = scriptStatement(env, b, pc, vars, false);
+            const Row* row = r.empty() ? nullptr : &r.at(r.size() - 1);
+            const std::size_t columns = r.columns().size();
+            switch (step->kind) {
+                case ScriptStep::Kind::Nop: break;
+                case ScriptStep::Kind::Assign:
+                    // With no row, the variables keep their values.
+                    if (row)
+                        for (std::size_t i = 0; i < step->slots.size(); ++i)
+                            vars[step->slots[i]] = row->at(i);
+                    ts.rowCount = std::int64_t(r.size());
+                    break;
+                case ScriptStep::Kind::Branch:
+                    if (!row || !row->at(0).truthy())
+                        next = step->target;
+                    break;
+                case ScriptStep::Kind::Jump: next = step->target; break;
+                case ScriptStep::Kind::Return:
+                    ret.returned = true;
+                    if (row)
+                        ret.value = row->at(0);
+                    return;
+                case ScriptStep::Kind::Print:
+                    if (ts.onMessage)
+                        ts.onMessage(row && !row->at(0).isNull() ? row->at(0).toText() : std::string());
+                    break;
+                case ScriptStep::Kind::Throw: {
+                    if (!step->query) {
+                        if (ts.handling.size() <= handling.base)
+                            throw Error(ErrorCode::Runtime, "A THROW statement with no parameters must be inside a CATCH block.");
+                        scriptThrow(ts, ts.handling.back());
+                    }
+                    ConnectionState::TsqlError info;
+                    info.number = int(row->at(0).isNull() ? 50000 : row->at(0).toInteger());
+                    info.message = row->at(1).isNull() ? std::string() : row->at(1).toText();
+                    info.state = int(row->at(2).isNull() ? 1 : row->at(2).toInteger());
+                    info.severity = 16;
+                    scriptThrow(ts, std::move(info));
+                }
+                case ScriptStep::Kind::Raiserror: {
+                    ConnectionState::TsqlError info;
+                    info.message = raiserrorText(*row, columns);
+                    info.severity = columns > 1 && !row->at(1).isNull() ? int(row->at(1).toInteger()) : 16;
+                    info.state = columns > 2 && !row->at(2).isNull() ? int(row->at(2).toInteger()) : 1;
+                    info.number = 50000;
+                    if (info.severity > 10)
+                        scriptThrow(ts, std::move(info));
+                    if (ts.onMessage)
+                        ts.onMessage(info.message);
+                    break;
+                }
+                case ScriptStep::Kind::Exec: execProcedure(env, *step, row, vars); break;
+                case ScriptStep::Kind::ExecSql: execText(env, *step, row, vars); break;
+                case ScriptStep::Kind::TryBegin: tries.push_back(Try{pc, step->end, step->target}); break;
+                case ScriptStep::Kind::TryEnd:
+                    if (!tries.empty() && tries.back().end == pc)
+                        tries.pop_back();
+                    next = step->target;
+                    break;
+                case ScriptStep::Kind::CatchEnd:
+                    if (ts.handling.size() > handling.base)
+                        ts.handling.pop_back();
+                    break;
+            }
+        } catch (const Error& e) {
+            // The TRY blocks that a jump left are over.
+            while (!tries.empty() && !(tries.back().begin < pc && pc <= tries.back().end))
+                tries.pop_back();
+            if (tries.empty() || e.code() == ErrorCode::Interrupted)
+                throw;
+            ts.handling.push_back(scriptError(ts, e));
+            ts.lastError = ts.handling.back().number;
+            next = tries.back().handler;
+            tries.pop_back();
+        }
+        pc = next;
+    }
+}
+
+/// Runs a batch the way Database::exec does: the result is the last result set, or, with none, the result of the
+/// last statement. In \`fixed\`, the batch runs in that transaction.
+Result execScript(const std::shared_ptr<DatabaseImpl>& dbp, TxnImpl* fixed, Batch& b, const std::vector<Value>& params,
+                  const RowVisitor* each, ResultConsumer* consumer)
+{
+    ScriptEnv env;
+    env.dbp = dbp;
+    env.fixed = fixed;
+    env.each = each;
+    std::vector<Value> vars(params);
+    vars.resize(b.parameters);
+    ScriptReturn ret;
+    runScript(env, b, vars, ret);
+    if (env.implicit.t)
+        commit(*env.implicit.t);
+    Result out = env.anyRows ? std::move(env.rows) : std::move(env.written);
+    if (consumer && !out.columns().empty()) {
+        Result scratch;
+        ResultBuilder replay(scratch);
+        replay.consumer = consumer;
+        replay.columns(out.columns(), out.qualifiedColumns());
+        const std::size_t width = out.columns().size();
+        for (const Row& row : out) {
+            std::vector<Value> values;
+            values.reserve(width);
+            for (std::size_t i = 0; i < width; ++i)
+                values.push_back(row.at(i));
+            replay.row(std::move(values));
+        }
+    }
+    finish(consumer, out);
+    return out;
+}
+
+/// A function of the database, called from a statement: its body runs in the transaction of that statement.
+void callRoutineFunction(DatabaseImpl& db, const std::string& name, Args argv, int argc, Value& out)
+{
+    ConnectionState::Tsql& ts = db.conn.tsql;
+    TxnImpl* t = static_cast<TxnImpl*>(ts.txn);
+    if (!t)
+        throw Error(ErrorCode::Runtime, "the function " + name + " runs only in a statement");
+    ScriptEnv env;
+    env.dbp = std::shared_ptr<DatabaseImpl>(std::shared_ptr<DatabaseImpl>(), &db);
+    env.fixed = t;
+    env.function = true;
+    env.depth = ts.nestLevel;
+    std::shared_ptr<CompiledRoutine> r = compiledRoutine(env, t->session, name, true);
+    if (!r)
+        throw Error(ErrorCode::Unsupported, "no such function: " + name);
+    const std::vector<RoutineParam>& params = r->def.params;
+    if (std::size_t(argc) != params.size())
+        throw Error(ErrorCode::Runtime, "wrong number of arguments to function " + r->name + "()");
+    BodyLease lease(r, db.options.arenaBlock);
+    std::vector<Value> local(lease.body->parameters);
+    for (std::size_t p = 0; p < params.size(); ++p) {
+        if (r->slots[p] < 0)
+            continue;
+        Value v = *argv[p];
+        v.own();
+        bindAs(v, params[p].type);
+        local[std::size_t(r->slots[p])] = std::move(v);
+    }
+    ScriptReturn ret;
+    {
+        // The statement that calls the function goes on after it: its state comes back.
+        struct Restore
+        {
+            ConnectionState::Tsql& ts;
+            Session* session;
+            void* txn;
+            std::int64_t rowCount;
+            ~Restore()
+            {
+                ts.session = session;
+                ts.txn = txn;
+                ts.rowCount = rowCount;
+            }
+        } restore{ts, ts.session, ts.txn, ts.rowCount};
+        const Nested nested(env, ts);
+        runScript(env, *lease.body, local, ret);
+    }
+    out = std::move(ret.value);
+    bindAs(out, r->def.returnType);
+}
+
+/// The planner's lookup: a function of the database becomes a function of the connection at its first use.
+const FunctionDef* routineFunction(Session& s, std::string_view name, int argc)
+{
+    ConnectionState& conn = *s.conn;
+    DatabaseImpl* db = static_cast<DatabaseImpl*>(conn.tsql.owner);
+    const Routine* r = !db || s.stores.empty() || !s.stores[0].catalog ? nullptr : s.catalog(0).findRoutine(name);
+    if (!r || !r->function)
+        return nullptr;
+    if (int(parseRoutine(r->sql).params.size()) != argc)
+        throw Error(ErrorCode::Runtime, "wrong number of arguments to function " + r->name + "()");
+    auto fn = std::make_shared<UserFunction>();
+    fn->scalar = [db, key = toLower(name)](Args argv, int count, Value& out) { callRoutineFunction(*db, key, argv, count, out); };
+    addUserFunction(conn, name, argc, std::move(fn), 0);
+    return findFunction(&conn, name, argc);
+}

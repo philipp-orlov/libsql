@@ -1,0 +1,838 @@
+// Included inside class Parser (parser.cpp): the Transact-SQL dialect (SQL_DIALECT=mssql).
+//
+// A batch becomes a flat list of statements. The control statements (IF, WHILE, TRY, RETURN, ...) become steps
+// with jumps between them (ScriptStep); a step that needs a value is a hidden SELECT of that value. A variable is
+// a parameter slot of the batch, so that every statement reads the variables as it reads bound parameters.
+
+    struct TsqlType
+    {
+        std::string base;  ///< uppercase, without the length; empty for no type
+        std::string text;  ///< as written
+        std::int64_t n = -1, scale = -1;
+    };
+
+    /// A type name: one word (or DOUBLE PRECISION), then a length or a precision and a scale.
+    TsqlType tsqlType()
+    {
+        TsqlType t;
+        const Token& first = cur();
+        if (first.kind != Tok::Identifier)
+            return t;
+        if (!first.quoted &&
+            (first.reserved || first.isKeyword("GENERATED") || first.isKeyword("IDENTITY") || first.isKeyword("COLLATE")))
+            return t;
+        t.base = take().text;
+        if (cur().isPunct(".") && peek().kind == Tok::Identifier) {
+            ++at_;
+            t.base = take().text;
+        }
+        if (equalsNoCase(t.base, "DOUBLE") && cur().isKeyword("PRECISION")) {
+            ++at_;
+            t.base += " PRECISION";
+        }
+        if (cur().isKeyword("VARYING")) {
+            ++at_;
+            t.base += " VARYING";
+        }
+        t.text = t.base;
+        if (cur().isPunct("(")) {
+            const std::uint32_t from = cur().offset;
+            ++at_;
+            if (!acceptKeyword("MAX")) {
+                if (cur().kind != Tok::Number)
+                    fail();
+                t.n = take().value.toInteger();
+                if (acceptPunct(",")) {
+                    if (cur().kind != Tok::Number)
+                        fail();
+                    t.scale = take().value.toInteger();
+                }
+            }
+            expectPunct(")");
+            t.text += std::string(text_.substr(from, prevEnd() - from));
+        }
+        for (char& c : t.base)
+            c = c >= 'a' && c <= 'z' ? char(c - 32) : c;
+        return t;
+    }
+
+    ExprPtr call(const char* fn, std::uint32_t begin, ExprPtr a, ExprPtr b = nullptr, ExprPtr c = nullptr)
+    {
+        ExprPtr e = makeExpr(ExprKind::Function);
+        e->name = fn;
+        e->begin = begin;
+        e->end = prevEnd();
+        e->list.push_back(std::move(a));
+        if (b)
+            e->list.push_back(std::move(b));
+        if (c)
+            e->list.push_back(std::move(c));
+        settle(*e);
+        return e;
+    }
+
+    /// The value of x as the type t: what CAST, CONVERT and an assignment to a variable of that type give.
+    /// The engine has four storage classes, so each type maps to one of them and to the function that gives its form.
+    ExprPtr tsqlConvert(ExprPtr x, const TsqlType& t, std::uint32_t begin)
+    {
+        const std::string& b = t.base;
+        if (b.empty())
+            return x;
+        const auto is = [&](std::initializer_list<const char*> names) {
+            for (const char* n : names)
+                if (b == n)
+                    return true;
+            return false;
+        };
+        const auto cast = [&](ExprPtr v, const std::string& type) {
+            ExprPtr e = makeExpr(ExprKind::Cast);
+            e->lhs = std::move(v);
+            e->name = type;
+            e->begin = begin;
+            e->end = prevEnd();
+            settle(*e);
+            return e;
+        };
+        const auto number = [&](std::int64_t n) { return literal(Value(n), begin); };
+        if (is({"INT", "INTEGER", "BIGINT", "SMALLINT", "TINYINT"}))
+            return cast(std::move(x), "INTEGER");
+        if (is({"BIT"})) {
+            ExprPtr e = binary(BinaryOp::Ne, cast(std::move(x), "INTEGER"), number(0));
+            e->begin = begin;
+            e->end = prevEnd();
+            return e;
+        }
+        if (is({"DECIMAL", "NUMERIC", "DEC"})) {
+            if (t.scale <= 0)
+                return cast(call("round", begin, cast(std::move(x), "REAL")), "INTEGER");
+            return call("round", begin, cast(std::move(x), "REAL"), number(t.scale));
+        }
+        if (is({"MONEY", "SMALLMONEY"}))
+            return call("round", begin, cast(std::move(x), "REAL"), number(4));
+        if (is({"FLOAT", "REAL", "DOUBLE PRECISION"}))
+            return cast(std::move(x), "REAL");
+        if (is({"CHAR", "VARCHAR", "NCHAR", "NVARCHAR", "TEXT", "NTEXT", "SYSNAME", "CHARACTER", "CHAR VARYING",
+                "CHARACTER VARYING"})) {
+            ExprPtr c = cast(std::move(x), "TEXT");
+            if (t.n >= 0)
+                return call("substr", begin, std::move(c), number(1), number(t.n));
+            return c;
+        }
+        if (is({"DATE"}))
+            return call("date", begin, std::move(x));
+        if (is({"TIME"}))
+            return call("time", begin, std::move(x));
+        if (is({"DATETIME", "DATETIME2", "SMALLDATETIME", "DATETIMEOFFSET"}))
+            return call("strftime", begin, literal(Value(std::string("%Y-%m-%d %H:%M:%f")), begin), std::move(x));
+        if (is({"UNIQUEIDENTIFIER"}))
+            return cast(std::move(x), "TEXT");
+        if (is({"BINARY", "VARBINARY", "IMAGE", "BINARY VARYING"}))
+            return cast(std::move(x), "BLOB");
+        return cast(std::move(x), t.text);
+    }
+
+    /// The Transact-SQL forms of a primary expression; null when the token starts none of them.
+    ExprPtr tsqlPrimary()
+    {
+        const Token& t = cur();
+        const std::uint32_t begin = t.offset;
+        if (t.text.size() > 2 && t.text[0] == '@' && t.text[1] == '@') {
+            ++at_;
+            ExprPtr e = makeExpr(ExprKind::Function);
+            e->name = toLower(t.text);
+            e->begin = begin;
+            e->end = prevEnd();
+            return e;
+        }
+        if (!peek().isPunct("("))
+            return nullptr;
+        if (t.isKeyword("ISNULL")) {
+            ++at_;
+            return functionCall("ifnull", begin);
+        }
+        if (t.isKeyword("COUNT_BIG")) {
+            ++at_;
+            return functionCall("count", begin);
+        }
+        if (t.isKeyword("NCHAR")) {
+            ++at_;
+            return functionCall("char", begin);
+        }
+        if (t.isKeyword("CONVERT") || t.isKeyword("TRY_CONVERT")) {
+            at_ += 2;
+            const TsqlType type = tsqlType();
+            if (type.base.empty())
+                fail();
+            expectPunct(",");
+            ExprPtr x = expr();
+            if (acceptPunct(","))
+                (void)expr();  // the style
+            expectPunct(")");
+            return tsqlConvert(std::move(x), type, begin);
+        }
+        if (t.isKeyword("TRY_CAST")) {
+            at_ += 2;
+            ExprPtr x = expr();
+            expectKeyword("AS");
+            const TsqlType type = tsqlType();
+            if (type.base.empty())
+                fail();
+            expectPunct(")");
+            return tsqlConvert(std::move(x), type, begin);
+        }
+        if (t.isKeyword("DATEADD") || t.isKeyword("DATEDIFF") || t.isKeyword("DATEPART") || t.isKeyword("DATENAME") ||
+            t.isKeyword("DATEDIFF_BIG")) {
+            ExprPtr e = makeExpr(ExprKind::Function);
+            e->name = t.isKeyword("DATEDIFF_BIG") ? "datediff" : toLower(t.text);
+            at_ += 2;
+            // The date part is a word, not a column.
+            if (cur().kind != Tok::Identifier)
+                fail();
+            const std::uint32_t at = cur().offset;
+            e->list.push_back(literal(Value(toLower(take().text)), at));
+            while (acceptPunct(","))
+                e->list.push_back(expr());
+            expectPunct(")");
+            e->begin = begin;
+            e->end = prevEnd();
+            settle(*e);
+            return e;
+        }
+        return nullptr;
+    }
+
+    /// True at a word that starts a statement or ends a block: where a statement before it ends with no ';'.
+    bool atStatementStart() const
+    {
+        const Token& t = cur();
+        if (t.kind != Tok::Identifier || t.quoted)
+            return false;
+        static const char* const kWords[] = {
+            "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "ALTER", "DROP", "TRUNCATE", "DECLARE", "SET",
+            "IF", "ELSE", "WHILE", "BEGIN", "END", "BREAK", "CONTINUE", "RETURN", "PRINT", "EXEC", "EXECUTE", "THROW",
+            "RAISERROR", "COMMIT", "ROLLBACK", "SAVE", "GO", "USE", "WITH", "GOTO", "WAITFOR", "OPEN", "CLOSE", "FETCH",
+            "DEALLOCATE"};
+        for (const char* w : kWords)
+            if (t.isKeyword(std::string_view(w)))
+                return true;
+        return false;
+    }
+    bool atStatementEnd() const { return cur().kind == Tok::End || cur().isPunct(";") || atStatementStart(); }
+
+    /// GO alone on its line: the end of a batch in a script.
+    bool goAt(std::size_t i) const
+    {
+        const Token& t = toks_[i];
+        if (!t.isKeyword("GO"))
+            return false;
+        for (std::size_t k = t.offset; k-- > 0;) {
+            const char c = text_[k];
+            if (c == '\n')
+                break;
+            if (c != ' ' && c != '\t' && c != '\r')
+                return false;
+        }
+        for (std::size_t k = t.offset + t.length; k < text_.size(); ++k) {
+            const char c = text_[k];
+            if (c == '\n')
+                break;
+            if (c != ' ' && c != '\t' && c != '\r' && c != ';')
+                return false;
+        }
+        return true;
+    }
+
+    static bool isCompoundAssign(const Token& t)
+    {
+        return t.kind == Tok::Punct && t.text.size() == 2 && t.text[1] == '=' &&
+               (t.text[0] == '+' || t.text[0] == '-' || t.text[0] == '*' || t.text[0] == '/' || t.text[0] == '%');
+    }
+    static BinaryOp compoundOp(char c)
+    {
+        switch (c) {
+            case '+': return BinaryOp::Add;
+            case '-': return BinaryOp::Sub;
+            case '*': return BinaryOp::Mul;
+            case '/': return BinaryOp::Div;
+            default: return BinaryOp::Mod;
+        }
+    }
+
+    /// @v = value or @v += value: the value to give, as the type of the variable. The slot goes to slots.
+    ExprPtr assignment(std::vector<std::uint32_t>& slots)
+    {
+        const Token& v = take();
+        const std::uint32_t begin = v.offset;
+        const std::size_t slot = parameterIndex(v.text);
+        const Token& op = take();
+        if (!op.isPunct("=") && !isCompoundAssign(op)) {
+            --at_;
+            fail();
+        }
+        ExprPtr value = expr();
+        if (!op.isPunct("=")) {
+            ExprPtr now = makeExpr(ExprKind::Parameter);
+            now->param = slot;
+            now->name = v.text;
+            now->begin = begin;
+            now->end = begin + v.length;
+            value = binary(compoundOp(op.text[0]), std::move(now), std::move(value));
+        }
+        slots.push_back(std::uint32_t(slot));
+        return slot < varTypes_.size() ? tsqlConvert(std::move(value), varTypes_[slot], begin) : std::move(value);
+    }
+
+    static ResultColumn column(ExprPtr e)
+    {
+        ResultColumn rc;
+        rc.begin = e->begin;
+        rc.end = e->end;
+        rc.expr = std::move(e);
+        return rc;
+    }
+
+    /// Adds a step. fill(step, columns) parses what the step reads; with columns, the statement is the hidden
+    /// SELECT of them.
+    template <class F>
+    std::size_t emitStep(std::vector<StatementNode>& out, ScriptStep::Kind kind, F&& fill)
+    {
+        StatementNode node;
+        node.arena = std::make_unique<Arena>(tArenaBlock);
+        node.begin = cur().offset;
+        node.step = std::make_unique<ScriptStep>();
+        node.step->kind = kind;
+        {
+            const ArenaScope scope(node.arena.get());
+            SelectStmt sel;
+            SelectCore core;
+            fill(*node.step, core.columns);
+            if (!core.columns.empty()) {
+                node.step->query = true;
+                sel.cores.push_back(std::move(core));
+            }
+            node.body = std::move(sel);
+        }
+        node.end = prevEnd();
+        out.push_back(std::move(node));
+        return out.size() - 1;
+    }
+    std::size_t emitStep(std::vector<StatementNode>& out, ScriptStep::Kind kind)
+    {
+        return emitStep(out, kind, [](ScriptStep&, std::vector<ResultColumn>&) {});
+    }
+
+    ParsedBatch tsqlAll()
+    {
+        ParsedBatch out;
+        for (;;) {
+            while (cur().isPunct(";") || goAt(at_))
+                ++at_;
+            if (cur().kind == Tok::End)
+                break;
+            tsqlStatement(out.statements);
+        }
+        if (out.statements.empty())
+            throw Error(ErrorCode::SyntaxError, "no statement to run");
+        out.parameterNames = std::move(paramNames_);
+        out.variables = std::move(declared_);
+        out.variables.resize(out.parameterNames.size());
+        return out;
+    }
+
+    void tsqlStatement(std::vector<StatementNode>& out)
+    {
+        enter();
+        const Token& t = cur();
+        if (t.isKeyword("BEGIN") && peek().isKeyword("TRY")) {
+            tryCatch(out);
+        } else if (t.isKeyword("BEGIN") && !peek().isKeyword("TRAN") && !peek().isKeyword("TRANSACTION") &&
+                   !peek().isKeyword("DISTRIBUTED") && !bareBegin()) {
+            ++at_;
+            for (;;) {
+                while (acceptPunct(";")) {
+                }
+                if (acceptKeyword("END"))
+                    break;
+                if (cur().kind == Tok::End)
+                    fail();
+                tsqlStatement(out);
+            }
+        } else if (t.isKeyword("IF")) {
+            ++at_;
+            const std::size_t branch = emitStep(out, ScriptStep::Kind::Branch,
+                                                [&](ScriptStep&, std::vector<ResultColumn>& c) { c.push_back(column(expr())); });
+            tsqlStatement(out);
+            if (cur().isPunct(";") && peek().isKeyword("ELSE"))
+                ++at_;
+            if (acceptKeyword("ELSE")) {
+                const std::size_t over = emitStep(out, ScriptStep::Kind::Jump);
+                out[branch].step->target = out.size();
+                tsqlStatement(out);
+                out[over].step->target = out.size();
+            } else {
+                out[branch].step->target = out.size();
+            }
+        } else if (t.isKeyword("WHILE")) {
+            ++at_;
+            const std::size_t top = emitStep(out, ScriptStep::Kind::Branch,
+                                             [&](ScriptStep&, std::vector<ResultColumn>& c) { c.push_back(column(expr())); });
+            loops_.push_back(Loop{top, {}});
+            tsqlStatement(out);
+            out[emitStep(out, ScriptStep::Kind::Jump)].step->target = top;
+            out[top].step->target = out.size();
+            for (std::size_t b : loops_.back().breaks)
+                out[b].step->target = out.size();
+            loops_.pop_back();
+        } else if (t.isKeyword("BREAK") || t.isKeyword("CONTINUE")) {
+            if (loops_.empty())
+                failWith("Cannot use a BREAK or a CONTINUE statement outside the scope of a WHILE statement.");
+            const bool isBreak = t.isKeyword("BREAK");
+            ++at_;
+            const std::size_t j = emitStep(out, ScriptStep::Kind::Jump);
+            if (isBreak)
+                loops_.back().breaks.push_back(j);
+            else
+                out[j].step->target = loops_.back().top;
+        } else if (t.isKeyword("DECLARE")) {
+            declare(out);
+        } else if (t.isKeyword("SET")) {
+            ++at_;
+            if (cur().kind == Tok::Parameter) {
+                emitStep(out, ScriptStep::Kind::Assign,
+                         [&](ScriptStep& st, std::vector<ResultColumn>& c) { c.push_back(column(assignment(st.slots))); });
+            } else {
+                // A session option (SET NOCOUNT ON, SET XACT_ABORT ON, ...): read, with no effect.
+                while ((cur().kind == Tok::Identifier || cur().kind == Tok::Number || cur().kind == Tok::String ||
+                        cur().isPunct(".")) &&
+                       !atStatementStart())
+                    ++at_;
+            }
+        } else if (t.isKeyword("RETURN")) {
+            ++at_;
+            emitStep(out, ScriptStep::Kind::Return, [&](ScriptStep&, std::vector<ResultColumn>& c) {
+                if (!atStatementEnd())
+                    c.push_back(column(expr()));
+            });
+        } else if (t.isKeyword("PRINT")) {
+            ++at_;
+            emitStep(out, ScriptStep::Kind::Print,
+                     [&](ScriptStep&, std::vector<ResultColumn>& c) { c.push_back(column(expr())); });
+        } else if (t.isKeyword("THROW")) {
+            ++at_;
+            emitStep(out, ScriptStep::Kind::Throw, [&](ScriptStep&, std::vector<ResultColumn>& c) {
+                if (atStatementEnd())
+                    return;
+                c.push_back(column(expr()));
+                expectPunct(",");
+                c.push_back(column(expr()));
+                expectPunct(",");
+                c.push_back(column(expr()));
+            });
+        } else if (t.isKeyword("RAISERROR")) {
+            ++at_;
+            emitStep(out, ScriptStep::Kind::Raiserror, [&](ScriptStep&, std::vector<ResultColumn>& c) {
+                expectPunct("(");
+                do
+                    c.push_back(column(expr()));
+                while (acceptPunct(","));
+                expectPunct(")");
+                if (cur().isKeyword("WITH") && peek().kind == Tok::Identifier && !peek().reserved) {
+                    ++at_;
+                    do
+                        ++at_;
+                    while (acceptPunct(","));
+                }
+            });
+        } else if (t.isKeyword("EXEC") || t.isKeyword("EXECUTE")) {
+            exec(out);
+        } else if (t.isKeyword("USE")) {
+            ++at_;
+            (void)name();
+        } else if ((t.isKeyword("CREATE") || t.isKeyword("ALTER")) && routineAhead()) {
+            createRoutine(out);
+        } else if (t.isKeyword("GOTO") || t.isKeyword("WAITFOR") || t.isKeyword("OPEN") || t.isKeyword("CLOSE") ||
+                   t.isKeyword("FETCH") || t.isKeyword("DEALLOCATE") || t.isKeyword("MERGE")) {
+            throw Error(ErrorCode::Unsupported, toLower(t.text) + " is not supported");
+        } else {
+            assign_.clear();
+            into_ = false;
+            out.push_back(statement());
+            if (!assign_.empty()) {
+                StatementNode& node = out.back();
+                const auto* sel = std::get_if<SelectStmt>(&node.body);
+                if (!sel || sel->cores.size() != 1 || sel->cores[0].columns.size() != assign_.size())
+                    failWith("A SELECT statement that assigns a value to a variable must not be combined with "
+                             "data-retrieval operations.");
+                node.step = std::make_unique<ScriptStep>();
+                node.step->kind = ScriptStep::Kind::Assign;
+                node.step->query = true;
+                node.step->slots = std::move(assign_);
+                assign_.clear();
+            }
+        }
+        leave();
+    }
+
+    /// BEGIN with nothing after it, or with a mode of SQLite's: a transaction starts, as a program written for
+    /// SQLite expects. A block always has a statement.
+    bool bareBegin() const
+    {
+        const Token& n = peek();
+        return n.kind == Tok::End || n.isPunct(";") || n.isKeyword("DEFERRED") || n.isKeyword("IMMEDIATE") ||
+               n.isKeyword("EXCLUSIVE");
+    }
+
+    bool routineAhead() const
+    {
+        std::size_t k = 1;
+        if (peek(k).isKeyword("OR") && peek(k + 1).isKeyword("ALTER"))
+            k += 2;
+        return peek(k).isKeyword("PROC") || peek(k).isKeyword("PROCEDURE") || peek(k).isKeyword("FUNCTION");
+    }
+
+    void declare(std::vector<StatementNode>& out)
+    {
+        ++at_;
+        if (cur().kind != Tok::Parameter)
+            throw Error(ErrorCode::Unsupported, "cursors are not supported");
+        do {
+            if (cur().kind != Tok::Parameter)
+                fail();
+            const Token& v = take();
+            const std::size_t slot = parameterIndex(v.text);
+            acceptKeyword("AS");
+            if (cur().isKeyword("TABLE"))
+                throw Error(ErrorCode::Unsupported, "table variables are not supported");
+            const TsqlType type = tsqlType();
+            if (type.base.empty())
+                fail();
+            if (varTypes_.size() <= slot) {
+                varTypes_.resize(slot + 1);
+                declared_.resize(slot + 1);
+            }
+            varTypes_[slot] = type;
+            declared_[slot] = 1;
+            if (cur().isPunct("=")) {
+                emitStep(out, ScriptStep::Kind::Assign, [&](ScriptStep& st, std::vector<ResultColumn>& c) {
+                    ++at_;
+                    st.slots.push_back(std::uint32_t(slot));
+                    c.push_back(column(tsqlConvert(expr(), type, v.offset)));
+                });
+            }
+        } while (acceptPunct(","));
+    }
+
+    void exec(std::vector<StatementNode>& out)
+    {
+        ++at_;
+        if (cur().isPunct("(")) {
+            emitStep(out, ScriptStep::Kind::ExecSql, [&](ScriptStep&, std::vector<ResultColumn>& c) {
+                ++at_;
+                c.push_back(column(expr()));
+                expectPunct(")");
+            });
+            return;
+        }
+        emitStep(out, ScriptStep::Kind::Exec, [&](ScriptStep& st, std::vector<ResultColumn>& c) {
+            if (cur().kind == Tok::Parameter && peek().isPunct("=")) {
+                st.resultSlot = std::uint32_t(parameterIndex(take().text));
+                ++at_;
+            }
+            if (cur().kind != Tok::Identifier)
+                fail();
+            std::string schema;
+            qualifiedName(schema, st.name);
+            if (equalsNoCase(st.name, "sp_executesql"))
+                st.kind = ScriptStep::Kind::ExecSql;
+            if (atStatementEnd())
+                return;
+            do {
+                std::string param;
+                if (cur().kind == Tok::Parameter && peek().isPunct("=")) {
+                    param = take().text;
+                    ++at_;
+                }
+                if (cur().isKeyword("DEFAULT")) {
+                    if (param.empty())
+                        throw Error(ErrorCode::Unsupported, "DEFAULT for an argument by position is not supported");
+                    ++at_;
+                    continue;
+                }
+                ExprPtr e = expr();
+                std::uint32_t slot = ScriptStep::kNoSlot;
+                if (acceptKeyword("OUTPUT") || acceptKeyword("OUT")) {
+                    if (e->kind != ExprKind::Parameter)
+                        failWith("an OUTPUT argument must be a variable");
+                    slot = std::uint32_t(e->param);
+                }
+                st.names.push_back(std::move(param));
+                st.slots.push_back(slot);
+                c.push_back(column(std::move(e)));
+            } while (acceptPunct(","));
+        });
+    }
+
+    void tryCatch(std::vector<StatementNode>& out)
+    {
+        at_ += 2;  // BEGIN TRY
+        const std::size_t begin = emitStep(out, ScriptStep::Kind::TryBegin);
+        const auto block = [&](const char* word) {
+            for (;;) {
+                while (acceptPunct(";")) {
+                }
+                if (cur().isKeyword("END") && peek().isKeyword(std::string_view(word))) {
+                    at_ += 2;
+                    return;
+                }
+                if (cur().kind == Tok::End)
+                    fail();
+                tsqlStatement(out);
+            }
+        };
+        block("TRY");
+        const std::size_t end = emitStep(out, ScriptStep::Kind::TryEnd);
+        out[begin].step->target = out.size();
+        out[begin].step->end = end;
+        while (acceptPunct(";")) {
+        }
+        expectKeyword("BEGIN");
+        expectKeyword("CATCH");
+        block("CATCH");
+        emitStep(out, ScriptStep::Kind::CatchEnd);
+        out[end].step->target = out.size();
+    }
+
+    TransactionStmt tsqlTransaction()
+    {
+        TransactionStmt s;
+        const auto tran = [&] { return acceptKeyword("TRAN") || acceptKeyword("TRANSACTION"); };
+        const auto named = [&] {
+            const Token& n = cur();
+            if (n.kind != Tok::Identifier || (!n.quoted && (n.reserved || atStatementStart())))
+                return std::string();
+            ++at_;
+            return n.text;
+        };
+        if (acceptKeyword("BEGIN")) {
+            acceptKeyword("DISTRIBUTED");
+            s.kind = TransactionStmt::Kind::Begin;
+            if (tran()) {
+                (void)named();
+                return s;
+            }
+            if (acceptKeyword("IMMEDIATE"))
+                s.mode = 1;
+            else if (acceptKeyword("EXCLUSIVE"))
+                s.mode = 2;
+            else
+                acceptKeyword("DEFERRED");
+            (void)tran();
+            return s;
+        }
+        if (acceptKeyword("COMMIT")) {
+            s.kind = TransactionStmt::Kind::Commit;
+            if (tran())
+                (void)named();
+            else
+                acceptKeyword("WORK");
+            return s;
+        }
+        if (acceptKeyword("ROLLBACK")) {
+            s.kind = TransactionStmt::Kind::Rollback;
+            if (tran()) {
+                // With a name: back to the savepoint of that name, when there is one.
+                s.name = named();
+                if (!s.name.empty())
+                    s.kind = TransactionStmt::Kind::RollbackTo;
+            } else {
+                acceptKeyword("WORK");
+            }
+            if (acceptKeyword("TO")) {
+                acceptKeyword("SAVEPOINT");
+                s.kind = TransactionStmt::Kind::RollbackTo;
+                s.name = name();
+            }
+            return s;
+        }
+        expectKeyword("SAVE");
+        if (!tran())
+            fail();
+        s.kind = TransactionStmt::Kind::Savepoint;
+        s.name = name();
+        return s;
+    }
+
+    void routineHead(RoutineDef& d)
+    {
+        if (acceptKeyword("ALTER")) {
+            d.mustExist = true;
+        } else {
+            expectKeyword("CREATE");
+            if (acceptKeyword("OR")) {
+                expectKeyword("ALTER");
+                d.orAlter = true;
+            }
+        }
+        if (acceptKeyword("FUNCTION"))
+            d.function = true;
+        else if (!acceptKeyword("PROC"))
+            expectKeyword("PROCEDURE");
+        qualifiedName(d.schema, d.name);
+        const bool paren = acceptPunct("(");
+        if (d.function && !paren)
+            fail();
+        while (cur().kind == Tok::Parameter) {
+            RoutineParam p;
+            p.name = take().text;
+            acceptKeyword("AS");
+            const TsqlType type = tsqlType();
+            if (type.base.empty())
+                fail();
+            p.type = type.text;
+            if (acceptPunct("=")) {
+                const std::uint32_t from = cur().offset;
+                (void)unary();
+                p.defaultSql = std::string(text_.substr(from, prevEnd() - from));
+                p.hasDefault = true;
+            }
+            if (acceptKeyword("OUTPUT") || acceptKeyword("OUT"))
+                p.output = true;
+            acceptKeyword("READONLY");
+            d.params.push_back(std::move(p));
+            if (!acceptPunct(","))
+                break;
+        }
+        if (paren)
+            expectPunct(")");
+        if (d.function) {
+            expectKeyword("RETURNS");
+            if (cur().isKeyword("TABLE") || cur().kind == Tok::Parameter)
+                throw Error(ErrorCode::Unsupported, "table-valued functions are not supported");
+            const TsqlType type = tsqlType();
+            if (type.base.empty())
+                fail();
+            d.returnType = type.text;
+        }
+        if (cur().isKeyword("WITH")) {
+            ++at_;
+            do {
+                if (acceptKeyword("EXECUTE") || acceptKeyword("EXEC")) {
+                    expectKeyword("AS");
+                    ++at_;
+                    continue;
+                }
+                while (cur().kind == Tok::Identifier && !cur().isKeyword("AS") && !cur().isKeyword("BEGIN"))
+                    ++at_;
+            } while (acceptPunct(","));
+        }
+        if (cur().isKeyword("FOR") && peek().isKeyword("REPLICATION"))
+            at_ += 2;
+        if (d.function)
+            acceptKeyword("AS");
+        else
+            expectKeyword("AS");
+        d.bodyBegin = cur().offset;
+    }
+
+    /// CREATE PROCEDURE and CREATE FUNCTION take the text to the end of the batch (to a GO line, in a script).
+    void createRoutine(std::vector<StatementNode>& out)
+    {
+        StatementNode node;
+        node.arena = std::make_unique<Arena>(tArenaBlock);
+        node.begin = cur().offset;
+        RoutineDef d;
+        routineHead(d);
+        std::size_t end = at_;
+        while (toks_[end].kind != Tok::End && !goAt(end))
+            ++end;
+        const std::uint32_t bodyEnd = toks_[end].kind == Tok::End ? std::uint32_t(text_.size()) : toks_[end].offset;
+        {
+            // The errors of the body show now, not at the first call.
+            Parser body(text_.substr(d.bodyBegin, bodyEnd - d.bodyBegin));
+            (void)body.tsqlAll();
+        }
+        at_ = end;
+        CreateRoutineStmt s;
+        s.function = d.function;
+        s.orAlter = d.orAlter;
+        s.mustExist = d.mustExist;
+        s.schema = std::move(d.schema);
+        s.name = std::move(d.name);
+        node.body = std::move(s);
+        node.end = prevEnd();
+        out.push_back(std::move(node));
+    }
+
+    RoutineDef routine()
+    {
+        RoutineDef d;
+        routineHead(d);
+        d.bodyEnd = std::uint32_t(text_.size());
+        return d;
+    }
+
+    static void stripPseudo(Expr& e, bool inserted, bool deleted)
+    {
+        if (e.kind == ExprKind::Column && e.schema.empty()) {
+            const bool ins = equalsNoCase(e.table, "inserted"), del = equalsNoCase(e.table, "deleted");
+            if ((ins && !inserted) || (del && !deleted))
+                throw Error(ErrorCode::Unsupported, "OUTPUT " + toLower(e.table) + " is not supported in this statement");
+            if (ins || del)
+                e.table.clear();
+        }
+        if (e.lhs)
+            stripPseudo(*e.lhs, inserted, deleted);
+        if (e.rhs)
+            stripPseudo(*e.rhs, inserted, deleted);
+        if (e.extra)
+            stripPseudo(*e.extra, inserted, deleted);
+        for (ExprPtr& x : e.list)
+            stripPseudo(*x, inserted, deleted);
+    }
+
+    /// OUTPUT inserted.a, deleted.b: the rows the statement wrote, as RETURNING gives them.
+    std::vector<ResultColumn> outputClause(bool inserted, bool deleted)
+    {
+        std::vector<ResultColumn> out;
+        if (!kMssql || !cur().isKeyword("OUTPUT"))
+            return out;
+        ++at_;
+        do {
+            ResultColumn rc;
+            rc.begin = cur().offset;
+            const bool ins = cur().isKeyword("INSERTED"), del = cur().isKeyword("DELETED");
+            if ((ins || del) && peek().isPunct(".") && peek(2).isPunct("*")) {
+                if ((ins && !inserted) || (del && !deleted))
+                    throw Error(ErrorCode::Unsupported, "OUTPUT " + toLower(cur().text) + " is not supported in this statement");
+                at_ += 3;
+                rc.star = true;
+            } else {
+                rc.expr = expr();
+                rc.end = prevEnd();
+                stripPseudo(*rc.expr, inserted, deleted);
+                if (acceptKeyword("AS"))
+                    rc.alias = alias();
+                else if (atAlias())
+                    rc.alias = alias();
+            }
+            out.push_back(std::move(rc));
+        } while (acceptPunct(","));
+        if (cur().isKeyword("INTO"))
+            throw Error(ErrorCode::Unsupported, "OUTPUT INTO is not supported");
+        return out;
+    }
+
+    /// WITH (NOLOCK) and the other table hints, and OPTION (...): read, with no effect.
+    void skipParenthesized()
+    {
+        int depth = 0;
+        do {
+            if (cur().isPunct("("))
+                ++depth;
+            else if (cur().isPunct(")"))
+                --depth;
+            else if (cur().kind == Tok::End)
+                fail();
+            ++at_;
+        } while (depth > 0);
+    }

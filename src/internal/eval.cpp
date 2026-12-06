@@ -8,6 +8,7 @@
 #include <limits>
 
 #include "base/overflow.hpp"
+#include "internal/dialect.hpp"
 #include "internal/encoding.hpp"
 #include "internal/exec.hpp"
 #include "internal/raise.hpp"
@@ -34,6 +35,13 @@ void setTruth(Value& out, bool v)
 
 void arithmetic(BinaryOp op, const Value& left, const Value& right, Value& out)
 {
+    // Transact-SQL: + joins two strings.
+    if (kMssql && op == BinaryOp::Add && left.type() == Type::Text && right.type() == Type::Text) {
+        std::string joined(left.text());
+        joined += right.text();
+        out.setText(joined);
+        return;
+    }
     // Operands that are numbers already are used where they are; only text,
     // blobs and datetimes are converted, into a cell of their own.
     Value ca, cb;

@@ -8,6 +8,7 @@
 
 
 #include "internal/cnumeric.hpp"
+#include "internal/dialect.hpp"
 #include "internal/types.hpp"
 
 namespace sql::internal {
@@ -281,6 +282,24 @@ void tokenizeInto(std::string_view text, std::vector<Token>& out)
             }
             t.kind = Tok::BlobLiteral;
             t.value = Value(std::move(bytes));
+        } else if (kMssql && (c == 'N' || c == 'n') && i + 1 < text.size() && text[i + 1] == '\'') {
+            // N'text': a Unicode string. Every string is UTF-8 here.
+            ++i;
+            std::string s;
+            if (!readQuoted(text, i, '\'', s))
+                unrecognized(text, start, text.size());
+            t.kind = Tok::String;
+            t.value = Value(std::move(s));
+        } else if (kMssql && (c == '#' || (c == '@' && i + 1 < text.size() && text[i + 1] == '@'))) {
+            // #temp and ##temp are table names; @@name is a function with no arguments.
+            while (i < text.size() && (text[i] == c))
+                ++i;
+            while (i < text.size() && isIdentChar(text[i]))
+                ++i;
+            if (i - start < 2 || (c == '@' && i - start < 3))
+                unrecognized(text, start, i);
+            t.kind = Tok::Identifier;
+            t.text.assign(text.data() + start, i - start);
         } else if (isIdentStart(c)) {
             while (i < text.size() && isIdentChar(text[i]))
                 ++i;
@@ -405,18 +424,33 @@ void tokenizeInto(std::string_view text, std::vector<Token>& out)
                 case '<': len = (n1 == '>' || n1 == '=' || n1 == '<') ? 2 : 1; break;
                 case '>': len = (n1 == '=' || n1 == '>') ? 2 : 1; break;
                 case '!':
+                    if (kMssql && (n1 == '<' || n1 == '>')) {
+                        // !< is >= and !> is <=.
+                        t.text = n1 == '<' ? ">=" : "<=";
+                        i += 2;
+                        len = 0;
+                        break;
+                    }
                     if (n1 != '=')
                         unrecognized(text, start, start + 1);
                     len = 2;
                     break;
                 case '=': len = n1 == '=' ? 2 : 1; break;
                 case '|': len = n1 == '|' ? 2 : 1; break;
-                case '(': case ')': case ',': case '.': case ';': case '*': case '+':
-                case '/': case '%': case '&': case '~': break;
+                case '+': case '*': case '/': case '%':
+                    // += -= *= /= %= assign in SET and UPDATE.
+                    len = kMssql && n1 == '=' ? 2 : 1;
+                    break;
+                case '(': case ')': case ',': case '.': case ';':
+                case '&': case '~': break;
                 default: unrecognized(text, start, start + 1);
             }
-            t.text.assign(text.data() + i, len);
-            i += len;
+            if (kMssql && c == '-' && n1 == '=')
+                len = 2;
+            if (len) {
+                t.text.assign(text.data() + i, len);
+                i += len;
+            }
         }
         t.length = std::uint32_t(i - start);
         if (t.kind == Tok::Punct)

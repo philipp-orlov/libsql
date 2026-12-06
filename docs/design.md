@@ -2153,6 +2153,8 @@ store errors.
 [`../CMakeLists.txt`](../CMakeLists.txt) defines project version `1.0.26.1205` and
 requires a 64-bit C++17 target. Options include:
 
+- `SQL_DIALECT` (`sqlite` by default, or `mssql`): the dialect that the parser reads. [`mssql.md`](mssql.md)
+  gives the Transact-SQL forms, the batch runner (`src/tsql_script.inc`) and the stored routines;
 - `SQL_BUILD_TESTS` (default on);
 - `SQL_BUILD_EXAMPLES` (default on);
 - `SQL_BUILD_TOOLS` (default on);

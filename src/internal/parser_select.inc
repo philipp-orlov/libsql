@@ -19,6 +19,8 @@
             return false;
         if (t.isKeyword("RETURNING"))
             return false;
+        if (kMssql && (atStatementStart() || t.isKeyword("OPTION") || t.isKeyword("OUTPUT") || t.isKeyword("OFFSET")))
+            return false;
         return true;
     }
 
@@ -41,7 +43,9 @@
         enter();
         SelectStmt s;
         s.with = std::move(with);
-        s.cores.push_back(selectCore());
+        ExprPtr top;
+        ++selectNest_;
+        s.cores.push_back(selectCore(&top));
         for (;;) {
             CompoundOp op;
             if (cur().isKeyword("UNION")) {
@@ -59,6 +63,7 @@
             s.ops.push_back(op);
             s.cores.push_back(selectCore());
         }
+        --selectNest_;
         if (cur().isKeyword("ORDER") && peek().isKeyword("BY")) {
             at_ += 2;
             s.order = orderTerms();
@@ -72,9 +77,35 @@
                 s.limit = expr();
             }
         }
+        if (kMssql) {
+            // OFFSET n ROWS [FETCH NEXT m ROWS ONLY], and TOP.
+            if (cur().isKeyword("OFFSET") && !s.limit) {
+                ++at_;
+                s.offset = expr();
+                if (!acceptKeyword("ROWS"))
+                    expectKeyword("ROW");
+                if (acceptKeyword("FETCH")) {
+                    if (!acceptKeyword("NEXT"))
+                        expectKeyword("FIRST");
+                    s.limit = expr();
+                    if (!acceptKeyword("ROWS"))
+                        expectKeyword("ROW");
+                    expectKeyword("ONLY");
+                }
+            }
+            if (top) {
+                if (s.limit)
+                    failWith("TOP cannot be used with OFFSET or LIMIT");
+                s.limit = std::move(top);
+            }
+        }
         if (cur().isKeyword("FOR") && peek().isKeyword("JSON")) {
             at_ += 2;
             s.forJson = forJson();
+        }
+        if (kMssql && cur().isKeyword("OPTION") && peek().isPunct("(")) {
+            ++at_;
+            skipParenthesized();
         }
         leave();
         return s;
@@ -139,7 +170,7 @@
         return out;
     }
 
-    SelectCore selectCore()
+    SelectCore selectCore(ExprPtr* top = nullptr)
     {
         SelectCore core;
         if (acceptKeyword("VALUES")) {
@@ -161,9 +192,32 @@
             core.distinct = true;
         else
             acceptKeyword("ALL");
+        if (kMssql && cur().isKeyword("TOP")) {
+            ++at_;
+            ExprPtr n;
+            if (acceptPunct("(")) {
+                n = expr();
+                expectPunct(")");
+            } else {
+                if (cur().kind != Tok::Number)
+                    fail();
+                const Token& number = take();
+                n = literal(number.value, number.offset);
+            }
+            if (cur().isKeyword("PERCENT") || (cur().isKeyword("WITH") && peek().isKeyword("TIES")))
+                throw Error(ErrorCode::Unsupported, "TOP with PERCENT or WITH TIES is not supported");
+            if (!top)
+                throw Error(ErrorCode::Unsupported, "TOP is supported in the first SELECT of a statement only");
+            *top = std::move(n);
+        }
         do
             core.columns.push_back(resultColumn());
         while (acceptPunct(","));
+        if (kMssql && selectNest_ == 1 && !into_ && cur().isKeyword("INTO")) {
+            ++at_;
+            into_ = true;
+            qualifiedName(intoSchema_, intoName_);
+        }
         if (acceptKeyword("FROM"))
             core.from = fromClause();
         if (acceptKeyword("WHERE"))
@@ -196,6 +250,12 @@
         rc.begin = cur().offset;
         if (acceptPunct("*")) {
             rc.star = true;
+            return rc;
+        }
+        if (kMssql && selectNest_ == 1 && cur().kind == Tok::Parameter && (peek().isPunct("=") || isCompoundAssign(peek()))) {
+            // SELECT @v = value: the statement gives the variable the value of the last row.
+            rc.expr = assignment(assign_);
+            rc.end = prevEnd();
             return rc;
         }
         if (cur().kind == Tok::Identifier && peek().isPunct(".") && peek(2).isPunct("*")) {
@@ -309,6 +369,10 @@
             item.alias = name();
         else if (atAlias())
             item.alias = alias();
+        if (kMssql && cur().isKeyword("WITH") && peek().isPunct("(")) {
+            ++at_;
+            skipParenthesized();
+        }
         if (cur().isKeyword("INDEXED")) {
             ++at_;
             expectKeyword("BY");

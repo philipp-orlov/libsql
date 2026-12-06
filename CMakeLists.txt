@@ -10,6 +10,13 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "libsql requires a 64-bit target")
 endif()
 
+# The language the library reads. One build reads one dialect.
+set(SQL_DIALECT "sqlite" CACHE STRING "The SQL dialect: sqlite, or mssql (Transact-SQL, with stored procedures and functions)")
+set_property(CACHE SQL_DIALECT PROPERTY STRINGS sqlite mssql)
+if(NOT SQL_DIALECT STREQUAL "sqlite" AND NOT SQL_DIALECT STREQUAL "mssql")
+    message(FATAL_ERROR "SQL_DIALECT must be sqlite or mssql")
+endif()
+
 option(SQL_WITH_BUFS "sql::BufsWriter binary results (needs libbufs)" ON)
 option(SQL_WITH_TLS "wss:// for Database::connect and https for the sql tool (needs OpenSSL; libhttp is built with HTTP_WITH_SSL)" ON)
 # Install rules and the exported targets: on when libsql is the project built, off when another project adds it with
@@ -197,6 +204,7 @@ add_library(sql
     src/internal/func_date.cpp
     src/internal/func_json.cpp
     src/internal/func_printf.cpp
+    src/internal/func_tsql.cpp
     src/internal/func_user.cpp
     src/internal/lexer.cpp
     src/internal/parser.cpp
@@ -217,6 +225,9 @@ target_include_directories(sql
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 target_compile_features(sql PUBLIC cxx_std_17)
+if(SQL_DIALECT STREQUAL "mssql")
+    target_compile_definitions(sql PUBLIC SQL_DIALECT_MSSQL=1)
+endif()
 target_link_libraries(sql PUBLIC nosql::nosql)
 
 if(SQL_WITH_BUFS)

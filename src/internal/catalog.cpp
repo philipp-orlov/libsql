@@ -17,6 +17,7 @@ namespace {
 constexpr const char* kMetaDb = "sql_catalog";
 constexpr char kObject = 'o';
 constexpr char kTrigger = 'g';
+constexpr char kRoutine = 'R';
 constexpr char kSequence = 'a';
 constexpr char kPragma = 'p';
 constexpr char kVersion = 'v';
@@ -186,6 +187,16 @@ std::shared_ptr<const Schema> loadSchema(nosql::Txn& txn)
     for (auto [key, value] : db.prefix(nosql::Slice(&kTrigger, 1))) {
         (void)key;
         s->triggers.push_back(std::make_unique<Trigger>(buildTrigger(decodeRecord(viewOf(value)))));
+    }
+    for (auto [key, value] : db.prefix(nosql::Slice(&kRoutine, 1))) {
+        (void)key;
+        Record r = decodeRecord(viewOf(value));
+        auto routine = std::make_unique<Routine>();
+        routine->name = std::move(r.name);
+        routine->sql = std::move(r.sql);
+        routine->function = r.kind == 'F';
+        routine->id = r.id;
+        s->routines.push_back(std::move(routine));
     }
     std::sort(s->triggers.begin(), s->triggers.end(),
               [](const auto& a, const auto& b) { return a->id < b->id; });
@@ -406,6 +417,25 @@ void Catalog::dropView(std::string_view name)
         if (equalsNoCase((*it)->name, name)) {
             eraseObject(kObject, (*it)->name);
             s.views.erase(it);
+            return;
+        }
+    }
+}
+
+void Catalog::addRoutine(Routine r)
+{
+    Schema& s = edit();
+    putObject(kRoutine, r.name, r.function ? 'F' : 'P', std::string_view(), r.id, r.sql);
+    s.routines.push_back(std::make_unique<Routine>(std::move(r)));
+}
+
+void Catalog::dropRoutine(std::string_view name)
+{
+    Schema& s = edit();
+    for (auto it = s.routines.begin(); it != s.routines.end(); ++it) {
+        if (equalsNoCase((*it)->name, name)) {
+            eraseObject(kRoutine, (*it)->name);
+            s.routines.erase(it);
             return;
         }
     }

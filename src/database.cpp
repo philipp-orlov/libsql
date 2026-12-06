@@ -167,6 +167,11 @@ struct Batch
     bool anyConnection = false;
     bool needsWrite = false;
     std::size_t parameters = 0;
+    // Transact-SQL (see tsql_script.inc).
+    std::vector<std::unique_ptr<ScriptStep>> steps;         ///< by statement; null for a plain statement
+    std::vector<std::unique_ptr<TransactionStmt>> controls;  ///< by statement; set for transaction control
+    bool script = false;       ///< the batch has steps or transaction control: the script runner runs it
+    std::size_t required = 0;  ///< the parameters the caller binds: the slots up to the last that is no variable
 
     std::size_t arenaBlock = 4096;  ///< for the statements' parse arenas
 
@@ -188,6 +193,9 @@ struct Batch
         ParsedBatch parsed = parsing([&] { return parse(text); });
         parameterNames = std::move(parsed.parameterNames);
         parameters = parameterNames.size();
+        required = parameters;
+        while (required > 0 && required <= parsed.variables.size() && parsed.variables[required - 1])
+            --required;
         for (StatementNode& node : parsed.statements) {
             StatementMeta m;
             m.mutating = mutates(node);
@@ -202,6 +210,12 @@ struct Batch
             anyControl = anyControl || m.control;
             anyConnection = anyConnection || m.connection;
             needsWrite = needsWrite || m.mutating || m.writesPragma;
+            if (kMssql) {
+                script = script || node.step || m.control;
+                steps.push_back(std::move(node.step));
+                controls.push_back(m.control ? std::make_unique<TransactionStmt>(std::get<TransactionStmt>(node.body))
+                                             : nullptr);
+            }
             meta.push_back(m);
             fresh.push_back(std::make_unique<StatementNode>(std::move(node)));
         }
@@ -320,6 +334,19 @@ struct StatementPool
 
 struct TxnImpl;
 
+/// A stored procedure or a function, ready to run.
+struct CompiledRoutine
+{
+    std::uint64_t id = 0;  ///< of the catalog's object: a new id means a new text
+    std::string name;
+    std::string body;
+    RoutineDef def;
+    std::vector<int> slots;       ///< the slot of each parameter in the body, -1 when the body does not read it
+    std::vector<Value> defaults;  ///< by parameter
+    /// Bodies that no call runs now. A call inside a call of the same routine takes another.
+    std::vector<std::unique_ptr<Batch>> idle;
+};
+
 struct DatabaseImpl
 {
     std::vector<std::unique_ptr<StoreHandle>> stores;  ///< 0 main, 1 temp (may be null), 2.. attached
@@ -341,6 +368,8 @@ struct DatabaseImpl
     std::shared_ptr<Batch> cached(std::string_view text) { return cache.get(text); }
     /// What Database::prepare starts from when the text was prepared before.
     StatementPool statements;
+    /// Transact-SQL: the stored procedures and functions made ready to run, by lowercase name.
+    std::unordered_map<std::string, std::shared_ptr<CompiledRoutine>> routines;
     /// Finished transactions waiting to be reused.
     std::mutex poolMutex;
     std::vector<std::shared_ptr<TxnImpl>> pool;
@@ -694,6 +723,8 @@ void checkWritable(DatabaseImpl& db, const StatementMeta& m, const TxnImpl* t)
         throw Error(ErrorCode::ReadOnly, "attempt to write a readonly database");
 }
 
+const FunctionDef* routineFunction(Session& s, std::string_view name, int argc);
+
 /// Runs statement k of `b` in `t`. With `atomic`, a writing statement runs in
 /// a nested level of its own so that a failure undoes it alone; DML opens
 /// that level only when it has to (see Session::beginAtomic).
@@ -718,6 +749,11 @@ Result runOne(Batch& b, std::size_t k, TxnImpl& t, const std::vector<Value>& par
             if (db.stores[i] && (i >= t.roots.size() || !t.roots[i].valid()))
                 openStore(t, i);
     refreshSession(t);
+    if (kMssql) {
+        // The planner asks the connection for the functions of the database.
+        db.conn.tsql.owner = &db;
+        db.conn.tsql.findFunction = &routineFunction;
+    }
     ensurePlanned(b, k, t.session);
     Program& p = *b.programs[k];
     db.interrupted.store(false, std::memory_order_relaxed);
@@ -740,6 +776,8 @@ Result runOne(Batch& b, std::size_t k, TxnImpl& t, const std::vector<Value>& par
         }
     } nesting{t};
     bool& nested = nesting.nested;
+    void (*const outerBegin)(void*) = atomic ? nullptr : t.session.beginAtomic;
+    void* const outerBeginArg = atomic ? nullptr : t.session.beginAtomicArg;
     if (guarded) {
         t.session.beginAtomic = &Nesting::begin;
         t.session.beginAtomicArg = &nesting;
@@ -757,15 +795,37 @@ Result runOne(Batch& b, std::size_t k, TxnImpl& t, const std::vector<Value>& par
     {
         Session& s;
         Program& p;
+        // A statement of a function's body ends inside the statement that calls the function.
+        void (*begin)(void*);
+        void* beginArg;
         ~Reset()
         {
-            s.beginAtomic = nullptr;
+            s.beginAtomic = begin;
+            s.beginAtomicArg = beginArg;
             p.active = false;
         }
-    } reset{t.session, p};
+    } reset{t.session, p, outerBegin, outerBeginArg};
     p.active = true;
+    struct Running2
+    {
+        ConnectionState::Tsql& ts;
+        Session* session;
+        void* txn;
+        ~Running2()
+        {
+            ts.session = session;
+            ts.txn = txn;
+        }
+    } current{db.conn.tsql, db.conn.tsql.session, db.conn.tsql.txn};
+    if (kMssql) {
+        db.conn.tsql.session = &t.session;
+        db.conn.tsql.txn = &t;
+    }
     try {
         runProgram(p, t.session, params, out, t.fctx);
+        if (kMssql && !each && !consumer)
+            db.conn.tsql.rowCount = (into ? *into : fresh).columns().empty() ? std::int64_t((into ? *into : fresh).changes())
+                                                                             : std::int64_t((into ? *into : fresh).size());
     } catch (const RollbackError&) {
         if (nested)
             popLevel(t, false);
@@ -1025,6 +1085,8 @@ void finish(ResultConsumer* consumer, const Result& last)
         consumer->end(last.changes(), last.lastInsertId());
 }
 
+#include "tsql_script.inc"
+
 /// Runs a whole batch the way Database::exec and Statement::exec do.
 ///
 /// With a `consumer`, the last statement's rows go to it and it is told when
@@ -1034,6 +1096,8 @@ Result execBatch(const std::shared_ptr<DatabaseImpl>& dbp, Batch& b,
                  ResultConsumer* consumer = nullptr)
 {
     DatabaseImpl& db = *dbp;
+    if (b.script)
+        return execScript(dbp, nullptr, b, params, each, consumer);
     Result last;
     const std::size_t n = b.meta.size();
     if (!db.sqlTxn && !b.anyControl && !b.anyConnection) {
@@ -1152,7 +1216,7 @@ Result execBatch(const std::shared_ptr<DatabaseImpl>& dbp, Batch& b,
 /// uses; a prepared statement instead leaves unbound ones NULL, as SQLite does.
 void checkCount(const Batch& b, const std::vector<Value>& params)
 {
-    if (params.size() < b.parameters)
+    if (params.size() < (kMssql ? b.required : b.parameters))
         throw Error(ErrorCode::InvalidArgument, "statement wants " + std::to_string(b.parameters) +
                                                     " parameters, " + std::to_string(params.size()) +
                                                     " were bound");
@@ -1507,6 +1571,15 @@ Result Transaction::run(std::string_view text, const Params& params, ResultConsu
     const std::shared_ptr<internal::Batch> held = t.cache.get(text);
     internal::Batch& b = *held;
     internal::checkCount(b, params);
+    if (b.script) {
+        try {
+            return internal::execScript(t.db, &t, b, params, nullptr, consumer);
+        } catch (...) {
+            if (t.doomed)
+                internal::park(std::move(impl_));
+            throw;
+        }
+    }
     Result last;
     for (std::size_t k = 0; k < b.meta.size(); ++k) {
         const internal::StatementMeta& m = b.meta[k];
@@ -1890,6 +1963,18 @@ Result Statement::run(Transaction& txn, const RowVisitor* each, Result* into, Re
     internal::Batch& b = *s.batch;
     if (b.anyControl || b.anyConnection)
         throw Error(ErrorCode::BadTransaction, "transaction control inside a Transaction; use its methods");
+    if (b.script) {
+        try {
+            Result r = internal::execScript(t.db, &t, b, s.bound, each, consumer);
+            if (into)
+                *into = r;
+            return r;
+        } catch (...) {
+            if (t.doomed)
+                internal::park(std::move(txn.impl_));
+            throw;
+        }
+    }
     const std::size_t n = b.meta.size();
     // The results before the last are dropped where they are made; the last is returned with no move.
     const auto one = [&](std::size_t k) {
@@ -2201,6 +2286,11 @@ void Database::setUpdateHook(UpdateHook hook)
     c.updateHook = [hook = std::move(hook)](int op, std::string_view schema, std::string_view table, std::int64_t rowid) {
         hook(RowChange(op), schema, table, rowid);
     };
+}
+
+void Database::setMessageHook(std::function<void(std::string_view)> hook)
+{
+    internal::open(impl_).conn.tsql.onMessage = std::move(hook);
 }
 
 void Database::setCommitHook(std::function<bool()> hook)

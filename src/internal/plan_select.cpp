@@ -579,6 +579,8 @@ void Planner::resolveFunction(ExprPtr& ep, Scope& scope, unsigned flags)
     Expr& e = *ep;
     const int argc = int(e.list.size());
     const FunctionDef* def = findFunction(session_.conn, e.name, argc);
+    if (!def && session_.conn && session_.conn->tsql.findFunction)
+        def = session_.conn->tsql.findFunction(session_, e.name, argc);
     if (!def) {
         std::uint8_t code = 0;
         if (isWindowBuiltin(e.name, code))

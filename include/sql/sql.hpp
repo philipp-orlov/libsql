@@ -1045,6 +1045,9 @@ public:
     void setCommitHook(std::function<bool()> hook);
     /// Sets the function called after a write transaction of this handle rolled back.
     void setRollbackHook(std::function<void()> hook);
+    /// Sets the function that gets the messages of a batch: PRINT, and RAISERROR below severity 11 (Transact-SQL
+    /// builds, SQL_DIALECT=mssql). Not for a remote database.
+    void setMessageHook(std::function<void(std::string_view)> hook);
 
     std::vector<std::string> tables() const;
     TableInfo table(std::string_view name) const;

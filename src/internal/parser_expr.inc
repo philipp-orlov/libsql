@@ -446,11 +446,13 @@
             index = std::stoul(digits);
             maxParam_ = std::max(maxParam_, index);
         } else {
-            const auto it = namedParams_.find(spelling);
+            // The names of Transact-SQL variables ignore case.
+            const std::string key = kMssql ? toLower(spelling) : spelling;
+            const auto it = namedParams_.find(key);
             if (it != namedParams_.end())
                 return it->second - 1;
             index = ++maxParam_;
-            namedParams_[spelling] = index;
+            namedParams_[key] = index;
         }
         if (maxParam_ > kMaxVariable)
             failWith("too many SQL variables");
@@ -486,6 +488,10 @@
             case Tok::Identifier: break;
         }
         if (!t.quoted) {
+            if (kMssql) {
+                if (ExprPtr e = tsqlPrimary())
+                    return e;
+            }
             if (t.isKeyword("NULL")) {
                 ++at_;
                 return literal(Value(), begin);
@@ -536,7 +542,12 @@
                 e->schema = std::move(e->table);
                 e->table = std::move(e->name);
                 e->name = name();
+                if (kMssql && equalsNoCase(e->schema, "dbo"))
+                    e->schema.clear();
             }
+            // dbo.f(x): a call of a function of the database.
+            if (kMssql && cur().isPunct("("))
+                return functionCall(e->name, begin);
         }
         e->begin = begin;
         e->end = prevEnd();
@@ -581,6 +592,8 @@
         // A type name is one or more words, optionally followed by one or two
         // signed numbers in parentheses. Words stop at anything that starts a
         // column constraint.
+        if (kMssql)
+            return tsqlType().text;
         std::string out;
         while (cur().kind == Tok::Identifier || cur().kind == Tok::String) {
             const Token& t = cur();
@@ -616,6 +629,15 @@
     {
         const std::uint32_t begin = cur().offset;
         at_ += 2;  // CAST (
+        if (kMssql) {
+            ExprPtr x = expr();
+            expectKeyword("AS");
+            const TsqlType type = tsqlType();
+            if (type.base.empty())
+                fail();
+            expectPunct(")");
+            return tsqlConvert(std::move(x), type, begin);
+        }
         ExprPtr e = makeExpr(ExprKind::Cast);
         e->lhs = expr();
         expectKeyword("AS");
@@ -679,7 +701,8 @@
 
     ExprPtr functionCall(const std::string& fname, std::uint32_t begin)
     {
-        if (!knownFunction(fname))
+        // A Transact-SQL build also has the functions of the database, which the planner finds.
+        if (!kMssql && !knownFunction(fname))
             throw Error(ErrorCode::Unsupported, "no such function: " + fname);
         expectPunct("(");
         ExprPtr e = makeExpr(ExprKind::Function);
@@ -700,6 +723,14 @@
             }
         }
         expectPunct(")");
+        if (kMssql && cur().isKeyword("WITHIN") && peek().isKeyword("GROUP")) {
+            at_ += 2;
+            expectPunct("(");
+            expectKeyword("ORDER");
+            expectKeyword("BY");
+            e->orderBy = orderTerms();
+            expectPunct(")");
+        }
         if (cur().isKeyword("FILTER") && peek().isPunct("(")) {
             at_ += 2;
             expectKeyword("WHERE");

@@ -134,6 +134,15 @@ struct Trigger
     std::uint64_t id = 0;
 };
 
+/// A stored procedure or a function (Transact-SQL): its CREATE text.
+struct Routine
+{
+    std::string name;
+    std::string sql;
+    bool function = false;
+    std::uint64_t id = 0;
+};
+
 /// A process-wide counter: every schema object, and every edit made to one,
 /// takes a fresh value.
 std::uint64_t nextSchemaStamp() noexcept;
@@ -149,6 +158,7 @@ struct Schema
     std::vector<std::unique_ptr<Index>> indexes;
     std::vector<std::unique_ptr<View>> views;
     std::vector<std::unique_ptr<Trigger>> triggers;
+    std::vector<std::unique_ptr<Routine>> routines;
     std::int64_t userVersion = 0;
     std::int64_t applicationId = 0;
 
@@ -156,6 +166,7 @@ struct Schema
     const Index* findIndex(std::string_view name) const noexcept;
     const View* findView(std::string_view name) const noexcept;
     const Trigger* findTrigger(std::string_view name) const noexcept;
+    const Routine* findRoutine(std::string_view name) const noexcept;
     /// Triggers on `table` for `event`, in creation order.
     std::vector<const Trigger*> triggersOn(std::string_view table) const;
     /// Tables whose foreign keys name `parent`.

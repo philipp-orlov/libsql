@@ -8,6 +8,8 @@
 #include <string>
 #include <string_view>
 
+#include "internal/dialect.hpp"
+
 namespace sql::internal {
 
 inline char lowerAscii(char c) noexcept

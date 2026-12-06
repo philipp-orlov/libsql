@@ -87,6 +87,8 @@ const FunctionRegistry& FunctionRegistry::builtins()
         registerJsonFunctions(r);
         registerDateFunctions(r);
         registerPrintfFunctions(r);
+        if (kMssql)
+            registerTsqlFunctions(r);
         return r;
     }();
     return registry;

@@ -73,7 +73,9 @@ TEST(sqlTransactionsSpanCalls)
     CHECK_EQ(tst::only(db.exec("SELECT count(*) FROM t")), std::string("1"));
     CHECK_THROWS(db.exec("COMMIT"), ErrorCode::Runtime);
     db.exec("BEGIN");
+#ifndef SQL_DIALECT_MSSQL  // in Transact-SQL a second BEGIN counts: the transaction ends at the second COMMIT
     CHECK_THROWS(db.exec("BEGIN"), ErrorCode::Runtime);
+#endif
     CHECK_THROWS(db.begin(), ErrorCode::BadTransaction);
     db.exec("END");
 }

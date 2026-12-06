@@ -52,8 +52,23 @@
             } else {
                 sc.columns.push_back(name());
                 // `SET t.a = 1` is not SQLite; a qualified name is an error.
-                if (cur().isPunct("."))
-                    fail();
+                if (cur().isPunct(".")) {
+                    if (!kMssql)
+                        fail();
+                    ++at_;
+                    sc.columns.back() = name();
+                }
+            }
+            if (kMssql && sc.columns.size() == 1 && isCompoundAssign(cur())) {
+                // a += x
+                const Token& op = take();
+                ExprPtr now = makeExpr(ExprKind::Column);
+                now->name = sc.columns[0];
+                now->begin = op.offset;
+                now->end = op.offset;
+                sc.value = binary(compoundOp(op.text[0]), std::move(now), expr());
+                out.push_back(std::move(sc));
+                continue;
             }
             expectPunct("=");
             sc.value = expr();
@@ -100,7 +115,10 @@
             if (acceptKeyword("OR"))
                 s.orAction = conflictAction();
         }
-        expectKeyword("INTO");
+        if (kMssql)
+            acceptKeyword("INTO");
+        else
+            expectKeyword("INTO");
         qualifiedName(s.schema, s.table);
         if (acceptKeyword("AS"))
             s.alias = name();
@@ -110,6 +128,9 @@
             while (acceptPunct(","));
             expectPunct(")");
         }
+        std::vector<ResultColumn> output = outputClause(true, false);
+        if (kMssql && (cur().isKeyword("EXEC") || cur().isKeyword("EXECUTE")))
+            throw Error(ErrorCode::Unsupported, "INSERT ... EXEC is not supported");
         if (cur().isKeyword("DEFAULT")) {
             ++at_;
             expectKeyword("VALUES");
@@ -145,6 +166,8 @@
         if (s.defaultValues && !s.upserts.empty())
             fail();
         s.returning = returningClause();
+        if (!output.empty())
+            s.returning = std::move(output);
         if (s.select)
             attachWith(*s.select, std::move(s.with));
         return s;
@@ -195,11 +218,14 @@
         qualifiedTarget(s.schema, s.table, s.alias, s.indexedBy, s.notIndexed);
         expectKeyword("SET");
         s.set = setList();
+        std::vector<ResultColumn> output = outputClause(true, false);
         if (acceptKeyword("FROM"))
             s.from = fromClause();
         if (acceptKeyword("WHERE"))
             s.where = expr();
         s.returning = returningClause();
+        if (!output.empty())
+            s.returning = std::move(output);
         orderLimit(s.order, s.limit, s.offset);
         return s;
     }
@@ -209,11 +235,17 @@
         DeleteStmt s;
         s.with = std::move(with);
         expectKeyword("DELETE");
-        expectKeyword("FROM");
+        if (kMssql)
+            acceptKeyword("FROM");
+        else
+            expectKeyword("FROM");
         qualifiedTarget(s.schema, s.table, s.alias, s.indexedBy, s.notIndexed);
+        std::vector<ResultColumn> output = outputClause(false, true);
         if (acceptKeyword("WHERE"))
             s.where = expr();
         s.returning = returningClause();
+        if (!output.empty())
+            s.returning = std::move(output);
         orderLimit(s.order, s.limit, s.offset);
         return s;
     }

@@ -16,6 +16,7 @@
 #include <map>
 #include <unordered_set>
 
+#include "internal/dialect.hpp"
 #include "internal/func.hpp"
 #include "internal/lexer.hpp"
 
@@ -215,6 +216,8 @@ public:
 
     ParsedBatch all()
     {
+        if (kMssql)
+            return tsqlAll();
         ParsedBatch out;
         for (;;) {
             while (acceptPunct(";")) {
@@ -242,6 +245,8 @@ public:
             fail();
         return s;
     }
+
+    RoutineDef routineDefinition() { return routine(); }
 
     ExprPtr standaloneExpression()
     {
@@ -342,6 +347,9 @@ private:
             at = cur().offset;
             nm = name();
         }
+        // dbo is the one schema of a database.
+        if (kMssql && equalsNoCase(schema, "dbo"))
+            schema.clear();
         if (nameBegin)
             *nameBegin = at;
     }
@@ -414,8 +422,38 @@ private:
                 return remove(std::move(with));
             fail();
         }
-        if (t.isKeyword("SELECT") || t.isKeyword("VALUES"))
-            return selectStatement();
+        if (t.isKeyword("SELECT") || t.isKeyword("VALUES")) {
+            SelectStmt sel = selectStatement();
+            if (into_) {
+                // SELECT ... INTO name: a new table with the rows.
+                into_ = false;
+                CreateTableStmt c;
+                c.temp = intoName_[0] == '#';
+                c.schema = std::move(intoSchema_);
+                c.name = std::move(intoName_);
+                c.asSelect = std::make_unique<SelectStmt>(std::move(sel));
+                return c;
+            }
+            return sel;
+        }
+        if (kMssql && t.isKeyword("TRUNCATE")) {
+            ++at_;
+            expectKeyword("TABLE");
+            DeleteStmt d;
+            qualifiedName(d.schema, d.table);
+            return d;
+        }
+        if (kMssql && (t.isKeyword("BEGIN") || t.isKeyword("COMMIT") || t.isKeyword("ROLLBACK") || t.isKeyword("SAVE")))
+            return tsqlTransaction();
+        // SAVEPOINT and RELEASE of SQLite stay.
+        if (kMssql && (t.isKeyword("SAVEPOINT") || t.isKeyword("RELEASE")))
+            return transaction();
+        if (kMssql && t.isKeyword("END")) {
+            // END outside a block, with nothing after it: SQLite's word for COMMIT.
+            if (peek().kind != Tok::End && !peek().isPunct(";") && !peek().isKeyword("TRANSACTION"))
+                fail();
+            return transaction();
+        }
         if (t.isKeyword("INSERT") || t.isKeyword("REPLACE"))
             return insert(nullptr);
         if (t.isKeyword("UPDATE"))
@@ -622,6 +660,7 @@ private:
 #include "internal/parser_expr.inc"
 #include "internal/parser_dml.inc"
 #include "internal/parser_ddl.inc"
+#include "internal/parser_tsql.inc"
 
     std::string_view text_;
     std::vector<Token> toks_;
@@ -630,6 +669,20 @@ private:
     std::size_t maxParam_ = 0;
     std::vector<std::string> paramNames_;
     std::map<std::string, std::size_t> namedParams_;
+
+    // Transact-SQL.
+    struct Loop
+    {
+        std::size_t top;
+        std::vector<std::size_t> breaks;
+    };
+    std::vector<TsqlType> varTypes_;      ///< the declared type of each variable, by slot
+    std::vector<std::uint8_t> declared_;  ///< 1 for a declared variable, by slot
+    std::vector<std::uint32_t> assign_;   ///< the variables that the SELECT being parsed assigns
+    std::vector<Loop> loops_;
+    int selectNest_ = 0;
+    bool into_ = false;
+    std::string intoSchema_, intoName_;
 };
 
 }  // namespace
@@ -644,6 +697,12 @@ StatementNode parseOne(std::string_view text)
 {
     Parser p(text);
     return p.one();
+}
+
+RoutineDef parseRoutine(std::string_view text)
+{
+    Parser p(text);
+    return p.routineDefinition();
 }
 
 ExprPtr parseExpression(std::string_view text)

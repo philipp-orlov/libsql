@@ -431,6 +431,7 @@ struct ColumnDef
     bool primaryKey = false;
     bool pkDesc = false;
     bool autoincrement = false;
+    bool identity = false;  ///< IDENTITY (Transact-SQL): the key that the engine gives
     Conflict pkConflict = Conflict::Default;
     bool notNull = false;
     Conflict notNullConflict = Conflict::Default;
@@ -532,6 +533,8 @@ struct DropStmt
         Index,
         View,
         Trigger,
+        Procedure,
+        Function,
     };
     Kind kind = Kind::Table;
     bool ifExists = false;
@@ -609,11 +612,54 @@ struct ExplainStmt
     std::unique_ptr<StatementNode> statement;
 };
 
+/// CREATE or ALTER of a stored procedure or a function (Transact-SQL). The statement's text is what the catalog
+/// keeps; parseRoutine() reads the parameters and the body from it.
+struct CreateRoutineStmt
+{
+    bool function = false;
+    bool orAlter = false;    ///< CREATE OR ALTER
+    bool mustExist = false;  ///< ALTER
+    std::string schema, name;
+};
+
 using StatementBody =
     std::variant<SelectStmt, InsertStmt, UpdateStmt, DeleteStmt, CreateTableStmt,
                  CreateIndexStmt, CreateViewStmt, CreateTriggerStmt, DropStmt, AlterTableStmt,
                  TransactionStmt, PragmaStmt, AttachStmt, DetachStmt, AnalyzeStmt, ReindexStmt,
-                 VacuumStmt, ExplainStmt>;
+                 VacuumStmt, ExplainStmt, CreateRoutineStmt>;
+
+/// What a Transact-SQL batch does with one of its statements besides running it. The parser turns IF, WHILE,
+/// TRY and the other control statements into a flat list of statements with jumps between them.
+struct ScriptStep
+{
+    enum class Kind : std::uint8_t
+    {
+        Nop,
+        Assign,     ///< the columns of the last row go to the variables `slots`
+        Branch,     ///< jump to `target` when the value is not true
+        Jump,
+        Return,     ///< ends the batch; the value, if any, is what the procedure or function returns
+        Print,
+        Throw,      ///< number, message, state; with no columns, the error of the CATCH block again
+        Raiserror,  ///< message, severity, state, arguments
+        Exec,       ///< runs the procedure `name`; the columns are its arguments
+        ExecSql,    ///< runs the text of the first column: EXEC (text) and sp_executesql
+        TryBegin,   ///< an error up to the statement `end` continues at `target`
+        TryEnd,     ///< jump to `target`, over the CATCH block
+        CatchEnd,
+    };
+    static constexpr std::uint32_t kNoSlot = 0xFFFFFFFFu;
+
+    Kind kind = Kind::Nop;
+    /// The statement is a SELECT that runs first, and its rows are not a result of the batch.
+    bool query = false;
+    std::size_t target = 0;
+    std::size_t end = 0;
+    std::vector<std::uint32_t> slots;  ///< Assign: by column. Exec: the variable an OUTPUT argument writes, by argument
+    std::vector<std::string> names;    ///< Exec: the parameter each argument names, or empty for one by position
+    std::string name;
+    std::uint32_t resultSlot = kNoSlot;  ///< Exec: the variable that takes the return value
+};
 
 struct StatementNode
 {
@@ -621,6 +667,7 @@ struct StatementNode
     std::unique_ptr<Arena> arena;
     StatementBody body;
     std::uint32_t begin = 0, end = 0;  ///< span in the source text, without the ';'
+    std::unique_ptr<ScriptStep> step;  ///< Transact-SQL batches only
 };
 
 /// True for statements that need a write transaction.

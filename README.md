@@ -1305,6 +1305,33 @@ named `regexp` and the operator works), SQLite's file format inside the library 
 tool converts both ways), and the parts of the `sqlite3_*` C interface that [In place of SQLite](#in-place-of-sqlite) lists. Each is reported as an error
 ("no such module: fts5") rather than misread.
 
+## The Transact-SQL dialect
+
+A build with `-DSQL_DIALECT=mssql` reads Transact-SQL, the language of Microsoft SQL Server, in place of the
+language of SQLite: `TOP`, `[names]`, `IDENTITY`, `ISNULL`, `CONVERT`, `DATEADD`, `OUTPUT`; batches with variables,
+`IF`, `WHILE`, `TRY ... CATCH`, `THROW` and transactions; stored procedures with `OUTPUT` parameters; and scalar
+functions that queries call. The storage, the planner and the C++ interface are the same.
+
+```sql
+CREATE PROCEDURE Transfer @From INT, @To INT, @Amount DECIMAL(18, 2) AS
+BEGIN TRY
+    BEGIN TRAN
+    UPDATE Accounts SET Balance -= @Amount WHERE Id = @From
+    IF (SELECT Balance FROM Accounts WHERE Id = @From) < 0
+        THROW 50001, 'not enough money', 1
+    UPDATE Accounts SET Balance += @Amount WHERE Id = @To
+    COMMIT
+END TRY
+BEGIN CATCH
+    IF @@TRANCOUNT > 0 ROLLBACK;
+    THROW
+END CATCH
+```
+
+`db.exec("EXEC Transfer 1, 2, 40")` runs it. [docs/mssql.md](docs/mssql.md) lists what the build reads, where it
+differs from SQL Server (string comparison, types, result sets), and what is left (table-valued functions, cursors,
+`MERGE`).
+
 ## Building
 
 libnosql, libbufs, libhttp, librpc and libcore are git submodules in `deps/`. Run
@@ -1318,7 +1345,7 @@ cmake --build build --parallel 4
 ctest --test-dir build --output-on-failure
 ```
 
-Options: `SQL_WITH_REPORTS` (the `sql` tool's report designer, runner and PDF, Excel, Word and CSV export; on, and needs `SQL_WITH_REMOTE`; see
+Options: `SQL_DIALECT` (`sqlite` or `mssql`; see [The Transact-SQL dialect](#the-transact-sql-dialect)), `SQL_WITH_REPORTS` (the `sql` tool's report designer, runner and PDF, Excel, Word and CSV export; on, and needs `SQL_WITH_REMOTE`; see
 [docs/reports.md](docs/reports.md)), `SQL_BUILD_TESTS`, `SQL_BUILD_EXAMPLES`, `SQL_BUILD_TOOLS`,
 `SQL_BUILD_BENCHMARKS`, `SQL_BUILD_PYTHON`, `SQL_BUILD_SQLITE3_API` (`libsqlite3`: libsql behind the C interface of
 SQLite, see [In place of SQLite](#in-place-of-sqlite)), `SQL_BUILD_CONFORMANCE` (the
