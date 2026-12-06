@@ -24,6 +24,10 @@ endif()
 add_executable(sql_cli src/sql_tool.cpp)
 target_link_libraries(sql_cli PRIVATE sql sqlitefile)
 set_target_properties(sql_cli PROPERTIES OUTPUT_NAME sql)
+if(WIN32)
+    # UTF-8 as the process's code page (src/sql.manifest): the arguments, the file names and the paths are UTF-8.
+    target_sources(sql_cli PRIVATE src/sql.manifest)
+endif()
 # --tds: the TDS server of a build for the Transact-SQL dialect.
 if(TARGET sql_tds)
     target_link_libraries(sql_cli PRIVATE sql_tds)

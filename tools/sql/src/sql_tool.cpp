@@ -26,6 +26,14 @@
 
 #ifdef _WIN32
 #include <io.h>
+#include <process.h>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #define SQL_ISATTY _isatty(_fileno(stdin))
 #else
 #include <cerrno>
@@ -526,15 +534,19 @@ std::string howToStop()
 /// lets go of the terminal. Output that goes elsewhere (the journal, under systemd) stays.
 void serving()
 {
-#ifndef _WIN32
     if (!pidFile.empty()) {
         if (std::FILE* f = std::fopen(pidFile.c_str(), "w")) {
+#ifdef _WIN32
+            std::fprintf(f, "%d\n", _getpid());
+#else
             std::fprintf(f, "%d\n", int(getpid()));
+#endif
             std::fclose(f);
         } else {
             std::fprintf(stderr, "sql: --pid-file: cannot write %s\n", pidFile.c_str());
         }
     }
+#ifndef _WIN32
     std::fflush(stdout);
     std::fflush(stderr);
     notifySystemd("READY=1\nMAINPID=" + std::to_string(getpid()));
@@ -637,6 +649,19 @@ int serve(Database& db, sqlweb::WebOptions options)
 
 int main(int argc, char** argv)
 {
+#ifdef _WIN32
+    // The manifest (sql.manifest) makes UTF-8 the code page of the process. The console reads and shows UTF-8 too,
+    // until the tool ends.
+    static const UINT inputCodePage = GetConsoleCP(), outputCodePage = GetConsoleOutputCP();
+    if (inputCodePage != 0) {
+        SetConsoleCP(CP_UTF8);
+        SetConsoleOutputCP(CP_UTF8);
+        std::atexit([] {
+            SetConsoleCP(inputCodePage);
+            SetConsoleOutputCP(outputCodePage);
+        });
+    }
+#endif
     Settings settings;
     std::string path;
     std::vector<std::string> batches;
@@ -815,7 +840,7 @@ int main(int argc, char** argv)
         return kUsageError;
     }
     // Relative to the directory the tool started in, as the other paths are.
-    if (!pidFile.empty() && pidFile[0] != '/')
+    if (!pidFile.empty() && std::filesystem::path(pidFile).is_relative())
         pidFile = (std::filesystem::current_path() / pidFile).string();
 #endif
     if (daemon) {
