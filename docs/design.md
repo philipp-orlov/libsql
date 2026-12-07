@@ -1,6 +1,6 @@
-# libsql 1.0.26.1205: design and implementation reference
+# libsql 1.0.26.1206: design and implementation reference
 
-This document describes the C++ libsql engine as it exists in version 1.0.26.1205:
+This document describes the C++ libsql engine as it exists in version 1.0.26.1206:
 the SQLite-3.45 language implementation, the libsql extensions that remain,
 the bytes written to libnosql, and the runtime rules that make the engine safe
 to leave open for long periods. It is intentionally an implementation
@@ -2013,7 +2013,7 @@ Public headers live under [`../include/sql/`](../include/sql/).
 - access to the underlying `nosql::Env`;
 - `close`.
 
-`version()` returns `"1.0.26.1205"`. `complete(text)` calls the lexer-level complete
+`version()` returns `"1.0.26.1206"`. `complete(text)` calls the lexer-level complete
 statement check.
 
 ### 18.2 Transactions
@@ -2152,7 +2152,7 @@ store errors.
 
 ## 21. Build system and source layout
 
-[`../CMakeLists.txt`](../CMakeLists.txt) defines project version `1.0.26.1205` and
+[`../CMakeLists.txt`](../CMakeLists.txt) defines project version `1.0.26.1206` and
 requires a 64-bit C++17 target. Options include:
 
 - `SQL_DIALECT` (`sqlite` by default, or `mssql`): the dialect that the parser reads. [`mssql.md`](mssql.md)

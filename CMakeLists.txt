@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(libsql VERSION 1.0.26.1205 LANGUAGES CXX)
+project(libsql VERSION 1.0.26.1206 LANGUAGES CXX)
 
 # A build configured without a type gets Release: optimized code, and smaller binaries.
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)

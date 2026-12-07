@@ -1092,7 +1092,7 @@ private:
     std::shared_ptr<internal::RemoteSession> remote_;  ///< connect(): the session
 };
 
-/// Library version, as "major.minor.year.monthday", for example "1.0.26.1205".
+/// Library version, as "major.minor.year.monthday", for example "1.0.26.1206".
 const char* version() noexcept;
 
 /// The SQL dialect that this build reads: "sqlite" or "mssql" (the CMake value SQL_DIALECT).

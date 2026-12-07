@@ -2612,7 +2612,7 @@ void Database::close()
 
 const char* version() noexcept
 {
-    return "1.0.26.1205";
+    return "1.0.26.1206";
 }
 
 const char* dialect() noexcept
