@@ -999,7 +999,22 @@ void runFrame(ScriptEnv& env, Batch& b, std::vector<Value>& vars, ScriptReturn& 
                     break;
                 }
                 case ScriptStep::Kind::CursorDeallocate: frame.cursors.erase(step->target); break;
-                case ScriptStep::Kind::Hidden: runHidden(env, step->text); break;
+                case ScriptStep::Kind::Hidden: {
+                    // Work of the engine's own: the count of the last statement stays.
+                    const std::int64_t kept = ts.rowCount;
+                    runHidden(env, step->text);
+                    ts.rowCount = kept;
+                    break;
+                }
+                case ScriptStep::Kind::Changes: {
+                    const Result counted = runHidden(env, step->text);
+                    const std::int64_t count = counted.empty() ? 0 : counted.at(0).at(0).toInteger();
+                    ResultBuilder rb;
+                    rb.changed(std::uint64_t(count));
+                    env.written = std::move(rb.own);
+                    ts.rowCount = count;
+                    break;
+                }
                 case ScriptStep::Kind::Wait: {
                     // 'hh:mm:ss.fff': the batch waits, and an interrupt ends the wait.
                     const std::string text = row && !row->at(0).isNull() ? row->at(0).toText() : std::string();

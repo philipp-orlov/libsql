@@ -700,9 +700,15 @@ private:
                 cte.materialized = 2;
             }
             expectPunct("(");
-            enter();
-            cte.select = std::make_unique<SelectStmt>(selectStatement());
-            leave();
+            if (kPostgresql && pgDmlCtes_ &&
+                (cur().isKeyword("INSERT") || cur().isKeyword("UPDATE") || cur().isKeyword("DELETE"))) {
+                // PostgreSQL: a data-modifying statement; its RETURNING rows are a temporary table (see pgDmlWith).
+                cte.select = pgDmlCte();
+            } else {
+                enter();
+                cte.select = std::make_unique<SelectStmt>(selectStatement());
+                leave();
+            }
             expectPunct(")");
             w->ctes.push_back(std::move(cte));
         } while (acceptPunct(","));

@@ -27,6 +27,7 @@
 #include "internal/exec.hpp"
 #include "internal/func.hpp"
 #include "internal/lexer.hpp"
+#include "internal/parser.hpp"
 #include "internal/types.hpp"
 #include "internal/util.hpp"
 #include "sql/sql.hpp"
@@ -2759,6 +2760,563 @@ void fnSetval(FuncContext& ctx, int argc, Args argv, Value& out)
     out.setInteger(v);
 }
 
+// ------------------------------------------------------- enum types and domains ---
+
+std::string sqlQuoted(std::string_view v)
+{
+    std::string q = "'";
+    for (const char c : v)
+        q += c == '\'' ? std::string("''") : std::string(1, c);
+    return q + "'";
+}
+
+std::string identQuoted(std::string_view v)
+{
+    std::string q = "\"";
+    for (const char c : v)
+        q += c == '"' ? std::string("\"\"") : std::string(1, c);
+    return q + "\"";
+}
+
+[[noreturn]] void noType(const std::string& name)
+{
+    throw Error(ErrorCode::NoSuchTable, "type \"" + name + "\" does not exist");
+}
+
+/// The columns of the tables of `cat` whose type is `t`.
+std::vector<std::pair<const Table*, const Column*>> typeUsers(const Catalog& cat, const UserType& t)
+{
+    std::vector<std::pair<const Table*, const Column*>> out;
+    for (const auto& tb : cat.schema().tables)
+        for (const Column& c : tb->columns)
+            if (c.userType == &t || (!c.userType && equalsNoCase(c.declType, t.name)))
+                out.emplace_back(tb.get(), &c);
+    return out;
+}
+
+/// Tokens of the text that pg_type_ddl reads, with the words it looks for.
+struct DdlReader
+{
+    const std::string& text;
+    std::vector<Token> toks;
+    std::size_t at = 0;
+
+    explicit DdlReader(const std::string& t) : text(t), toks(tokenize(t)) {}
+    bool end() const { return at >= toks.size() || toks[at].kind == Tok::End; }
+    const Token& cur() const { return toks[std::min(at, toks.size() - 1)]; }
+    bool word(std::string_view w)
+    {
+        if (!end() && toks[at].isKeyword(w)) {
+            ++at;
+            return true;
+        }
+        return false;
+    }
+    bool punct(std::string_view p)
+    {
+        if (!end() && toks[at].kind == Tok::Punct && toks[at].text == p) {
+            ++at;
+            return true;
+        }
+        return false;
+    }
+    [[noreturn]] void bad() const
+    {
+        std::string near = end() ? "end of input" : cur().text.empty() ? cur().value.toText() : cur().text;
+        throw Error(ErrorCode::SyntaxError, "syntax error at or near \"" + near + "\"");
+    }
+    void expect(std::string_view w)
+    {
+        if (!word(w))
+            bad();
+    }
+    std::string string()
+    {
+        if (end() || toks[at].kind != Tok::String)
+            bad();
+        return toks[at++].value.toText();
+    }
+    std::string ident()
+    {
+        if (end() || toks[at].kind != Tok::Identifier)
+            bad();
+        return toks[at++].text;
+    }
+    /// The text of a balanced parenthesized expression; the parentheses are read.
+    std::string parenthesized()
+    {
+        if (!punct("("))
+            bad();
+        const std::uint32_t from = end() ? std::uint32_t(text.size()) : cur().offset;
+        int depth = 1;
+        std::uint32_t to = from;
+        while (!end()) {
+            if (cur().kind == Tok::Punct && cur().text == "(")
+                ++depth;
+            else if (cur().kind == Tok::Punct && cur().text == ")" && --depth == 0) {
+                to = cur().offset;
+                ++at;
+                return text.substr(from, to - from);
+            }
+            ++at;
+        }
+        bad();
+    }
+    /// The text up to one of `stops` (a word at depth 0), or the end.
+    std::string until(std::initializer_list<std::string_view> stops)
+    {
+        const std::uint32_t from = end() ? std::uint32_t(text.size()) : cur().offset;
+        std::uint32_t to = from;
+        int depth = 0;
+        while (!end()) {
+            if (depth == 0) {
+                bool stop = false;
+                for (const std::string_view s : stops)
+                    stop = stop || cur().isKeyword(s);
+                if (stop)
+                    break;
+            }
+            if (cur().kind == Tok::Punct && cur().text == "(")
+                ++depth;
+            else if (cur().kind == Tok::Punct && cur().text == ")")
+                --depth;
+            to = cur().offset + cur().length;
+            ++at;
+        }
+        return text.substr(from, to - from);
+    }
+};
+
+/// An expression must parse: CHECK (...) and DEFAULT.
+void checkExpression(const std::string& sql)
+{
+    (void)parseOne("SELECT " + sql);
+}
+
+/// The name of a domain's next unnamed CHECK: d_check, d_check1, ...
+std::string domainCheckName(const UserType& d)
+{
+    const std::string stem = d.name + "_check";
+    for (int n = 0;; ++n) {
+        const std::string name = n ? stem + std::to_string(n) : stem;
+        bool taken = false;
+        for (const Check& c : d.checks)
+            taken = taken || equalsNoCase(c.name, name);
+        if (!taken)
+            return name;
+    }
+}
+
+/// A DO block that fails when a row of a column of domain `d` meets `cond(column name)`, and then calls
+/// pg_type_ddl(action, name, 2, text) to make the change.
+template <class Cond>
+std::string validated(const Catalog& cat, const UserType& d, Cond cond, const std::string& message,
+                      const std::string& action, const std::string& text)
+{
+    std::string body = "BEGIN ";
+    for (const auto& [t, c] : typeUsers(cat, d)) {
+        std::string escaped;
+        for (const char ch : "column \"" + c->name + "\" of table \"" + t->name + "\" " + message)
+            escaped += ch == '%' ? std::string("%%") : std::string(1, ch);
+        body += "IF EXISTS (SELECT 1 FROM " + identQuoted(t->name) + " WHERE " + cond(c->name) +
+                ") THEN RAISE EXCEPTION " + sqlQuoted(escaped) + "; END IF; ";
+    }
+    body += "PERFORM pg_type_ddl(" + sqlQuoted(action) + ", " + sqlQuoted(d.name) + ", 2, " + sqlQuoted(text) +
+            "); END";
+    std::string tag = "$pgt$";
+    while (body.find(tag) != std::string::npos)
+        tag.insert(tag.size() - 1, "x");
+    return "DO " + tag + body + tag;
+}
+
+/// CREATE TYPE ... AS ENUM, CREATE DOMAIN, ALTER and DROP of them. The parser hands over the rest of the statement as
+/// text. The value is SQL to run after, which checks the rows a new rule of a domain is for, or NULL.
+void fnTypeDdl(FuncContext& ctx, int, Args argv, Value& out)
+{
+    out.setNull();
+    Catalog& cat = mainCatalog(ctx);
+    const std::string action = argv[0]->toText();
+    const std::string name = argv[1]->toText();
+    const std::int64_t flag = argv[2]->toInteger();
+    const std::string text = argv[3]->toText();
+    DdlReader in(text);
+    if (cat.readOnly())
+        throw Error(ErrorCode::ReadOnly, "cannot execute " + action + " in a read-only transaction");
+    const auto exists = [&](const std::string& n) {
+        if (cat.findType(n))
+            throw Error(ErrorCode::TableExists, "type \"" + n + "\" already exists");
+    };
+    if (action == "type" || action == "domain") {
+        exists(name);
+        UserType t;
+        t.name = name;
+        t.id = cat.newId();
+        if (action == "type") {
+            if (!in.word("AS"))
+                throw Error(ErrorCode::Unsupported, "a shell type (CREATE TYPE with no definition) is not supported");
+            if (in.word("RANGE"))
+                throw Error(ErrorCode::Unsupported, "range types are not supported");
+            if (!in.word("ENUM"))
+                throw Error(ErrorCode::Unsupported, "composite types are not supported; CREATE TYPE ... AS ENUM is");
+            if (!in.punct("("))
+                in.bad();
+            if (!in.punct(")")) {
+                do {
+                    std::string label = in.string();
+                    if (label.size() > 63)
+                        fail("invalid enum label \"" + label + "\"");
+                    if (t.labelIndex(label) >= 0)
+                        fail("enum labels must be unique");
+                    t.labels.push_back(std::move(label));
+                } while (in.punct(","));
+                if (!in.punct(")"))
+                    in.bad();
+            }
+        } else {
+            t.isEnum = false;
+            in.word("AS");
+            t.baseType = in.until({"DEFAULT", "CONSTRAINT", "NOT", "NULL", "CHECK", "COLLATE"});
+            if (t.baseType.empty())
+                in.bad();
+            if (cat.findType(t.baseType))
+                throw Error(ErrorCode::Unsupported, "a domain over an enum type or another domain is not supported");
+            t.base = pgStoreTypeOf(t.baseType);
+            while (!in.end()) {
+                std::string cname;
+                if (in.word("CONSTRAINT"))
+                    cname = in.ident();
+                if (in.word("COLLATE")) {
+                    in.ident();
+                } else if (in.word("DEFAULT")) {
+                    t.defaultSql = in.until({"CONSTRAINT", "NOT", "NULL", "CHECK", "COLLATE"});
+                    checkExpression(t.defaultSql);
+                } else if (in.word("NOT")) {
+                    in.expect("NULL");
+                    t.notNull = true;
+                } else if (in.word("NULL")) {
+                    t.notNull = false;
+                } else if (in.word("CHECK")) {
+                    Check c;
+                    c.sql = in.parenthesized();
+                    checkExpression(c.sql);
+                    c.name = cname.empty() ? domainCheckName(t) : cname;
+                    t.checks.push_back(std::move(c));
+                } else {
+                    in.bad();
+                }
+            }
+        }
+        if (!in.end())
+            in.bad();
+        cat.addType(std::move(t));
+        return;
+    }
+    if (action == "drop type" || action == "drop domain") {
+        const bool cascade = in.word("CASCADE");
+        if (!cascade)
+            in.word("RESTRICT");
+        std::vector<std::string> names;
+        for (std::size_t from = 0; from <= name.size();) {
+            const std::size_t nl = std::min(name.find('\n', from), name.size());
+            names.push_back(name.substr(from, nl - from));
+            from = nl + 1;
+        }
+        for (const std::string& n : names) {
+            const UserType* t = cat.findType(n);
+            if (!t) {
+                if (flag)
+                    continue;
+                noType(n);
+            }
+            if (action == "drop domain" && t->isEnum)
+                fail("\"" + t->name + "\" is not a domain");
+            const auto users = typeUsers(cat, *t);
+            if (!users.empty()) {
+                if (cascade)
+                    throw Error(ErrorCode::Unsupported, "DROP ... CASCADE of a type that columns use is not supported");
+                throw Error(ErrorCode::ConstraintViolation,
+                            "cannot drop type " + t->name + " because other objects depend on it");
+            }
+        }
+        for (const std::string& n : names)
+            if (cat.findType(n))
+                cat.dropType(n);
+        return;
+    }
+    const UserType* existing = cat.findType(name);
+    if (!existing)
+        noType(name);
+    if (action == "alter domain" && existing->isEnum)
+        fail("\"" + existing->name + "\" is not a domain");
+    UserType t = *existing;
+    if (in.word("RENAME")) {
+        if (in.word("TO")) {
+            const std::string to = in.ident();
+            exists(to);
+            if (!typeUsers(cat, *existing).empty())
+                throw Error(ErrorCode::Unsupported, "renaming a type that columns use is not supported");
+            t.name = to;
+        } else if (in.word("VALUE")) {
+            throw Error(ErrorCode::Unsupported, "ALTER TYPE ... RENAME VALUE is not supported");
+        } else {
+            in.bad();
+        }
+    } else if (t.isEnum) {
+        if (!in.word("ADD"))
+            throw Error(ErrorCode::Unsupported, "this ALTER TYPE is not supported");
+        in.expect("VALUE");
+        bool ifNotExists = false;
+        if (in.word("IF")) {
+            in.expect("NOT");
+            in.expect("EXISTS");
+            ifNotExists = true;
+        }
+        std::string label = in.string();
+        if (label.size() > 63)
+            fail("invalid enum label \"" + label + "\"");
+        if (t.labelIndex(label) >= 0) {
+            if (ifNotExists)
+                return;
+            fail("enum label \"" + label + "\" already exists");
+        }
+        std::size_t pos = t.labels.size();
+        const bool before = in.word("BEFORE");
+        const bool after = !before && in.word("AFTER");
+        if (before || after) {
+            const std::string other = in.string();
+            const int k = t.labelIndex(other);
+            if (k < 0)
+                fail("\"" + other + "\" is not an existing enum label");
+            pos = std::size_t(k) + (after ? 1 : 0);
+        }
+        t.labels.insert(t.labels.begin() + std::ptrdiff_t(pos), std::move(label));
+    } else if (in.word("SET")) {
+        if (in.word("DEFAULT")) {
+            t.defaultSql = in.until({});
+            checkExpression(t.defaultSql);
+        } else {
+            in.expect("NOT");
+            in.expect("NULL");
+            if (flag != 2 && !t.notNull) {
+                out.setText(validated(cat, *existing, [](const std::string& c) { return identQuoted(c) + " IS NULL"; }, "contains null values", action, text));
+                return;
+            }
+            t.notNull = true;
+        }
+    } else if (in.word("DROP")) {
+        if (in.word("DEFAULT")) {
+            t.defaultSql.clear();
+        } else if (in.word("NOT")) {
+            in.expect("NULL");
+            t.notNull = false;
+        } else {
+            in.expect("CONSTRAINT");
+            bool ifExists = false;
+            if (in.word("IF")) {
+                in.expect("EXISTS");
+                ifExists = true;
+            }
+            const std::string cname = in.ident();
+            auto it = std::find_if(t.checks.begin(), t.checks.end(),
+                                   [&](const Check& c) { return equalsNoCase(c.name, cname); });
+            if (it == t.checks.end()) {
+                if (ifExists)
+                    return;
+                fail("constraint \"" + cname + "\" of domain \"" + t.name + "\" does not exist");
+            }
+            t.checks.erase(it);
+            in.word("CASCADE") || in.word("RESTRICT");
+        }
+    } else if (in.word("ADD")) {
+        std::string cname;
+        if (in.word("CONSTRAINT"))
+            cname = in.ident();
+        if (in.word("NOT")) {
+            in.expect("NULL");
+            if (flag != 2 && !t.notNull) {
+                out.setText(validated(cat, *existing, [](const std::string& c) { return identQuoted(c) + " IS NULL"; }, "contains null values", action, text));
+                return;
+            }
+            t.notNull = true;
+        } else {
+            in.expect("CHECK");
+            Check c;
+            c.sql = in.parenthesized();
+            checkExpression(c.sql);
+            c.name = cname.empty() ? domainCheckName(t) : cname;
+            for (const Check& k : t.checks)
+                if (equalsNoCase(k.name, c.name))
+                    fail("constraint \"" + c.name + "\" for domain \"" + t.name + "\" already exists");
+            const bool notValid = in.word("NOT") && (in.expect("VALID"), true);
+            if (flag != 2 && !notValid) {
+                const std::string check = c.sql;
+                out.setText(validated(
+                    cat, *existing, [&](const std::string& col) { return "NOT (" + pgDomainCheckOn(check, col) + ")"; },
+                    "contains values that violate the new constraint", action, text));
+                return;
+            }
+            t.checks.push_back(std::move(c));
+        }
+    } else {
+        throw Error(ErrorCode::Unsupported, "this ALTER DOMAIN is not supported");
+    }
+    if (!in.end())
+        in.bad();
+    cat.replaceType(name, std::move(t));
+}
+
+/// pg_enum_pos(v, labels, type): the position of v among the labels (each followed by a newline), which is how enum
+/// values compare and order.
+void fnEnumPos(FuncContext&, int, Args argv, Value& out)
+{
+    if (argv[0]->isNull()) {
+        out.setNull();
+        return;
+    }
+    const std::string_view labels = argv[1]->text();
+    std::string own;
+    std::string_view v;
+    if (argv[0]->type() == Type::Text) {
+        v = argv[0]->text();
+    } else {
+        own = argv[0]->toText();
+        v = own;
+    }
+    std::int64_t k = 0;
+    for (std::size_t from = 0; from < labels.size(); ++k) {
+        const std::size_t nl = labels.find('\n', from);
+        if (labels.substr(from, nl - from) == v) {
+            out.setInteger(k);
+            return;
+        }
+        from = nl + 1;
+    }
+    throw Error(ErrorCode::TypeMismatch,
+                "invalid input value for enum " + argv[2]->toText() + ": \"" + std::string(v) + "\"");
+}
+
+const UserType& needType(FuncContext& ctx, const Value& name)
+{
+    const std::string n = name.toText();
+    const UserType* t = mainCatalog(ctx).findType(n);
+    if (!t)
+        noType(n);
+    return *t;
+}
+
+/// pg_user_cast(x, type): x as an enum (one of its labels) or a domain (its base type, and NOT NULL).
+void fnUserCast(FuncContext& ctx, int, Args argv, Value& out)
+{
+    const UserType& t = needType(ctx, *argv[1]);
+    out = *argv[0];
+    if (out.isNull()) {
+        if (!t.isEnum && t.notNull)
+            throw Error(ErrorCode::ConstraintViolation, "domain " + t.name + " does not allow null values");
+        return;
+    }
+    if (t.isEnum) {
+        if (out.type() != Type::Text)
+            out = Value(out.toText());
+        if (t.labelIndex(out.text()) < 0)
+            throw Error(ErrorCode::TypeMismatch,
+                        "invalid input value for enum " + t.name + ": \"" + std::string(out.text()) + "\"");
+        return;
+    }
+    pgStoreConvert(t.base, out, ctx);
+}
+
+const UserType& needEnum(FuncContext& ctx, const Value& name)
+{
+    const UserType& t = needType(ctx, name);
+    if (!t.isEnum)
+        fail(t.name + " is not an enum");
+    return t;
+}
+
+void fnEnumFirst(FuncContext& ctx, int, Args argv, Value& out)
+{
+    const UserType& t = needEnum(ctx, *argv[0]);
+    if (t.labels.empty())
+        out.setNull();
+    else
+        out.setText(t.labels.front());
+}
+
+void fnEnumLast(FuncContext& ctx, int, Args argv, Value& out)
+{
+    const UserType& t = needEnum(ctx, *argv[0]);
+    if (t.labels.empty())
+        out.setNull();
+    else
+        out.setText(t.labels.back());
+}
+
+void setArray(Value& out, const std::vector<Value>& items);
+
+/// pg_enum_min(x, labels) and pg_enum_max: by the position of the label.
+template <bool Max>
+class EnumExtremeState final : public AggregateState
+{
+public:
+    void step(FuncContext&, int, Args argv) override
+    {
+        if (argv[0]->isNull())
+            return;
+        const std::string v = argv[0]->toText();
+        const std::string_view labels = argv[1]->text();
+        int k = 0;
+        for (std::size_t from = 0; from < labels.size(); ++k) {
+            const std::size_t nl = labels.find('\n', from);
+            if (labels.substr(from, nl - from) == v)
+                break;
+            from = nl + 1;
+        }
+        if (best_ < 0 || (Max ? k > best_ : k < best_)) {
+            best_ = k;
+            label_ = v;
+        }
+    }
+    void value(FuncContext&, Value& out) override
+    {
+        if (best_ < 0)
+            out.setNull();
+        else
+            out.setText(label_);
+    }
+    void reset() override { best_ = -1; }
+
+private:
+    int best_ = -1;
+    std::string label_;
+};
+
+template <bool Max>
+std::unique_ptr<AggregateState> makeEnumExtreme()
+{
+    return std::make_unique<EnumExtremeState<Max>>();
+}
+
+/// pg_enum_range(type [, from, to]): the labels in order, from `from` to `to` (NULL: the first or the last).
+void fnEnumRange(FuncContext& ctx, int argc, Args argv, Value& out)
+{
+    const UserType& t = needEnum(ctx, *argv[0]);
+    std::size_t lo = 0, hi = t.labels.size();
+    const auto at = [&](const Value& v) {
+        const int k = t.labelIndex(v.toText());
+        if (k < 0)
+            throw Error(ErrorCode::TypeMismatch, "invalid input value for enum " + t.name + ": \"" + v.toText() + "\"");
+        return std::size_t(k);
+    };
+    if (argc > 1 && !argv[1]->isNull())
+        lo = at(*argv[1]);
+    if (argc > 2 && !argv[2]->isNull())
+        hi = at(*argv[2]) + 1;
+    std::vector<Value> items;
+    for (std::size_t k = lo; k < hi; ++k)
+        items.emplace_back(t.labels[k]);
+    setArray(out, items);
+}
+
 /// pg_get_serial_sequence(table, column): the sequence the column takes its values from, or NULL.
 void fnSerialSequence(FuncContext& ctx, int, Args argv, Value& out)
 {
@@ -3022,6 +3580,12 @@ void fnSequenceDdl(FuncContext& ctx, int, Args argv, Value& out)
         q.id = cat.newId();
         cat.addSequence(std::move(q));
     }
+}
+
+/// MERGE: a row of the target that two rows of the source would change.
+[[noreturn]] void fnMergeTwice(FuncContext&, int, Args, Value&)
+{
+    fail("MERGE command cannot affect row a second time");
 }
 
 void fnSleep(FuncContext&, int, Args argv, Value& out)
@@ -4546,6 +5110,13 @@ void registerPgFunctions(FunctionRegistry& r)
     add(r, "pg_sleep", 1, 1, fnSleep, 0);
     add(r, "pg_restart_identity", 1, 1, fnRestartIdentity, 0);
     add(r, "pg_sequence_ddl", 4, 4, fnSequenceDdl, 0);
+    add(r, "pg_type_ddl", 4, 4, fnTypeDdl, 0);
+    add(r, "sql_merge_twice", 0, 0, fnMergeTwice, 0);
+    add(r, "pg_enum_pos", 3, 3, fnEnumPos);
+    add(r, "pg_user_cast", 2, 2, fnUserCast, 0);
+    add(r, "pg_enum_first", 1, 1, fnEnumFirst, 0);
+    add(r, "pg_enum_last", 1, 1, fnEnumLast, 0);
+    add(r, "pg_enum_range", 1, 3, fnEnumRange, 0);
     add(r, "nextval", 1, 1, fnNextval, 0);
     add(r, "currval", 1, 1, fnCurrval, 0);
     add(r, "lastval", 0, 0, fnLastval, 0);
@@ -4612,6 +5183,8 @@ void registerPgFunctions(FunctionRegistry& r)
     addAggregate(r, "pg_percentile_cont", makeOrderedSet<0>, 3);
     addAggregate(r, "pg_percentile_disc", makeOrderedSet<1>, 3);
     addAggregate(r, "pg_mode", makeOrderedSet<2>, 2);
+    addAggregate(r, "pg_enum_min", makeEnumExtreme<false>, 2);
+    addAggregate(r, "pg_enum_max", makeEnumExtreme<true>, 2);
     TableFunctionDef matches;
     matches.name = "regexp_matches";
     matches.columns = {"regexp_matches", "string", "pattern", "flags"};
@@ -4755,7 +5328,8 @@ void pgStoreConvert(const PgStoreType& t, Value& v, FuncContext& ctx)
         v = std::move(out);
     };
     switch (t.kind) {
-        case PgStoreType::None: return;
+        case PgStoreType::None:
+        case PgStoreType::Enum: return;
         case PgStoreType::Int16:
         case PgStoreType::Int32:
         case PgStoreType::Int64: {

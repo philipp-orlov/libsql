@@ -567,6 +567,25 @@ TEST(mergeStatement)
     CHECK_EQ(flatten(db.exec("SELECT x.a, x.b FROM (SELECT 1, 'p' UNION ALL SELECT 2, 'q') AS x (a, b) ORDER BY a DESC")), "2|q;1|p");
     CHECK_THROWS(db.exec("MERGE Stock t USING Delta s ON t.Sku = s.Sku WHEN MATCHED THEN INSERT (Sku) VALUES (s.Sku);"),
                  ErrorCode::SyntaxError);
+    // Each row takes the clause its values select before any change: an UPDATE does not send the row to a later
+    // clause, nor make its source row one that matches nothing.
+    db.exec("CREATE TABLE K (Id INT PRIMARY KEY, V VARCHAR(5))");
+    db.exec("INSERT INTO K VALUES (1, 'a'), (2, 'b')");
+    db.exec("MERGE K USING (VALUES (1, 'x')) AS s (Id, V) ON K.Id = s.Id\n"
+            "WHEN MATCHED THEN UPDATE SET Id = 100\n"
+            "WHEN NOT MATCHED THEN INSERT VALUES (s.Id, s.V);");
+    CHECK_EQ(flatten(db.exec("SELECT Id, V FROM K ORDER BY Id")), "2|b;100|a");
+    db.exec("MERGE K USING (VALUES (2), (100)) AS s (Id) ON K.Id = s.Id\n"
+            "WHEN MATCHED AND K.V = 'b' THEN UPDATE SET V = 'a'\n"
+            "WHEN MATCHED THEN DELETE;");
+    CHECK_EQ(flatten(db.exec("SELECT Id, V FROM K ORDER BY Id")), "2|a");
+    CHECK_EQ(only(db.exec("MERGE K USING (VALUES (2, 'z'), (3, 'y')) AS s (Id, V) ON K.Id = s.Id\n"
+                          "WHEN MATCHED THEN UPDATE SET V = s.V WHEN NOT MATCHED THEN INSERT VALUES (s.Id, s.V);\n"
+                          "SELECT @@ROWCOUNT")),
+             "2");
+    CHECK_THROWS(db.exec("MERGE K USING (VALUES (2), (2)) AS s (Id) ON K.Id = s.Id WHEN MATCHED THEN DELETE;"),
+                 ErrorCode::Runtime);
+    CHECK_EQ(only(db.exec("SELECT COUNT(*) FROM K")), "2");
 }
 
 TEST(catalogViewsAndAllResultSets)

@@ -526,6 +526,7 @@
             if (acceptKeyword("ESCAPE"))
                 x->list.push_back(bitwise());
             settle(*x);
+            pgNames_[x.get()] = "?column?";
             e = negated ? pgNot(std::move(x)) : std::move(x);
             return true;
         }
@@ -1178,6 +1179,25 @@
             {"mod", "pg_mod"},
         };
         const std::string name = toLower(e.name);
+        if (name == "enum_first" || name == "enum_last" || name == "enum_range") {
+            // enum_first(NULL::mood): the type comes from the cast of an argument.
+            std::string type;
+            for (const ExprPtr& a : e.list)
+                if (type.empty() && a && a->kind == ExprKind::Cast)
+                    type = a->name;
+            if (type.empty() || e.list.empty() || e.list.size() > 2)
+                throw Error(ErrorCode::Runtime, "function " + name + " needs an argument of an enum type, such as NULL::mood");
+            pgNames_[&e] = name;
+            e.name = "pg_" + name;
+            if (name != "enum_range" || e.list.size() == 1)
+                e.list.clear();
+            else
+                for (ExprPtr& a : e.list)
+                    if (a->kind == ExprKind::Cast)
+                        a = std::move(a->lhs);
+            e.list.insert(e.list.begin(), pgText(type, e.begin));
+            return;
+        }
         if (name == "bool_and" || name == "every" || name == "bool_or") {
             // bool_and(x) is min(x <> 0), bool_or(x) is max(x <> 0): NULLs do not count.
             if (e.list.size() == 1) {
@@ -1295,12 +1315,22 @@
             std::string schema, name;
             qualifiedName(schema, name);
             pgSequenceStep(out, "create", name, ifNotExists);
-        } else if (t.isKeyword("CREATE") && (peek().isKeyword("TYPE") ||
-                                             peek().isKeyword("DOMAIN") || peek().isKeyword("RULE") ||
+        } else if (t.isKeyword("CREATE") && (peek().isKeyword("TYPE") || peek().isKeyword("DOMAIN"))) {
+            // CREATE TYPE name AS ENUM (...), CREATE DOMAIN name [AS] type ...: pg_type_ddl reads the rest.
+            ++at_;
+            const char* action = acceptKeyword("TYPE") ? "type" : (++at_, "domain");
+            std::string schema, name;
+            qualifiedName(schema, name);
+            pgTypeStep(out, action, name, false);
+        } else if (t.isKeyword("CREATE") && (peek().isKeyword("RULE") ||
                                              peek().isKeyword("POLICY") || peek().isKeyword("PUBLICATION"))) {
             throw Error(ErrorCode::Unsupported, "CREATE " + pgUpper(peek().text) + " is not supported");
         } else if (t.isKeyword("DROP")) {
             pgDrop(out);
+        } else if (t.isKeyword("MERGE")) {
+            lowerMerge(out);
+        } else if (t.isKeyword("WITH") && pgWithHasDml()) {
+            pgDmlWith(out);
         } else if (t.isKeyword("TRUNCATE")) {
             ++at_;
             acceptKeyword("TABLE");
@@ -1628,7 +1658,7 @@
     /// CREATE, ALTER or DROP SEQUENCE: a step that calls pg_sequence_ddl(action, name, if [not] exists, options), the
     /// options being the text of the statement from here to its end.
     void pgSequenceStep(std::vector<StatementNode>& out, const char* action, const std::string& name, bool ifFlag,
-                        bool options = true)
+                        bool options = true, const char* fn = "pg_sequence_ddl")
     {
         const std::uint32_t from = cur().offset;
         std::uint32_t to = from;
@@ -1641,8 +1671,552 @@
             to = at_ > 0 && toks_[at_ - 1].offset >= from ? prevEnd() : from;
         }
         const std::size_t i = emitStep(out, ScriptStep::Kind::Hidden);
-        out[i].step->text = std::string("SELECT pg_sequence_ddl('") + action + "', " + pgQuoted(name) + ", " +
+        out[i].step->text = std::string("SELECT ") + fn + "('" + action + "', " + pgQuoted(name) + ", " +
                             (ifFlag ? "1" : "0") + ", " + pgQuoted(text_.substr(from, to - from)) + ")";
+        out[i].writes = true;
+    }
+
+
+    /// A step that drops the temporary table `table` and leaves the count of rows the statement changed as it is.
+    void dropTempStep(std::vector<StatementNode>& out, const std::string& table)
+    {
+        const std::size_t i = emitStep(out, ScriptStep::Kind::Hidden);
+        out[i].step->text = "DROP TABLE IF EXISTS temp." + std::string(kMssql ? "[" : "\"") + table +
+                            (kMssql ? "]" : "\"");
+    }
+
+    /// Whether the WITH here has a data-modifying statement: AS [[NOT] MATERIALIZED] (INSERT | UPDATE | DELETE.
+    bool pgWithHasDml() const
+    {
+        int depth = 0;
+        for (std::size_t k = at_; k + 1 < toks_.size() && toks_[k].kind != Tok::End; ++k) {
+            const Token& t = toks_[k];
+            if (t.isPunct("("))
+                ++depth;
+            else if (t.isPunct(")"))
+                --depth;
+            else if (depth == 0 && t.isPunct(";"))
+                return false;
+            if (t.isPunct("(") && depth == 1 && k > 0 &&
+                (toks_[k - 1].isKeyword("AS") || toks_[k - 1].isKeyword("MATERIALIZED")) &&
+                (toks_[k + 1].isKeyword("INSERT") || toks_[k + 1].isKeyword("UPDATE") ||
+                 toks_[k + 1].isKeyword("DELETE")))
+                return true;
+        }
+        return false;
+    }
+
+    /// A data-modifying statement in a WITH: noted for pgDmlWith, and read past. The CTE reads the temporary table
+    /// that its RETURNING rows go to.
+    std::unique_ptr<SelectStmt> pgDmlCte()
+    {
+        PgDmlCte d;
+        d.bodyAt = at_;
+        d.table = "pg_with_" + std::to_string(++plSeq_);
+        int depth = 0;
+        while (cur().kind != Tok::End && !(depth == 0 && cur().isPunct(")"))) {
+            depth += cur().isPunct("(") ? 1 : cur().isPunct(")") ? -1 : 0;
+            ++at_;
+        }
+        auto sel = std::make_unique<SelectStmt>();
+        SelectCore core;
+        ResultColumn star;
+        star.star = true;
+        core.columns.push_back(std::move(star));
+        FromItem f;
+        f.schema = "temp";
+        f.name = d.table;
+        core.from.push_back(std::move(f));
+        sel->cores.push_back(std::move(core));
+        pgDmlCtes_->push_back(std::move(d));
+        return sel;
+    }
+
+    /// WITH name AS (INSERT | UPDATE | DELETE ... RETURNING ...) statement: each data-modifying statement runs first,
+    /// in order, and its RETURNING rows go to a temporary table, which the statement reads as the CTE. All in a
+    /// savepoint, so the whole is one change or none.
+    void pgDmlWith(std::vector<StatementNode>& out)
+    {
+        std::vector<PgDmlCte> ctes;
+        pgDmlCtes_ = &ctes;
+        StatementNode main;
+        try {
+            main = statement();
+        } catch (...) {
+            pgDmlCtes_ = nullptr;
+            throw;
+        }
+        pgDmlCtes_ = nullptr;
+        const std::size_t endAt = at_;
+        const std::uint32_t begin = main.begin, end = main.end;
+        const auto emit = [&](auto&& build) {
+            StatementNode node;
+            node.arena = std::make_unique<Arena>(tArenaBlock);
+            node.begin = begin;
+            {
+                const ArenaScope scope(node.arena.get());
+                node.body = build();
+            }
+            node.end = end;
+            node.writes = true;
+            out.push_back(std::move(node));
+        };
+        const auto drop = [&](const std::string& table) {
+            emit([&] {
+                DropStmt d;
+                d.kind = DropStmt::Kind::Table;
+                d.ifExists = true;
+                d.schema = "temp";
+                d.name = table;
+                return d;
+            });
+        };
+        const std::size_t tryBegin = emitStep(out, ScriptStep::Kind::TryBegin);
+        const std::string savepoint = "pg_with_sp_" + std::to_string(++plSeq_);
+        plSavepointStep(out, ScriptStep::Kind::BlockBegin, savepoint);
+        for (const PgDmlCte& d : ctes) {
+            drop(d.table);
+            at_ = d.bodyAt;
+            StatementNode dml = statement();
+            if (!cur().isPunct(")"))
+                fail();
+            std::string schema, table, alias;
+            if (const auto* i = std::get_if<InsertStmt>(&dml.body))
+                schema = i->schema, table = i->table, alias = i->alias;
+            else if (const auto* u = std::get_if<UpdateStmt>(&dml.body))
+                schema = u->schema, table = u->table, alias = u->alias;
+            else if (const auto* x = std::get_if<DeleteStmt>(&dml.body))
+                schema = x->schema, table = x->table, alias = x->alias;
+            else
+                fail();
+            // Where RETURNING is, at the top level of the statement.
+            std::size_t returningAt = 0;
+            int depth = 0;
+            for (std::size_t k = d.bodyAt; toks_[k].kind != Tok::End; ++k) {
+                if (toks_[k].isPunct("("))
+                    ++depth;
+                else if (toks_[k].isPunct(")") && --depth < 0)
+                    break;
+                else if (depth == 0 && toks_[k].isKeyword("RETURNING"))
+                    returningAt = k;
+            }
+            // The table takes the shape of the RETURNING list, read against the target with no row.
+            emit([&] {
+                CreateTableStmt c;
+                c.temp = true;
+                c.schema = "temp";
+                c.name = d.table;
+                c.asSelect = std::make_unique<SelectStmt>();
+                SelectCore core;
+                if (returningAt) {
+                    at_ = returningAt;
+                    core.columns = returningClause();
+                } else {
+                    ResultColumn none = column(literal(Value(), begin));
+                    none.alias = "?column?";
+                    core.columns.push_back(std::move(none));
+                }
+                FromItem f;
+                f.schema = schema;
+                f.name = table;
+                f.alias = alias;
+                core.from.push_back(std::move(f));
+                core.where = literal(Value(std::int64_t(0)), begin);
+                c.asSelect->cores.push_back(std::move(core));
+                return c;
+            });
+            dml.step = std::make_unique<ScriptStep>();
+            dml.step->kind = ScriptStep::Kind::OutputInto;
+            dml.step->query = true;
+            dml.step->text = "INSERT INTO temp.\"" + d.table + "\"";
+            out.push_back(std::move(dml));
+        }
+        at_ = endAt;
+        out.push_back(std::move(main));
+        for (const PgDmlCte& d : ctes)
+            dropTempStep(out, d.table);
+        plSavepointStep(out, ScriptStep::Kind::BlockEnd, savepoint);
+        const std::size_t tryEnd = emitStep(out, ScriptStep::Kind::TryEnd);
+        out[tryBegin].step->target = out.size();
+        out[tryBegin].step->end = tryEnd;
+        plSavepointStep(out, ScriptStep::Kind::BlockUndo, savepoint);
+        emitStep(out, ScriptStep::Kind::Throw);
+        emitStep(out, ScriptStep::Kind::CatchEnd);
+        out[tryEnd].step->target = out.size();
+    }
+
+    /// MERGE [INTO] target [AS t] USING source [AS s] ON condition WHEN ... THEN ... (PostgreSQL and Transact-SQL):
+    /// first a temporary table holds, for each row of the source joined to the target (and each row of the target
+    /// that no row of the source matches), the WHEN clause that takes it; then a statement for each clause does its
+    /// action on its rows. Thus each row takes the clause its values select before any change, as both databases
+    /// have it. All of it in a savepoint, so the MERGE is one change or none. The parts are read again from their
+    /// tokens for each statement, so parameters keep their places.
+    void lowerMerge(std::vector<StatementNode>& out)
+    {
+        const std::uint32_t begin = cur().offset;
+        struct When
+        {
+            int kind = 0;    ///< 0 matched, 1 not matched by the target, 2 not matched by the source
+            int action = 0;  ///< 0 UPDATE, 1 DELETE, 2 INSERT, 3 DO NOTHING
+            std::size_t condAt = 0, actionAt = 0;
+        };
+        std::vector<When> whens;
+        std::string tschema, ttable, talias, sref;
+        std::size_t sourceAt = 0, onAt = 0;
+        {
+            Arena scratch(tArenaBlock);
+            const ArenaScope scope(&scratch);
+            ++at_;
+            if (kMssql && cur().isKeyword("TOP"))
+                throw Error(ErrorCode::Unsupported, "MERGE TOP is not supported");
+            if (!acceptKeyword("INTO") && !kMssql)
+                fail();
+            qualifiedName(tschema, ttable);
+            if (acceptKeyword("AS"))
+                talias = name();
+            else if (cur().kind == Tok::Identifier && !cur().isKeyword("USING") && !cur().isKeyword("WITH"))
+                talias = name();
+            if (kMssql && cur().isKeyword("WITH") && peek().isPunct("(")) {
+                ++at_;
+                skipParenthesized();
+            }
+            expectKeyword("USING");
+            sourceAt = at_;
+            const FromItem src = fromItem();
+            sref = !src.alias.empty() ? src.alias : src.name;
+            if (sref.empty())
+                fail();
+            expectKeyword("ON");
+            onAt = at_;
+            (void)expr();
+            while (acceptKeyword("WHEN")) {
+                When w;
+                if (!acceptKeyword("MATCHED")) {
+                    expectKeyword("NOT");
+                    expectKeyword("MATCHED");
+                    w.kind = 1;
+                    if (acceptKeyword("BY")) {
+                        if (acceptKeyword("SOURCE"))
+                            w.kind = 2;
+                        else
+                            expectKeyword("TARGET");
+                    }
+                }
+                if (acceptKeyword("AND")) {
+                    w.condAt = at_;
+                    (void)expr();
+                }
+                expectKeyword("THEN");
+                w.actionAt = at_;
+                if (kMssql && (cur().isKeyword("INSERT") ? w.kind != 1 : w.kind == 1))
+                    failWith(w.kind == 1 ? "An action of type 'WHEN NOT MATCHED' must be INSERT."
+                                         : "An INSERT action is allowed only in 'WHEN NOT MATCHED'.");
+                if (!kMssql && cur().isKeyword("DO")) {
+                    ++at_;
+                    expectKeyword("NOTHING");
+                    w.action = 3;
+                } else if (w.kind != 1 && acceptKeyword("UPDATE")) {
+                    expectKeyword("SET");
+                    (void)setList();
+                } else if (w.kind != 1 && acceptKeyword("DELETE")) {
+                    w.action = 1;
+                } else if (w.kind == 1 && acceptKeyword("INSERT")) {
+                    w.action = 2;
+                    if (cur().isPunct("("))
+                        skipParenthesized();
+                    if (cur().isKeyword("OVERRIDING"))
+                        throw Error(ErrorCode::Unsupported, "MERGE ... INSERT OVERRIDING is not supported");
+                    if (cur().isKeyword("DEFAULT"))
+                        throw Error(ErrorCode::Unsupported, "MERGE ... INSERT DEFAULT VALUES is not supported");
+                    expectKeyword("VALUES");
+                    expectPunct("(");
+                    do
+                        (void)expr();
+                    while (acceptPunct(","));
+                    expectPunct(")");
+                } else {
+                    fail();
+                }
+                whens.push_back(w);
+            }
+            if (whens.empty())
+                fail();
+            if (cur().isKeyword("RETURNING"))
+                throw Error(ErrorCode::Unsupported, "MERGE ... RETURNING is not supported");
+            if (kMssql && cur().isKeyword("OUTPUT"))
+                throw Error(ErrorCode::Unsupported, "OUTPUT in MERGE is not supported");
+        }
+        const std::size_t endAt = at_;
+        const std::uint32_t end = prevEnd();
+        const auto read = [&](std::size_t mark, auto&& fn) {
+            at_ = mark;
+            auto r = fn();
+            at_ = endAt;
+            return r;
+        };
+        const std::string tref = talias.empty() ? ttable : talias;
+        const std::string work = "sql_merge_" + std::to_string(++plSeq_);
+        const auto col = [&](const std::string& table, const char* nm) {
+            ExprPtr c = makeExpr(ExprKind::Column);
+            c->table = table;
+            c->name = nm;
+            c->begin = c->end = begin;
+            return c;
+        };
+        const auto both = [&](ExprPtr a, ExprPtr b) {
+            return !a ? std::move(b) : !b ? std::move(a) : binary(BinaryOp::And, std::move(a), std::move(b));
+        };
+        const auto isNull = [&](ExprPtr x, bool negated) {
+            ExprPtr e = makeExpr(ExprKind::Is);
+            e->lhs = std::move(x);
+            e->rhs = literal(Value(), begin);
+            e->negated = negated;
+            e->begin = begin;
+            e->end = end;
+            settle(*e);
+            return e;
+        };
+        const auto source = [&] { return read(sourceAt, [&] { return fromItem(); }); };
+        const auto on = [&] { return read(onAt, [&] { return expr(); }); };
+        const auto target = [&] {
+            FromItem f;
+            f.schema = tschema;
+            f.name = ttable;
+            f.alias = talias;
+            return f;
+        };
+        const auto workItem = [&](const std::string& alias) {
+            FromItem f;
+            f.schema = "temp";
+            f.name = work;
+            f.alias = alias;
+            return f;
+        };
+        const auto number = [&](std::size_t k) { return literal(Value(std::int64_t(k)), begin); };
+        // CASE WHEN <test of clause k> THEN k ... ELSE -1 END over the clauses of the kinds wanted.
+        const auto pick = [&](bool bySource) {
+            ExprPtr e = makeExpr(ExprKind::Case);
+            for (std::size_t k = 0; k < whens.size(); ++k) {
+                if ((whens[k].kind == 2) != bySource)
+                    continue;
+                ExprPtr test = bySource ? nullptr : isNull(col(tref, "rowid"), whens[k].kind == 0);
+                ExprPtr cond = whens[k].condAt ? read(whens[k].condAt, [&] { return expr(); }) : nullptr;
+                test = both(std::move(test), std::move(cond));
+                e->list.push_back(test ? std::move(test) : literal(Value(std::int64_t(1)), begin));
+                e->list.push_back(number(k));
+            }
+            e->rhs = literal(Value(std::int64_t(-1)), begin);
+            e->begin = begin;
+            e->end = end;
+            settle(*e);
+            return e;
+        };
+        const auto emit = [&](auto&& build) {
+            StatementNode node;
+            node.arena = std::make_unique<Arena>(tArenaBlock);
+            node.begin = begin;
+            {
+                const ArenaScope scope(node.arena.get());
+                node.body = build();
+            }
+            node.end = end;
+            node.writes = true;
+            out.push_back(std::move(node));
+        };
+        const auto dropWork = [&] {
+            emit([&] {
+                DropStmt d;
+                d.kind = DropStmt::Kind::Table;
+                d.ifExists = true;
+                d.schema = "temp";
+                d.name = work;
+                return d;
+            });
+        };
+        const auto rowsOf = [&](std::size_t k) {
+            // merge_k_ = k: the rows clause k takes.
+            return binary(BinaryOp::Eq, col(sref, "merge_k_"), number(k));
+        };
+
+        const std::size_t tryBegin = emitStep(out, ScriptStep::Kind::TryBegin);
+        const std::string savepoint = "sql_merge_sp_" + std::to_string(plSeq_);
+        plSavepointStep(out, ScriptStep::Kind::BlockBegin, savepoint);
+        dropWork();
+        bool hasTarget = false, hasSource = false;
+        for (const When& w : whens) {
+            hasSource = hasSource || w.kind == 2;
+            hasTarget = hasTarget || w.kind != 2;
+        }
+        emit([&] {
+            CreateTableStmt c;
+            c.temp = true;
+            c.schema = "temp";
+            c.name = work;
+            c.asSelect = std::make_unique<SelectStmt>();
+            SelectCore core;
+            ResultColumn k = column(hasTarget ? pick(false) : literal(Value(std::int64_t(-1)), begin));
+            k.alias = "merge_k_";
+            core.columns.push_back(std::move(k));
+            ResultColumn rid = column(col(tref, "rowid"));
+            rid.alias = "merge_rid_";
+            core.columns.push_back(std::move(rid));
+            ResultColumn star;
+            star.star = true;
+            star.starTable = sref;
+            core.columns.push_back(std::move(star));
+            core.from.push_back(source());
+            FromItem t = target();
+            t.join = JoinType::Left;
+            t.on = on();
+            core.from.push_back(std::move(t));
+            c.asSelect->cores.push_back(std::move(core));
+            return c;
+        });
+        if (hasSource) {
+            // The rows of the target that no row of the source matches.
+            emit([&] {
+                InsertStmt s;
+                s.schema = "temp";
+                s.table = work;
+                s.columns = {"merge_k_", "merge_rid_"};
+                s.select = std::make_unique<SelectStmt>();
+                SelectCore core;
+                core.columns.push_back(column(pick(true)));
+                core.columns.push_back(column(col(tref, "rowid")));
+                core.from.push_back(target());
+                ExprPtr e = makeExpr(ExprKind::Exists);
+                e->begin = begin;
+                e->end = end;
+                e->select = std::make_unique<SelectStmt>();
+                SelectCore inner;
+                inner.columns.push_back(column(literal(Value(std::int64_t(1)), begin)));
+                inner.from.push_back(source());
+                inner.where = on();
+                e->select->cores.push_back(std::move(inner));
+                ExprPtr no = makeExpr(ExprKind::Unary);
+                no->op = std::uint8_t(UnaryOp::Not);
+                no->begin = begin;
+                no->end = end;
+                no->lhs = std::move(e);
+                settle(*no);
+                core.where = std::move(no);
+                s.select->cores.push_back(std::move(core));
+                return s;
+            });
+        }
+        // A row of the target that two rows of the source would change is an error.
+        std::string changing;
+        for (std::size_t k = 0; k < whens.size(); ++k)
+            if (whens[k].kind == 0 && whens[k].action <= 1)
+                changing += (changing.empty() ? "" : ", ") + std::to_string(k);
+        if (!changing.empty()) {
+            const std::size_t i = emitStep(out, ScriptStep::Kind::Hidden);
+            out[i].step->text = "SELECT sql_merge_twice() FROM temp." + std::string(kMssql ? "[" : "\"") + work +
+                                (kMssql ? "]" : "\"") + " WHERE merge_k_ IN (" + changing +
+                                ") GROUP BY merge_rid_ HAVING count(*) > 1";
+        }
+        for (std::size_t k = 0; k < whens.size(); ++k) {
+            const When& w = whens[k];
+            if (w.action == 0) {
+                emit([&] {
+                    UpdateStmt s;
+                    s.schema = tschema;
+                    s.table = ttable;
+                    s.alias = talias;
+                    s.set = read(w.actionAt, [&] {
+                        at_ += 2;
+                        return setList();
+                    });
+                    s.from.push_back(workItem(sref));
+                    s.where = both(binary(BinaryOp::Eq, col(tref, "rowid"), col(sref, "merge_rid_")), rowsOf(k));
+                    return s;
+                });
+            } else if (w.action == 1) {
+                emit([&] {
+                    DeleteStmt s;
+                    s.schema = tschema;
+                    s.table = ttable;
+                    s.alias = talias;
+                    ExprPtr in = makeExpr(ExprKind::InSelect);
+                    in->lhs = col(tref, "rowid");
+                    in->begin = begin;
+                    in->end = end;
+                    in->select = std::make_unique<SelectStmt>();
+                    SelectCore core;
+                    core.columns.push_back(column(col(sref, "merge_rid_")));
+                    core.from.push_back(workItem(sref));
+                    core.where = rowsOf(k);
+                    in->select->cores.push_back(std::move(core));
+                    settle(*in);
+                    s.where = std::move(in);
+                    return s;
+                });
+            } else if (w.action == 2) {
+                emit([&] {
+                    InsertStmt s;
+                    s.schema = tschema;
+                    s.table = ttable;
+                    s.select = std::make_unique<SelectStmt>();
+                    SelectCore core;
+                    read(w.actionAt, [&] {
+                        ++at_;
+                        if (acceptPunct("(")) {
+                            do
+                                s.columns.push_back(name());
+                            while (acceptPunct(","));
+                            expectPunct(")");
+                        }
+                        expectKeyword("VALUES");
+                        expectPunct("(");
+                        do
+                            core.columns.push_back(column(expr()));
+                        while (acceptPunct(","));
+                        return 0;
+                    });
+                    core.from.push_back(workItem(sref));
+                    core.where = rowsOf(k);
+                    s.select->cores.push_back(std::move(core));
+                    return s;
+                });
+            }
+        }
+        // The count of the MERGE: the rows that its clauses changed.
+        std::string acting;
+        for (std::size_t k = 0; k < whens.size(); ++k)
+            if (whens[k].action <= 2)
+                acting += (acting.empty() ? "" : ", ") + std::to_string(k);
+        const std::size_t counted = emitStep(out, ScriptStep::Kind::Changes);
+        out[counted].step->text = "SELECT count(*) FROM temp." + std::string(kMssql ? "[" : "\"") + work +
+                                  (kMssql ? "]" : "\"") + " WHERE merge_k_ IN (" + (acting.empty() ? "-2" : acting) + ")";
+        dropTempStep(out, work);
+        plSavepointStep(out, ScriptStep::Kind::BlockEnd, savepoint);
+        const std::size_t tryEnd = emitStep(out, ScriptStep::Kind::TryEnd);
+        out[tryBegin].step->target = out.size();
+        out[tryBegin].step->end = tryEnd;
+        plSavepointStep(out, ScriptStep::Kind::BlockUndo, savepoint);
+        emitStep(out, ScriptStep::Kind::Throw);
+        emitStep(out, ScriptStep::Kind::CatchEnd);
+        out[tryEnd].step->target = out.size();
+    }
+
+    /// CREATE, ALTER and DROP of an enum type or a domain: a step that runs the text pg_type_ddl(action, name, if
+    /// exists, the rest of the statement) gives back, which checks the rows of the tables a new rule is for.
+    void pgTypeStep(std::vector<StatementNode>& out, const char* action, const std::string& name, bool ifFlag)
+    {
+        const std::uint32_t from = cur().offset;
+        int depth = 0;
+        while (cur().kind != Tok::End && (depth > 0 || !cur().isPunct(";"))) {
+            depth += cur().isPunct("(") ? 1 : cur().isPunct(")") ? -1 : 0;
+            ++at_;
+        }
+        const std::uint32_t to = at_ > 0 && toks_[at_ - 1].offset >= from ? prevEnd() : from;
+        const std::size_t i = emitStep(out, ScriptStep::Kind::ExecSql, [&](ScriptStep& st, std::vector<ResultColumn>& c) {
+            c.push_back(column(pgCallOf("pg_type_ddl", from, pgText(action, from), pgText(name, from),
+                                        pgInt(ifFlag ? 1 : 0, from),
+                                        pgText(std::string(text_.substr(from, to - from)), from))));
+            st.names.emplace_back();
+            st.slots.push_back(ScriptStep::kNoSlot);
+        });
         out[i].writes = true;
     }
 
@@ -1650,6 +2224,19 @@
     {
         const std::uint32_t begin = cur().offset;
         ++at_;
+        if (cur().isKeyword("TYPE") || cur().isKeyword("DOMAIN")) {
+            const bool domain = cur().isKeyword("DOMAIN");
+            ++at_;
+            const bool ifExists = acceptIfExists();
+            std::string names;
+            do {
+                std::string schema, name;
+                qualifiedName(schema, name);
+                names += names.empty() ? name : "\n" + name;
+            } while (acceptPunct(","));
+            pgTypeStep(out, domain ? "drop domain" : "drop type", names, ifExists);
+            return;
+        }
         if (acceptKeyword("SEQUENCE")) {
             // One step for the list: PostgreSQL drops none when one is missing.
             const bool ifExists = acceptIfExists();
@@ -1776,6 +2363,20 @@
             qualifiedName(schema, name);
             pgSequenceStep(out, "alter", name, ifExists);
             return;
+        }
+        if (peek().isKeyword("TYPE") || peek().isKeyword("DOMAIN")) {
+            std::size_t k = 2;
+            while (peek(k).kind != Tok::End && !peek(k).isPunct(";") && !peek(k).isKeyword("OWNER") &&
+                   !peek(k).isKeyword("SCHEMA"))
+                ++k;
+            if (!peek(k).isKeyword("OWNER") && !peek(k).isKeyword("SCHEMA")) {
+                const bool domain = peek().isKeyword("DOMAIN");
+                at_ += 2;
+                std::string schema, name;
+                qualifiedName(schema, name);
+                pgTypeStep(out, domain ? "alter domain" : "alter type", name, false);
+                return;
+            }
         }
         if (!peek().isKeyword("TABLE")) {
             std::size_t k = 1;
@@ -3436,6 +4037,13 @@
     bool plIntoSet_ = false;
     bool plIntoStrict_ = false;
     std::size_t plSeq_ = 0;
+    /// The data-modifying statements of the WITH being read, when pgDmlWith reads one.
+    struct PgDmlCte
+    {
+        std::size_t bodyAt = 0;
+        std::string table;
+    };
+    std::vector<PgDmlCte>* pgDmlCtes_ = nullptr;
     /// The name PostgreSQL gives a result column, for the nodes whose kind does not tell it (a renamed function).
     std::unordered_map<const Expr*, std::string> pgNames_;
     int pgGroupingPass_ = -1;                 ///< the grouping set the core being read is for, or -1

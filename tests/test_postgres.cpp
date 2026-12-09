@@ -752,6 +752,167 @@ TEST(regexpGroupingSetsAndOrderedSets)
              "1 day 03:00:00|1 mon 5 days|1,234.50");
 }
 
+TEST(enumTypes)
+{
+    tst::Scratch scratch("pg-enum");
+    {
+        Database db = scratch.open();
+        db.exec("CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')");
+        db.exec("CREATE TABLE p (n TEXT, m mood)");
+        db.exec("INSERT INTO p VALUES ('a', 'happy'), ('b', 'sad'), ('c', 'ok'), ('d', NULL)");
+        CHECK_EQ(errorOf(db, "INSERT INTO p VALUES ('e', 'meh')"), "invalid input value for enum mood: \"meh\"");
+        CHECK_EQ(errorOf(db, "CREATE TYPE mood AS ENUM ('x')"), "type \"mood\" already exists");
+    }
+    Database db = scratch.open();  // the type outlives the connection
+    CHECK_EQ(flatten(db.exec("SELECT n FROM p ORDER BY m")), "b;c;a;d");
+    CHECK_EQ(flatten(db.exec("SELECT n FROM p ORDER BY m DESC NULLS LAST")), "a;c;b;d");
+    CHECK_EQ(flatten(db.exec("SELECT n FROM p WHERE m > 'sad' ORDER BY n")), "a;c");
+    CHECK_EQ(flatten(db.exec("SELECT min(m), max(m) FROM p")), "sad|happy");
+    CHECK_EQ(flatten(db.exec("SELECT enum_first(NULL::mood), enum_last(NULL::mood), enum_range(NULL::mood), "
+                             "enum_range('ok'::mood, NULL)")),
+             "sad|happy|[\"sad\",\"ok\",\"happy\"]|[\"ok\",\"happy\"]");
+    CHECK_EQ(flatten(db.exec("SELECT 'ok'::mood")), "ok");
+    CHECK_EQ(errorOf(db, "SELECT 'nope'::mood"), "invalid input value for enum mood: \"nope\"");
+    db.exec("ALTER TYPE mood ADD VALUE 'ecstatic' AFTER 'happy'");
+    db.exec("ALTER TYPE mood ADD VALUE 'awful' BEFORE 'sad'");
+    db.exec("ALTER TYPE mood ADD VALUE IF NOT EXISTS 'ok'");
+    CHECK_EQ(flatten(db.exec("SELECT enum_range(NULL::mood)")), "[\"awful\",\"sad\",\"ok\",\"happy\",\"ecstatic\"]");
+    db.exec("INSERT INTO p VALUES ('f', 'awful')");
+    CHECK_EQ(flatten(db.exec("SELECT n FROM p ORDER BY m LIMIT 2")), "f;b");
+    CHECK_EQ(errorOf(db, "DROP TYPE mood"), "cannot drop type mood because other objects depend on it");
+    db.exec("DROP TABLE p");
+    db.exec("DROP TYPE mood");
+    db.exec("DROP TYPE IF EXISTS mood");
+    CHECK_EQ(errorOf(db, "DROP TYPE mood"), "type \"mood\" does not exist");
+    CHECK_EQ(errorOf(db, "CREATE TYPE pt AS (x int, y int)"),
+             "composite types are not supported; CREATE TYPE ... AS ENUM is");
+}
+
+TEST(domains)
+{
+    tst::Scratch scratch("pg-domain");
+    Database db = scratch.open();
+    db.exec("CREATE DOMAIN posint AS integer NOT NULL DEFAULT 1 CHECK (VALUE > 0)");
+    db.exec("CREATE DOMAIN email TEXT CONSTRAINT email_at CHECK (VALUE LIKE '%@%')");
+    db.exec("CREATE TABLE u (id INT, n posint, e email)");
+    db.exec("INSERT INTO u (id) VALUES (1)");
+    db.exec("INSERT INTO u VALUES (2, '7', 'a@b')");
+    CHECK_EQ(flatten(db.exec("SELECT id, n, n + 1, e FROM u ORDER BY id")), "1|1|2|NULL;2|7|8|a@b");
+    CHECK_EQ(errorOf(db, "INSERT INTO u VALUES (3, -1, NULL)"), "value for domain posint violates check constraint \"posint_check\"");
+    CHECK_EQ(errorOf(db, "INSERT INTO u VALUES (3, NULL, NULL)"), "domain posint does not allow null values");
+    CHECK_EQ(errorOf(db, "INSERT INTO u VALUES (3, 5, 'nope')"), "value for domain email violates check constraint \"email_at\"");
+    CHECK_EQ(errorOf(db, "UPDATE u SET n = 0"), "value for domain posint violates check constraint \"posint_check\"");
+    CHECK_EQ(errorOf(db, "INSERT INTO u VALUES (3, 'x', NULL)"), "invalid input syntax for type integer: \"x\"");
+    CHECK_EQ(flatten(db.exec("SELECT '12'::posint + 1")), "13");
+    CHECK_EQ(errorOf(db, "ALTER DOMAIN email SET NOT NULL"), "column \"e\" of table \"u\" contains null values");
+    CHECK_EQ(errorOf(db, "ALTER DOMAIN email ADD CONSTRAINT short CHECK (length(VALUE) < 3)"),
+             "column \"e\" of table \"u\" contains values that violate the new constraint");
+    db.exec("ALTER DOMAIN email ADD CONSTRAINT short CHECK (length(VALUE) < 10)");
+    CHECK_EQ(errorOf(db, "INSERT INTO u VALUES (4, 5, 'abcdefg@hij')"), "value for domain email violates check constraint \"short\"");
+    db.exec("ALTER DOMAIN email DROP CONSTRAINT short");
+    db.exec("INSERT INTO u VALUES (4, 5, 'abcdefg@hij')");
+    db.exec("ALTER DOMAIN posint SET DEFAULT 42");
+    db.exec("INSERT INTO u (id) VALUES (5)");
+    CHECK_EQ(flatten(db.exec("SELECT n FROM u WHERE id = 5")), "42");
+    db.exec("ALTER TABLE u ADD COLUMN m posint");
+    CHECK_EQ(errorOf(db, "UPDATE u SET m = -3"), "value for domain posint violates check constraint \"posint_check\"");
+    CHECK_EQ(errorOf(db, "DROP DOMAIN posint"), "cannot drop type posint because other objects depend on it");
+    db.exec("CREATE TYPE color AS ENUM ('red')");
+    CHECK_EQ(errorOf(db, "DROP DOMAIN color"), "\"color\" is not a domain");
+}
+
+TEST(merge)
+{
+    tst::Scratch scratch("pg-merge");
+    Database db = scratch.open();
+    db.exec("CREATE TABLE stock (item TEXT PRIMARY KEY, qty INT)");
+    db.exec("INSERT INTO stock VALUES ('a', 10), ('b', 5), ('c', 1)");
+    db.exec("CREATE TABLE delta (item TEXT, n INT)");
+    db.exec("INSERT INTO delta VALUES ('a', -10), ('b', 3), ('d', 7), ('c', -1)");
+    // The clause a row takes is decided before any change: an update does not move a row to a later clause.
+    db.exec("MERGE INTO stock s USING delta d ON s.item = d.item "
+            "WHEN MATCHED AND s.qty + d.n <= 0 THEN DELETE "
+            "WHEN MATCHED THEN UPDATE SET qty = s.qty + d.n "
+            "WHEN NOT MATCHED THEN INSERT VALUES (d.item, d.n)");
+    CHECK_EQ(flatten(db.exec("SELECT * FROM stock ORDER BY item")), "b|8;d|7");
+    db.exec("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)");
+    db.exec("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')");
+    db.exec("MERGE INTO t USING (VALUES (1, 'x'), (4, 'y')) AS s(id, v) ON t.id = s.id "
+            "WHEN MATCHED THEN UPDATE SET v = s.v "
+            "WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v) "
+            "WHEN NOT MATCHED BY SOURCE AND t.id = 3 THEN DELETE "
+            "WHEN NOT MATCHED BY SOURCE THEN UPDATE SET v = upper(t.v)");
+    CHECK_EQ(flatten(db.exec("SELECT * FROM t ORDER BY id")), "1|x;2|B;4|y");
+    CHECK_EQ(errorOf(db, "MERGE INTO t USING (VALUES (1), (1)) AS s(id) ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = 'z'"),
+             "MERGE command cannot affect row a second time");
+    // A MERGE is one change: an error undoes the whole of it.
+    CHECK_EQ(errorOf(db, "MERGE INTO t USING (VALUES (1, 'q'), (5, 'r')) AS s(id, v) ON t.id = s.id "
+                         "WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT VALUES (2, s.v)"),
+             "duplicate key value violates unique constraint \"t_pkey\"");
+    CHECK_EQ(flatten(db.exec("SELECT * FROM t ORDER BY id")), "1|x;2|B;4|y");
+    db.exec("MERGE INTO t USING (SELECT $1::int AS id, $2 AS v) AS s ON t.id = s.id "
+            "WHEN MATCHED THEN DO NOTHING WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v)",
+            {Value(std::int64_t(7)), Value("p")});
+    CHECK_EQ(flatten(db.exec("SELECT v FROM t WHERE id = 7")), "p");
+    CHECK_EQ(errorOf(db, "MERGE INTO t USING t AS s ON t.id = s.id WHEN MATCHED THEN INSERT VALUES (1, 'x')"),
+             "near \"INSERT\": syntax error");
+}
+
+TEST(dataModifyingWith)
+{
+    tst::Scratch scratch("pg-with-dml");
+    Database db = scratch.open();
+    db.exec("CREATE TABLE t (id SERIAL PRIMARY KEY, v TEXT)");
+    db.exec("INSERT INTO t (v) VALUES ('a'), ('b'), ('c')");
+    CHECK_EQ(flatten(db.exec("WITH d AS (DELETE FROM t WHERE id = 2 RETURNING *) SELECT * FROM d")), "2|b");
+    CHECK_EQ(flatten(db.exec("WITH n AS (INSERT INTO t (v) VALUES ('x'), ('y') RETURNING id, upper(v) AS u) "
+                             "SELECT u, id FROM n ORDER BY id")),
+             "X|4;Y|5");
+    db.exec("CREATE TABLE arch (id INT, v TEXT)");
+    const Result moved = db.exec("WITH m AS (DELETE FROM t WHERE id > 3 RETURNING id, v) INSERT INTO arch SELECT * FROM m");
+    CHECK_EQ(moved.changes(), std::uint64_t(2));
+    CHECK_EQ(flatten(db.exec("SELECT * FROM arch ORDER BY id")), "4|x;5|y");
+    CHECK_EQ(flatten(db.exec("WITH u AS (UPDATE t SET v = v || '!' RETURNING id), c AS (SELECT count(*) AS n FROM u) "
+                             "SELECT n FROM c")),
+             "2");
+    CHECK_EQ(flatten(db.exec("WITH d (k) AS (DELETE FROM t WHERE id = $1 RETURNING id) SELECT k FROM d",
+                             {Value(std::int64_t(1))})),
+             "1");
+    // One change or none: the DELETE comes back when the statement fails.
+    CHECK_EQ(errorOf(db, "WITH d AS (DELETE FROM t RETURNING id) INSERT INTO t (id, v) SELECT 3, 'dup' UNION ALL SELECT 3, 'dup'"),
+             "duplicate key value violates unique constraint \"t_pkey\"");
+    CHECK_EQ(flatten(db.exec("SELECT id, v FROM t")), "3|c!");
+}
+
+TEST(catalogViews)
+{
+    tst::Scratch scratch("pg-catalog");
+    Database db = scratch.open();
+    db.exec("CREATE TYPE mood AS ENUM ('a', 'b')");
+    db.exec("CREATE DOMAIN pint AS int NOT NULL");
+    db.exec("CREATE TABLE t (id serial PRIMARY KEY, v varchar(10), n numeric(8,2), m mood, p pint, x int[])");
+    db.exec("CREATE INDEX t_v ON t (v)");
+    db.exec("CREATE VIEW tv AS SELECT id FROM t");
+    db.exec("CREATE SEQUENCE s START 5");
+    CHECK_EQ(flatten(db.exec("SELECT column_name, data_type, is_nullable, character_maximum_length, numeric_precision, "
+                             "numeric_scale, udt_name, domain_name FROM information_schema.columns "
+                             "WHERE table_name = 't' ORDER BY ordinal_position")),
+             "id|integer|NO|NULL|32|0|int4|NULL;v|character varying|YES|10|NULL|NULL|varchar|NULL;"
+             "n|numeric|YES|NULL|8|2|numeric|NULL;m|USER-DEFINED|YES|NULL|NULL|NULL|mood|NULL;"
+             "p|integer|NO|NULL|32|0|int4|pint;x|ARRAY|YES|NULL|NULL|NULL|_int4|NULL");
+    CHECK_EQ(flatten(db.exec("SELECT table_schema, table_name, table_type FROM information_schema.tables ORDER BY 2")),
+             "public|t|BASE TABLE;public|tv|VIEW");
+    CHECK_EQ(flatten(db.exec("SELECT schemaname, tablename FROM pg_tables")), "public|t");
+    CHECK_EQ(flatten(db.exec("SELECT indexname, indexdef FROM pg_catalog.pg_indexes")), "t_v|CREATE INDEX t_v ON t (v)");
+    CHECK_EQ(flatten(db.exec("SELECT viewname FROM pg_views")), "tv");
+    CHECK_EQ(flatten(db.exec("SELECT sequencename, start_value FROM pg_sequences")), "s|5");
+    CHECK_EQ(flatten(db.exec("SELECT t.typname, e.enumlabel FROM pg_type t JOIN pg_enum e ON e.enumtypid = t.oid "
+                             "ORDER BY e.enumsortorder")),
+             "mood|a;mood|b");
+    CHECK_EQ(flatten(db.exec("SELECT 'abc' SIMILAR TO 'a%'")), "1");
+    CHECK_EQ(db.exec("SELECT 'abc' SIMILAR TO 'a%'").columns()[0], std::string("?column?"));
+}
+
 int main()
 {
     return tst::runAll("postgres");

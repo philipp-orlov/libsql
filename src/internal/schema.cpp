@@ -104,6 +104,32 @@ const Sequence* Schema::findSequence(std::string_view name) const noexcept
     return findByName(sequences, name);
 }
 
+/// A domain's CHECK text with VALUE read as `column`.
+std::string pgDomainCheckOn(const std::string& sql, std::string_view column)
+{
+    std::string out;
+    std::uint32_t from = 0;
+    for (const Token& tk : tokenize(sql)) {
+        if (tk.kind == Tok::End)
+            break;
+        if (!tk.isKeyword("VALUE"))
+            continue;
+        out.append(sql, from, tk.offset - from);
+        out += '"';
+        for (const char ch : column)
+            out += ch == '"' ? std::string("\"\"") : std::string(1, ch);
+        out += '"';
+        from = tk.offset + tk.length;
+    }
+    out.append(sql, from, std::string::npos);
+    return out;
+}
+
+const UserType* Schema::findType(std::string_view name) const noexcept
+{
+    return findByName(types, name);
+}
+
 std::vector<const Trigger*> Schema::triggersOn(std::string_view table) const
 {
     std::vector<const Trigger*> out;
@@ -146,6 +172,8 @@ std::shared_ptr<Schema> Schema::clone() const
         s->routines.push_back(std::make_unique<Routine>(*r));
     for (const auto& q : sequences)
         s->sequences.push_back(std::make_unique<Sequence>(*q));
+    for (const auto& t : types)
+        s->types.push_back(std::make_unique<UserType>(*t));
     s->settle();
     return s;
 }
@@ -171,6 +199,21 @@ void Schema::settle()
             if (equalsNoCase(t->name, indexes[i]->table)) {
                 t->indexes.push_back(indexes[i].get());
                 break;
+            }
+        }
+    }
+    // A column whose type names an enum or a domain: it converts to that, and a domain's rules apply to it.
+    if constexpr (!kPostgresql)
+        return;
+    for (auto& t : tables) {
+        for (Column& c : t->columns) {
+            if (c.userType || c.pgStore.kind == PgStoreType::None) {
+                const UserType* ut = types.empty() || c.declType.empty() ? nullptr : findType(c.declType);
+                c.userType = ut;
+                if (ut)
+                    c.pgStore = ut->isEnum ? PgStoreType{PgStoreType::Enum} : ut->base;
+                else
+                    c.pgStore = PgStoreType{};
             }
         }
     }

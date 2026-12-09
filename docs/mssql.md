@@ -308,7 +308,7 @@ the four kinds of encryption) and python-tds 1.17 were run against the server by
 | Concurrent writers | One transaction writes at a time; readers never wait. A batch that can write, or that calls a procedure that can write, waits for the writer slot at its first statement. A transaction that only read takes the newest data when it starts to write, as in READ COMMITTED: its later statements see what other transactions committed in between. SQL Server locks rows and tables; libsql locks the database for writes. `SET TRANSACTION ISOLATION LEVEL` has no effect. |
 | Table variables | In a batch or a procedure, a table variable is a temporary table: `ROLLBACK` undoes its changes, and a procedure that calls itself cannot declare one. In a function, see the section on functions. |
 | Cursors | Static: the cursor reads all rows at `OPEN`. A cursor belongs to its batch or routine. `WHERE CURRENT OF` is not read. |
-| `MERGE` | Runs as separate statements: the `BY SOURCE` clauses, then the `MATCHED` clauses, then the `INSERT`. Two rows of the source that match one row of the target give no error. `OUTPUT` and `$action` are not read. `@@ROWCOUNT` is the count of the last of these statements. |
+| `MERGE` | A temporary table first holds the clause that each row of the source joined to the target (and each row of the target that no row of the source matches) takes, decided from the rows before any change, as in SQL Server; then a statement for each clause does its action. The whole is one change or none. Two rows of the source that would change one row of the target are an error, as in SQL Server. `OUTPUT` and `$action` are not read. `@@ROWCOUNT` is the count of rows the clauses changed. |
 | `UPDATE`/`DELETE ... FROM` | An outer join to the target is not read. |
 | `APPLY` | Takes a function, not a subquery. |
 | Unknown function | The error shows when the statement runs, not when it is prepared. |
@@ -335,7 +335,7 @@ In the order of the plan:
 
 - **Parser.** One parser reads the two dialects. A constant of the build selects the Transact-SQL forms, so the
   SQLite build has no cost from them. Most Transact-SQL forms become the tree that the SQLite form makes: `TOP` is
-  a limit, `ISNULL` is `ifnull`, `OUTPUT` is `RETURNING`, `CONVERT` is a cast, `MERGE` is two to four statements.
+  a limit, `ISNULL` is `ifnull`, `OUTPUT` is `RETURNING`, `CONVERT` is a cast, `MERGE` is a statement for each clause after a temporary table of the clause each row takes.
 - **Batch.** The parser turns the control statements into a flat list of steps with jumps. A step that needs a value
   is a hidden `SELECT` of that value. A variable is a parameter slot of the batch, so each statement reads variables
   as it reads bound parameters, and the planner and the executor did not change.

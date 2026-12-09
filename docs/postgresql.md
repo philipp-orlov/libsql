@@ -46,6 +46,8 @@ PostgreSQL, and what is left.
 | `percentile_cont(f)`, `percentile_disc(f)`, `mode()` `WITHIN GROUP (ORDER BY x)` | |
 | `x BETWEEN SYMMETRIC a AND b`, `(a, b) IN ((1, 2), (3, 4))`, `CURRENT_TIMESTAMP(0)` | |
 | `INSERT ... ON CONFLICT ... DO UPDATE / DO NOTHING`, `RETURNING` | `excluded` is the row that was not inserted. |
+| `MERGE INTO t [AS a] USING source [AS s] ON ... WHEN MATCHED [AND ...] THEN UPDATE SET ... \| DELETE \| DO NOTHING`, `WHEN NOT MATCHED [BY TARGET] ... THEN INSERT [(...)] VALUES (...) \| DO NOTHING`, `WHEN NOT MATCHED BY SOURCE ... THEN UPDATE \| DELETE \| DO NOTHING` | The clause each row takes is decided from the rows as they are before any change, as in PostgreSQL; a row of the target that two rows of the source would change is an error (`MERGE command cannot affect row a second time`). The MERGE is one change or none. The source is a table, a sub-query or `VALUES`. The count of the statement is the rows that the clauses changed. `RETURNING`, `INSERT DEFAULT VALUES` and `OVERRIDING` are not read. |
+| `WITH d AS (DELETE \| UPDATE \| INSERT ... RETURNING ...) SELECT ... FROM d` | Each data-modifying statement of the `WITH` runs first, in order, and the query reads its `RETURNING` rows. The whole is one change or none. Unlike PostgreSQL, the query and later statements see what the earlier ones changed. |
 | `DELETE ... USING` | |
 | `SELECT ... INTO [TEMP] table` | Makes the table. In PL/pgSQL it sets variables. |
 | `TABLE t`, `SHOW name`, `EXPLAIN` | `EXPLAIN` gives the plan of libsql. |
@@ -139,6 +141,20 @@ character varying(3)`. A `STRICT` table keeps SQLite's rules.
   `pg_get_serial_sequence` work as in PostgreSQL, also in a `DEFAULT nextval('s')`. A sequence `OWNED BY` a column
   goes with its table. A `SERIAL` or `IDENTITY` column has the sequence `t_c_seq`, whose next value is the table's
   next key.
+- `CREATE TYPE name AS ENUM ('a', 'b', ...)`. A column of the type takes only its labels (`invalid input value for
+  enum mood: "x"`), and `'a'::mood` checks one. Enum values order and compare (`<`, `>`, `ORDER BY`, `min`,
+  `max`) by the order of their labels, as in PostgreSQL; `=` compares the text. `enum_first(NULL::mood)`,
+  `enum_last` and `enum_range(NULL::mood)` or `enum_range(a, b)` give the labels. `ALTER TYPE mood ADD VALUE
+  [IF NOT EXISTS] 'x' [BEFORE | AFTER 'y']` and `RENAME TO` (for a type no column uses) change it.
+  `DROP TYPE [IF EXISTS] a, b` refuses a type that a column uses (`cannot drop type mood because other objects
+  depend on it`).
+- `CREATE DOMAIN name [AS] type [DEFAULT expression] [[CONSTRAINT c] NOT NULL | NULL | CHECK (VALUE ...)]...`. A
+  column of the domain converts to its type, takes its default when it has none of its own, and keeps its rules:
+  `domain d does not allow null values`, `value for domain d violates check constraint "d_check"` (a CHECK with
+  no name is `d_check`, then `d_check1`). `x::d` converts and checks NOT NULL. `ALTER DOMAIN d SET DEFAULT | DROP
+  DEFAULT | SET NOT NULL | DROP NOT NULL | ADD [CONSTRAINT c] CHECK (...) [NOT VALID] | DROP CONSTRAINT [IF
+  EXISTS] c`; `SET NOT NULL` and `ADD CHECK` check the rows there first (`column "c" of table "t" contains null
+  values`, `... contains values that violate the new constraint`). `DROP DOMAIN` refuses a domain a column uses.
 - `CREATE OR REPLACE VIEW`, `DROP TABLE | VIEW | INDEX | FUNCTION | PROCEDURE [IF EXISTS] a, b [CASCADE]`.
 - `TRUNCATE a, b [RESTART IDENTITY | CONTINUE IDENTITY] [CASCADE]`.
 - Read, with no effect: `CREATE EXTENSION`, `CREATE SCHEMA`, `CREATE ROLE`, `COMMENT ON`, `GRANT`, `REVOKE`,
@@ -197,6 +213,13 @@ CALL transfer(1, 2, 40);
 - The words `IMMUTABLE`, `STABLE`, `VOLATILE`, `STRICT`, `SECURITY DEFINER`, `PARALLEL SAFE`, `COST` and `ROWS`
   are read, with no effect.
 
+## Catalog views
+
+`information_schema.tables`, `columns` (with PostgreSQL's `data_type`, `udt_name`, `character_maximum_length`,
+`numeric_precision`, `numeric_scale`, `domain_name` and `is_identity`), `views`, `routines`, `schemata` and
+`sequences`, and `pg_tables`, `pg_views`, `pg_indexes`, `pg_sequences`, `pg_type` (the enum types and domains)
+and `pg_enum`, also as `pg_catalog.pg_tables`. They show the main database as the schema `public`.
+
 ## Differences from PostgreSQL
 
 - `numeric` is not exact: it is a number with SQLite's affinity, so `12.00` prints as `12`. Use integers of cents
@@ -217,16 +240,19 @@ CALL transfer(1, 2, 40);
 
 ## What is left
 
-- `CREATE TYPE` (enums and composite types), `ALTER TYPE`, domains, materialized views, `EXCLUDE` constraints,
+- Composite and range types, `ALTER TYPE ... RENAME VALUE`, a domain over another domain or an enum, the CHECK of
+  a domain in a cast (`x::d` checks only NOT NULL), `DROP TYPE ... CASCADE` of a type a column uses, a column
+  whose type is not known (it is taken as SQLite takes it, where PostgreSQL refuses it), materialized views, `EXCLUDE` constraints,
   `ADD CONSTRAINT ... USING INDEX`, dropping the primary key of a `SERIAL` column, `DISTINCT ON` in a compound
   `SELECT`, `ALTER COLUMN ... TYPE` of a generated column, `ADD`/`DROP IDENTITY`.
-- `MERGE`, `INSERT`, `UPDATE` and `DELETE` in a `WITH`, more than one set-returning function in a select list, a
+- `MERGE ... RETURNING`, more than one set-returning function in a select list, a
   set-returning function in a query that aggregates, `ROWS FROM (...)`, array slices (`a[1:2]`).
 - `INOUT`, `OUT` and `VARIADIC` parameters, overloaded functions, triggers written in PL/pgSQL, named arguments
   in a function call in a query, cursors with parameters, `MOVE`, `FOR r IN EXECUTE`.
 - `U&''` and `B''` literals, the operators `@` (absolute value), `|/` and `||/`.
 - `PREPARE` and `EXECUTE` as SQL statements (use `Statement`), `COPY`, `LISTEN` that delivers.
-- `information_schema` and `pg_catalog` views (use `sqlite_master`), and sequences in them.
+- The rest of `pg_catalog` (`pg_class`, `pg_attribute`, `pg_constraint`, ...) and of `information_schema`
+  (`table_constraints`, `key_column_usage`, ...): use `sqlite_master` and the views below.
 - The PostgreSQL wire protocol: a program uses the C++ interface, the C interface or the remote client.
 
 ## How it works

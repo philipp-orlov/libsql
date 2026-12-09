@@ -228,6 +228,8 @@ const Table* Planner::findTable(std::string_view schema, std::string_view name, 
         // The catalog views of SQL Server are no store (see planSchemaTable).
         if (i < 0 && kMssql && (equalsNoCase(schema, "sys") || equalsNoCase(schema, "information_schema")))
             return nullptr;
+        if (i < 0 && kPostgresql && equalsNoCase(schema, "information_schema"))
+            return nullptr;
         if (i < 0)
             throw Error(ErrorCode::NoSuchTable, "unknown database " + std::string(schema));
         store = std::size_t(i);
@@ -468,8 +470,35 @@ void Planner::resolve(ExprPtr& ep, Scope& scope, unsigned flags)
         resolve(x, scope, flags);
     computeExprMeta(e);
     if constexpr (kPostgresql) {
-        if (e.kind == ExprKind::Binary)
+        if (e.kind == ExprKind::Binary) {
             pgRetype(ep);
+        } else if (e.kind == ExprKind::Cast && !session_.stores.empty() && session_.stores[0].catalog) {
+            // x::an_enum or x::a_domain: the value is checked as the type's own.
+            if (const UserType* ut = session_.catalog(0).findType(e.name)) {
+                ExprPtr f = makeExpr(ExprKind::Function);
+                f->name = "pg_user_cast";
+                f->begin = e.begin;
+                f->end = e.end;
+                f->height = e.height;
+                ExprPtr name = makeExpr(ExprKind::Literal);
+                name->literal = Value(ut->name);
+                name->begin = e.begin;
+                name->end = e.begin;
+                f->list.push_back(std::move(e.lhs));
+                f->list.push_back(std::move(name));
+                f->fn = findFunction(session_.conn, "pg_user_cast", 2);
+                if (!f->fn)
+                    error("no such function: pg_user_cast");
+                computeExprMeta(*f);
+                if (ut->isEnum) {
+                    f->pgEnum = ut;
+                } else if (ut->base.kind != PgStoreType::None) {
+                    f->affinity = affinityOfTypeName(ut->baseType);
+                    f->hasAffinity = true;
+                }
+                ep = std::move(f);
+            }
+        }
     }
 }
 
@@ -496,10 +525,47 @@ bool pgJsonish(const Expr& e)
 
 }  // namespace
 
+ExprPtr Planner::pgEnumPos(ExprPtr x, const UserType& t)
+{
+    ExprPtr f = makeExpr(ExprKind::Function);
+    f->name = "pg_enum_pos";
+    f->begin = x->begin;
+    f->end = x->end;
+    f->height = x->height + 1;
+    std::string labels;
+    for (const std::string& l : t.labels) {
+        labels += l;
+        labels += '\n';
+    }
+    ExprPtr list = makeExpr(ExprKind::Literal);
+    list->literal = Value(std::move(labels));
+    ExprPtr name = makeExpr(ExprKind::Literal);
+    name->literal = Value(t.name);
+    list->begin = list->end = name->begin = name->end = x->begin;
+    f->list.push_back(std::move(x));
+    f->list.push_back(std::move(list));
+    f->list.push_back(std::move(name));
+    f->fn = findFunction(session_.conn, "pg_enum_pos", 3);
+    if (!f->fn)
+        error("no such function: pg_enum_pos");
+    computeExprMeta(*f);
+    return f;
+}
+
 void Planner::pgRetype(ExprPtr& ep)
 {
     Expr& e = *ep;
     const BinaryOp op = BinaryOp(e.op);
+    if (op == BinaryOp::Lt || op == BinaryOp::Le || op == BinaryOp::Gt || op == BinaryOp::Ge) {
+        // Enum values compare by the order of their labels.
+        const UserType* t = e.lhs->pgEnum ? e.lhs->pgEnum : e.rhs->pgEnum;
+        if (t) {
+            e.lhs = pgEnumPos(std::move(e.lhs), *t);
+            e.rhs = pgEnumPos(std::move(e.rhs), *t);
+            computeExprMeta(e);
+        }
+        return;
+    }
     const char* name = nullptr;
     if (op == BinaryOp::Concat && (pgJsonish(*e.lhs) || pgJsonish(*e.rhs)))
         name = "pg_jsonb_concat";
@@ -656,6 +722,8 @@ void Planner::resolveColumn(ExprPtr& ep, Scope& scope, unsigned flags)
                 if (found->table) {
                     const PgStoreType::Kind k = found->table->columns[std::size_t(foundCol)].pgStore.kind;
                     e.pgJson = k == PgStoreType::Json || k == PgStoreType::Jsonb ? 1 : k == PgStoreType::Array ? 2 : 0;
+                    if (k == PgStoreType::Enum)
+                        e.pgEnum = found->table->columns[std::size_t(foundCol)].userType;
                 }
             }
             if (found->kind == SourceNode::Kind::Table)
@@ -739,6 +807,20 @@ void Planner::resolveFunction(ExprPtr& ep, Scope& scope, unsigned flags)
             resolve(e.filter, scope, inner);
         for (OrderTerm& t : e.orderBy)
             resolve(t.expr, scope, inner);
+        if constexpr (kPostgresql) {
+            // min and max of an enum: by the order of the labels.
+            if (argc == 1 && e.list[0]->pgEnum && (equalsNoCase(e.name, "min") || equalsNoCase(e.name, "max"))) {
+                const UserType& t = *e.list[0]->pgEnum;
+                e.name = equalsNoCase(e.name, "min") ? "pg_enum_min" : "pg_enum_max";
+                ExprPtr pos = pgEnumPos(std::move(e.list[0]), t);
+                e.list = std::move(pos->list);
+                e.list.pop_back();
+                e.pgEnum = &t;
+                def = findFunction(session_.conn, e.name, 2);
+                if (!def)
+                    error("no such function: " + e.name);
+            }
+        }
         e.kind = ExprKind::Aggregate;
         e.fn = def;
         e.slot = int(allocate(1));
@@ -748,7 +830,7 @@ void Planner::resolveFunction(ExprPtr& ep, Scope& scope, unsigned flags)
         info.call = &e;
         info.def = def;
         info.countStar = e.star;
-        info.minMax = argc == 1 && (equalsNoCase(e.name, "min") || equalsNoCase(e.name, "max"));
+        info.minMax = e.list.size() == 1 && (equalsNoCase(e.name, "min") || equalsNoCase(e.name, "max"));
         e.aggIndex = int(scope.core->aggs.size());
         scope.core->aggs.push_back(info);
         return;
@@ -2456,6 +2538,26 @@ void Planner::planCore(SelectCore& core, CorePlan& plan, Scope& scope, SelectPla
                 if (t.expr->collationStrength) {
                     explicitColl = t.expr->collation;
                     hasColl = true;
+                }
+            }
+            if constexpr (kPostgresql) {
+                // An enum orders by the position of its label.
+                Expr* o = plan.outputs[std::size_t(out)];
+                if (o->pgEnum) {
+                    ExprPtr ref = makeExpr(ExprKind::Column);
+                    ref->slot = o->slot;
+                    ref->begin = o->begin;
+                    ref->end = o->end;
+                    if (o->kind != ExprKind::Column) {
+                        ref = copyExpr(*o, scope.text);
+                        resolve(ref, scope, kAllowAggregate | kAllowWindow);
+                    }
+                    ExprPtr pos = pgEnumPos(std::move(ref), *o->pgEnum);
+                    out = int(plan.outputs.size());
+                    plan.outputs.push_back(pos.get());
+                    prog_.owned.push_back(std::move(pos));
+                    hasColl = true;
+                    explicitColl = Collation::Binary;
                 }
             }
             key.column = std::size_t(out);

@@ -10,6 +10,7 @@
 
 #include "internal/dml.hpp"
 #include "internal/encoding.hpp"
+#include "internal/func.hpp"
 #include "internal/parser.hpp"
 #include "internal/stmt.hpp"
 #include "internal/util.hpp"
@@ -977,8 +978,193 @@ const std::vector<CatalogView>& catalogViews()
     return views;
 }
 
+/// PostgreSQL: the data_type information_schema gives a column, and its udt_name.
+std::pair<std::string, std::string> pgDataType(const Column& c)
+{
+    const PgStoreType& t = c.pgStore;
+    if (c.userType && c.userType->isEnum)
+        return {"USER-DEFINED", c.userType->name};
+    std::string decl = toLower(c.userType ? c.userType->baseType : c.declType);
+    const std::size_t paren = decl.find('(');
+    if (paren != std::string::npos)
+        decl = decl.substr(0, paren);
+    while (!decl.empty() && decl.back() == ' ')
+        decl.pop_back();
+    switch (t.kind) {
+        case PgStoreType::Int16: return {"smallint", "int2"};
+        case PgStoreType::Int32: return {"integer", "int4"};
+        case PgStoreType::Int64: return {"bigint", "int8"};
+        case PgStoreType::Numeric: return {"numeric", "numeric"};
+        case PgStoreType::Float:
+            return decl == "real" || decl == "float4" ? std::pair<std::string, std::string>{"real", "float4"}
+                                                      : std::pair<std::string, std::string>{"double precision", "float8"};
+        case PgStoreType::Text:
+            if (t.fixed)
+                return {"character", "bpchar"};
+            if (t.n >= 0 || decl.find("var") != std::string::npos)
+                return {"character varying", "varchar"};
+            return {"text", "text"};
+        case PgStoreType::Bool: return {"boolean", "bool"};
+        case PgStoreType::Date: return {"date", "date"};
+        case PgStoreType::Timestamp: return {"timestamp without time zone", "timestamp"};
+        case PgStoreType::Timestamptz: return {"timestamp with time zone", "timestamptz"};
+        case PgStoreType::Time: return {"time without time zone", "time"};
+        case PgStoreType::Interval: return {"interval", "interval"};
+        case PgStoreType::Uuid: return {"uuid", "uuid"};
+        case PgStoreType::Json: return {"json", "json"};
+        case PgStoreType::Jsonb: return {"jsonb", "jsonb"};
+        case PgStoreType::Bytea: return {"bytea", "bytea"};
+        case PgStoreType::Array: {
+            Column element;
+            element.declType = decl.substr(0, decl.find('['));
+            if (element.declType.size() > 6 && element.declType.compare(element.declType.size() - 6, 6, " array") == 0)
+                element.declType.resize(element.declType.size() - 6);
+            element.pgStore = pgStoreTypeOf(element.declType);
+            return {"ARRAY", "_" + pgDataType(element).second};
+        }
+        default: return {decl, decl};
+    }
+}
+
+Value pgInt(std::int64_t v)
+{
+    return Value(v);
+}
+
+/// PostgreSQL's catalog views that programs read most: information_schema and pg_catalog's pg_tables and its
+/// relatives. They show the main database, as the schema public.
+const std::vector<CatalogView>& pgCatalogViews()
+{
+    static const std::vector<CatalogView> views = {
+        {"information_schema", "tables", {"table_catalog", "table_schema", "table_name", "table_type"},
+         [](const Schema& sc, RowStore& out) {
+             for (const auto& t : sc.tables)
+                 catalogRow(out, {Value("main"), Value("public"), Value(t->name), Value("BASE TABLE")});
+             for (const auto& v : sc.views)
+                 catalogRow(out, {Value("main"), Value("public"), Value(v->name), Value("VIEW")});
+         }},
+        {"information_schema", "columns",
+         {"table_catalog", "table_schema", "table_name", "column_name", "ordinal_position", "column_default",
+          "is_nullable", "data_type", "character_maximum_length", "numeric_precision", "numeric_scale", "udt_name",
+          "domain_name", "is_identity"},
+         [](const Schema& sc, RowStore& out) {
+             for (const auto& t : sc.tables) {
+                 for (std::size_t i = 0; i < t->columns.size(); ++i) {
+                     const Column& c = t->columns[i];
+                     const auto [type, udt] = pgDataType(c);
+                     const PgStoreType& st = c.pgStore;
+                     const bool domain = c.userType && !c.userType->isEnum;
+                     catalogRow(out, {Value("main"), Value("public"), Value(t->name), Value(c.name),
+                                      pgInt(std::int64_t(i + 1)),
+                                      c.hasDefault ? Value(c.defaultSql)
+                                      : domain && !c.userType->defaultSql.empty() ? Value(c.userType->defaultSql)
+                                                                                    : Value(),
+                                      Value(c.notNull || c.primaryKey || (domain && c.userType->notNull) ? "NO" : "YES"),
+                                      Value(type), st.kind == PgStoreType::Text && st.n >= 0 ? pgInt(st.n) : Value(),
+                                      st.kind == PgStoreType::Int16   ? pgInt(16)
+                                      : st.kind == PgStoreType::Int32 ? pgInt(32)
+                                      : st.kind == PgStoreType::Int64 ? pgInt(64)
+                                      : st.kind == PgStoreType::Numeric && st.precision >= 0 ? pgInt(st.precision)
+                                                                                             : Value(),
+                                      st.kind == PgStoreType::Numeric && st.scale >= 0 ? pgInt(st.scale)
+                                      : st.kind >= PgStoreType::Int16 && st.kind <= PgStoreType::Int64 ? pgInt(0)
+                                                                                                       : Value(),
+                                      Value(udt), domain ? Value(c.userType->name) : Value(),
+                                      Value(t->autoincrement && t->rowidAlias == int(i) &&
+                                                    toLower(c.declType).find("serial") == std::string::npos
+                                                ? "YES"
+                                                : "NO")});
+                 }
+             }
+         }},
+        {"information_schema", "views", {"table_catalog", "table_schema", "table_name", "view_definition"},
+         [](const Schema& sc, RowStore& out) {
+             for (const auto& v : sc.views)
+                 catalogRow(out, {Value("main"), Value("public"), Value(v->name), Value(v->sql)});
+         }},
+        {"information_schema", "routines",
+         {"routine_catalog", "routine_schema", "routine_name", "routine_type", "routine_definition"},
+         [](const Schema& sc, RowStore& out) {
+             for (const auto& r : sc.routines)
+                 catalogRow(out, {Value("main"), Value("public"), Value(r->name),
+                                  Value(r->function ? "FUNCTION" : "PROCEDURE"), Value(r->sql)});
+         }},
+        {"information_schema", "schemata", {"catalog_name", "schema_name"},
+         [](const Schema&, RowStore& out) {
+             for (const char* n : {"public", "pg_catalog", "information_schema"})
+                 catalogRow(out, {Value("main"), Value(n)});
+         }},
+        {"information_schema", "sequences",
+         {"sequence_catalog", "sequence_schema", "sequence_name", "data_type", "start_value", "minimum_value",
+          "maximum_value", "increment", "cycle_option"},
+         [](const Schema& sc, RowStore& out) {
+             for (const auto& q : sc.sequences)
+                 catalogRow(out, {Value("main"), Value("public"), Value(q->name),
+                                  Value(q->bits == 16 ? "smallint" : q->bits == 32 ? "integer" : "bigint"),
+                                  Value(std::to_string(q->start)), Value(std::to_string(q->minValue)),
+                                  Value(std::to_string(q->maxValue)), Value(std::to_string(q->increment)),
+                                  Value(q->cycle ? "YES" : "NO")});
+         }},
+        {"", "pg_tables", {"schemaname", "tablename", "tableowner", "hasindexes"},
+         [](const Schema& sc, RowStore& out) {
+             for (const auto& t : sc.tables)
+                 catalogRow(out, {Value("public"), Value(t->name), Value("postgres"),
+                                  pgInt(t->indexes.empty() ? 0 : 1)});
+         }},
+        {"", "pg_views", {"schemaname", "viewname", "viewowner", "definition"},
+         [](const Schema& sc, RowStore& out) {
+             for (const auto& v : sc.views)
+                 catalogRow(out, {Value("public"), Value(v->name), Value("postgres"), Value(v->sql)});
+         }},
+        {"", "pg_indexes", {"schemaname", "tablename", "indexname", "indexdef"},
+         [](const Schema& sc, RowStore& out) {
+             for (const auto& ix : sc.indexes)
+                 catalogRow(out, {Value("public"), Value(ix->table), Value(ix->name),
+                                  ix->sql.empty() ? Value() : Value(ix->sql)});
+         }},
+        {"", "pg_sequences",
+         {"schemaname", "sequencename", "data_type", "start_value", "min_value", "max_value", "increment_by", "cycle"},
+         [](const Schema& sc, RowStore& out) {
+             for (const auto& q : sc.sequences)
+                 catalogRow(out, {Value("public"), Value(q->name),
+                                  Value(q->bits == 16 ? "smallint" : q->bits == 32 ? "integer" : "bigint"),
+                                  pgInt(q->start), pgInt(q->minValue), pgInt(q->maxValue), pgInt(q->increment),
+                                  pgInt(q->cycle ? 1 : 0)});
+         }},
+        {"", "pg_type", {"oid", "typname", "typtype", "typnamespace"},
+         [](const Schema& sc, RowStore& out) {
+             for (const auto& t : sc.types)
+                 catalogRow(out, {pgInt(std::int64_t(t->id)), Value(t->name), Value(t->isEnum ? "e" : "d"),
+                                  pgInt(2200)});
+         }},
+        {"", "pg_enum", {"enumtypid", "enumsortorder", "enumlabel"},
+         [](const Schema& sc, RowStore& out) {
+             for (const auto& t : sc.types)
+                 for (std::size_t k = 0; t->isEnum && k < t->labels.size(); ++k)
+                     catalogRow(out, {pgInt(std::int64_t(t->id)), Value(double(k + 1)), Value(t->labels[k])});
+         }},
+    };
+    return views;
+}
+
 SubqueryPlan* Planner::planSchemaTable(std::string_view schema, std::string_view name)
 {
+    if (kPostgresql && (schema.empty() || equalsNoCase(schema, "information_schema"))) {
+        for (const CatalogView& v : pgCatalogViews()) {
+            if (!equalsNoCase(schema, v.schema) || !equalsNoCase(name, v.name))
+                continue;
+            SubqueryPlan* sub = newSubquery(SubqueryPlan::Kind::Rows);
+            sub->select = shapeOf(v.columns);
+            sub->width = v.columns.size();
+            sub->generator = [rows = v.rows](Ctx& c, RowStore& out) {
+                if (!c.session->stores.empty() && c.session->stores[0].catalog)
+                    rows(c.session->catalog(0).schema(), out);
+            };
+            return sub;
+        }
+        if (!schema.empty())
+            return nullptr;
+    }
     if (kMssql && (equalsNoCase(schema, "sys") || equalsNoCase(schema, "information_schema"))) {
         for (const CatalogView& v : catalogViews()) {
             if (!equalsNoCase(schema, v.schema) || !equalsNoCase(name, v.name))

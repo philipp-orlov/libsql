@@ -159,6 +159,8 @@ private:
     void computeExprMeta(Expr& e);
     /// PostgreSQL: || - and @> of jsonb and arrays become their functions.
     void pgRetype(ExprPtr& ep);
+    /// PostgreSQL: the position of x among the labels of enum t, which is how enum values order.
+    ExprPtr pgEnumPos(ExprPtr x, const struct UserType& t);
     /// PostgreSQL: row_to_json(t) and to_jsonb(t) of a FROM item t: a JSON object of its columns.
     bool pgExpandRow(Expr& e, Scope& scope);
     void nameColumns(SourceNode& src, const FromItem& item);

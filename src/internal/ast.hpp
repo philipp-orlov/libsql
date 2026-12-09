@@ -193,6 +193,7 @@ struct Expr
     bool hasAffinity = false;               ///< a column or CAST: affinity applies in comparisons
     bool strictDatetime = false;            ///< a DATETIME column: legacy-style comparison
     std::uint8_t pgJson = 0;                ///< PostgreSQL: a json, jsonb or array column
+    const struct UserType* pgEnum = nullptr;  ///< PostgreSQL: a value of this enum type (a column, a cast)
     Collation collation = Collation::Binary;
     std::uint8_t collationStrength = 0;     ///< 0 none, 1 from a column, 2 explicit COLLATE
     std::uint32_t escapeChar = 0;           ///< LIKE: constant ESCAPE character, resolved
@@ -719,6 +720,7 @@ struct ScriptStep
         BlockBegin,        ///< PL/pgSQL: a block with EXCEPTION starts; the savepoint `name`
         BlockEnd,          ///< PL/pgSQL: the block ends with no error; RELEASE `name`
         BlockUndo,         ///< PL/pgSQL: an error in the block; ROLLBACK TO `name` and RELEASE it
+        Changes,           ///< MERGE: the value of the query `text` is the count of rows the statement changed
     };
     static constexpr std::uint32_t kNoSlot = 0xFFFFFFFFu;
 
