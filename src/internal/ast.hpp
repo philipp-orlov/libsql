@@ -721,6 +721,8 @@ struct StatementNode
     StatementBody body;
     std::uint32_t begin = 0, end = 0;  ///< span in the source text, without the ';'
     std::unique_ptr<ScriptStep> step;  ///< Transact-SQL batches only
+    /// The statement writes though its form reads: a SELECT that calls nextval(), a sequence's DDL.
+    bool writes = false;
 };
 
 /// True for statements that need a write transaction.

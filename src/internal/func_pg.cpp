@@ -26,6 +26,7 @@
 #include "internal/catalog.hpp"
 #include "internal/exec.hpp"
 #include "internal/func.hpp"
+#include "internal/lexer.hpp"
 #include "internal/types.hpp"
 #include "internal/util.hpp"
 #include "sql/sql.hpp"
@@ -2578,6 +2579,441 @@ void fnRestartIdentity(FuncContext& ctx, int, Args argv, Value& out)
         cat.setSequence(*t, 0);
 }
 
+// ------------------------------------------------------------ sequences ----
+//
+// A sequence is a schema object of the main database; its value is a record of its own, written in the transaction
+// that calls nextval() (so, unlike PostgreSQL, a rolled-back nextval() gives its value again). A SERIAL or IDENTITY
+// column has the implicit sequence <table>_<column>_seq: its value is the table's next key.
+
+Catalog& mainCatalog(FuncContext& ctx)
+{
+    if (!ctx.conn || !ctx.conn->tsql.session || ctx.conn->tsql.session->stores.empty() ||
+        !ctx.conn->tsql.session->stores[0].catalog)
+        fail("sequence functions need a database");
+    return ctx.conn->tsql.session->catalog(0);
+}
+
+/// The name of a sequence as regclass text reads it: 'public.s', '"S"', 's'.
+std::string relationName(const Value& v)
+{
+    const std::string text = v.toText();
+    std::string part;
+    bool quoted = false, inQuotes = false;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
+        if (inQuotes) {
+            if (c == '"' && i + 1 < text.size() && text[i + 1] == '"') {
+                part += '"';
+                ++i;
+            } else if (c == '"') {
+                inQuotes = false;
+            } else {
+                part += c;
+            }
+        } else if (c == '"') {
+            inQuotes = quoted = true;
+        } else if (c == '.') {
+            part.clear();
+            quoted = false;
+        } else if (c != ' ') {
+            part += c;
+        }
+    }
+    return quoted ? part : toLower(part);
+}
+
+/// The table and key column of an implicit sequence <table>_<column>_seq.
+const Table* implicitSequence(const Catalog& cat, const std::string& name)
+{
+    if (name.size() < 5 || !equalsNoCase(std::string_view(name).substr(name.size() - 4), "_seq"))
+        return nullptr;
+    for (const auto& t : cat.schema().tables) {
+        if (t->rowidAlias < 0 || !t->autoincrement)
+            continue;
+        const std::string want = t->name + "_" + t->columns[std::size_t(t->rowidAlias)].name + "_seq";
+        if (equalsNoCase(want, name))
+            return t.get();
+    }
+    return nullptr;
+}
+
+[[noreturn]] void noSequence(const std::string& name)
+{
+    throw Error(ErrorCode::NoSuchTable, "relation \"" + name + "\" does not exist");
+}
+
+void rememberValue(FuncContext& ctx, const std::string& name, std::int64_t v)
+{
+    auto& ts = ctx.conn->tsql;
+    ts.currval[toLower(name)] = v;
+    ts.lastval = v;
+    ts.lastvalSet = true;
+}
+
+void fnNextval(FuncContext& ctx, int, Args argv, Value& out)
+{
+    if (argv[0]->isNull()) {
+        out.setNull();
+        return;
+    }
+    Catalog& cat = mainCatalog(ctx);
+    const std::string name = relationName(*argv[0]);
+    if (cat.readOnly())
+        throw Error(ErrorCode::ReadOnly, "cannot execute nextval() in a read-only transaction");
+    std::int64_t v;
+    if (const Sequence* q = cat.findSequence(name)) {
+        const auto [at, called] = cat.sequenceValue(*q);
+        v = at;
+        if (called) {
+            const bool over = __builtin_add_overflow(at, q->increment, &v);
+            if (q->increment > 0 && (over || v > q->maxValue)) {
+                if (!q->cycle)
+                    fail("nextval: reached maximum value of sequence \"" + q->name + "\" (" +
+                         std::to_string(q->maxValue) + ")");
+                v = q->minValue;
+            } else if (q->increment < 0 && (over || v < q->minValue)) {
+                if (!q->cycle)
+                    fail("nextval: reached minimum value of sequence \"" + q->name + "\" (" +
+                         std::to_string(q->minValue) + ")");
+                v = q->maxValue;
+            }
+        }
+        cat.setSequenceValue(*q, v, true);
+        rememberValue(ctx, q->name, v);
+    } else if (const Table* t = implicitSequence(cat, name)) {
+        v = cat.nextRowid(*t);
+        cat.setSequence(*t, v);
+        rememberValue(ctx, name, v);
+    } else {
+        noSequence(name);
+    }
+    out.setInteger(v);
+}
+
+void fnCurrval(FuncContext& ctx, int, Args argv, Value& out)
+{
+    if (argv[0]->isNull()) {
+        out.setNull();
+        return;
+    }
+    Catalog& cat = mainCatalog(ctx);
+    const std::string name = relationName(*argv[0]);
+    const Sequence* q = cat.findSequence(name);
+    if (!q && !implicitSequence(cat, name))
+        noSequence(name);
+    const auto& seen = ctx.conn->tsql.currval;
+    const auto it = seen.find(toLower(q ? q->name : name));
+    if (it == seen.end())
+        fail("currval of sequence \"" + (q ? q->name : name) + "\" is not yet defined in this session");
+    out.setInteger(it->second);
+}
+
+void fnLastval(FuncContext& ctx, int, Args, Value& out)
+{
+    if (!ctx.conn || !ctx.conn->tsql.lastvalSet)
+        fail("lastval is not yet defined in this session");
+    out.setInteger(ctx.conn->tsql.lastval);
+}
+
+void fnSetval(FuncContext& ctx, int argc, Args argv, Value& out)
+{
+    if (argv[0]->isNull() || argv[1]->isNull() || (argc > 2 && argv[2]->isNull())) {
+        out.setNull();
+        return;
+    }
+    Catalog& cat = mainCatalog(ctx);
+    const std::string name = relationName(*argv[0]);
+    const std::int64_t v = argv[1]->toInteger();
+    const bool called = argc < 3 || argv[2]->toInteger() != 0;
+    if (cat.readOnly())
+        throw Error(ErrorCode::ReadOnly, "cannot execute setval() in a read-only transaction");
+    if (const Sequence* q = cat.findSequence(name)) {
+        if (v < q->minValue || v > q->maxValue)
+            fail("setval: value " + std::to_string(v) + " is out of bounds for sequence \"" + q->name + "\" (" +
+                 std::to_string(q->minValue) + ".." + std::to_string(q->maxValue) + ")");
+        cat.setSequenceValue(*q, v, called);
+        if (called) {
+            auto& seen = ctx.conn->tsql.currval;
+            seen[toLower(q->name)] = v;
+        }
+    } else if (const Table* t = implicitSequence(cat, name)) {
+        if (v < 1)
+            fail("setval: value " + std::to_string(v) + " is out of bounds for sequence \"" + name + "\" (1.." +
+                 std::to_string(std::numeric_limits<std::int64_t>::max()) + ")");
+        cat.setSequence(*t, called ? v : v - 1);
+        if (called)
+            ctx.conn->tsql.currval[toLower(name)] = v;
+    } else {
+        noSequence(name);
+    }
+    out.setInteger(v);
+}
+
+/// pg_get_serial_sequence(table, column): the sequence the column takes its values from, or NULL.
+void fnSerialSequence(FuncContext& ctx, int, Args argv, Value& out)
+{
+    out.setNull();
+    if (argv[0]->isNull() || argv[1]->isNull())
+        return;
+    Catalog& cat = mainCatalog(ctx);
+    const std::string table = relationName(*argv[0]);
+    const std::string column = argv[1]->toText();
+    const Table* t = cat.findTable(table);
+    if (!t)
+        noSequence(table);
+    const int col = t->find(column);
+    if (col < 0 || col >= int(t->columns.size()))
+        throw Error(ErrorCode::NoSuchColumn,
+                    "column \"" + column + "\" of relation \"" + table + "\" does not exist");
+    for (const auto& q : cat.schema().sequences) {
+        if (equalsNoCase(q->ownerTable, t->name) && equalsNoCase(q->ownerColumn, t->columns[std::size_t(col)].name)) {
+            out.setText("public." + q->name);
+            return;
+        }
+    }
+    if (col == t->rowidAlias && t->autoincrement)
+        out.setText("public." + t->name + "_" + t->columns[std::size_t(col)].name + "_seq");
+}
+
+/// The range of AS smallint/integer/bigint.
+std::int64_t typeMax(int bits)
+{
+    return bits == 16 ? 32767 : bits == 32 ? 2147483647 : std::numeric_limits<std::int64_t>::max();
+}
+std::int64_t typeMin(int bits)
+{
+    return -typeMax(bits) - 1;
+}
+
+/// CREATE, ALTER and DROP SEQUENCE: the parser hands the options over as text.
+void fnSequenceDdl(FuncContext& ctx, int, Args argv, Value& out)
+{
+    out.setNull();
+    Catalog& cat = mainCatalog(ctx);
+    const std::string action = argv[0]->toText();
+    const std::string name = argv[1]->toText();
+    const bool ifFlag = argv[2]->toInteger() != 0;
+    if (action == "drop") {
+        // The names, one a line: all must be there before any goes.
+        std::vector<std::string> names;
+        for (std::size_t from = 0; from <= name.size();) {
+            const std::size_t nl = std::min(name.find('\n', from), name.size());
+            names.push_back(name.substr(from, nl - from));
+            from = nl + 1;
+        }
+        for (const std::string& n : names) {
+            if (!cat.findSequence(n) && !ifFlag)
+                throw Error(ErrorCode::NoSuchTable, "sequence \"" + n + "\" does not exist");
+        }
+        for (const std::string& n : names) {
+            if (cat.findSequence(n))
+                cat.dropSequence(n);
+        }
+        return;
+    }
+    const Sequence* existing = cat.findSequence(name);
+    if (action == "create") {
+        if (existing || cat.findTable(name) || cat.findView(name) || cat.findIndex(name)) {
+            if (ifFlag)
+                return;
+            throw Error(ErrorCode::TableExists, "relation \"" + name + "\" already exists");
+        }
+    } else if (!existing) {
+        if (ifFlag)
+            return;
+        noSequence(name);
+    }
+    Sequence q = existing ? *existing : Sequence();
+    if (!existing)
+        q.name = name;
+    const int oldBits = q.bits;
+    bool hasMin = false, hasMax = false, hasStart = false, noMin = false, noMax = false, hasInc = false;
+    bool restart = false, restartAt = false;
+    std::int64_t restartValue = 0;
+    std::string rename;
+    const std::vector<Token> toks = tokenize(argv[3]->toText());
+    std::size_t at = 0;
+    const auto word = [&](std::string_view w) {
+        if (at < toks.size() && toks[at].isKeyword(w)) {
+            ++at;
+            return true;
+        }
+        return false;
+    };
+    const auto bad = [&]() -> void {
+        const std::string near = at < toks.size() ? toks[at].text.empty() ? toks[at].value.toText() : toks[at].text : "";
+        throw Error(ErrorCode::SyntaxError, "syntax error at or near \"" + near + "\"");
+    };
+    const auto number = [&]() {
+        bool negative = false;
+        if (at < toks.size() && toks[at].kind == Tok::Punct && (toks[at].text == "-" || toks[at].text == "+")) {
+            negative = toks[at].text == "-";
+            ++at;
+        }
+        if (at >= toks.size() || toks[at].kind != Tok::Number || toks[at].value.type() != sql::Type::Integer) {
+            if (at < toks.size() && toks[at].kind == Tok::Number && toks[at].minInt && negative) {
+                ++at;
+                return std::numeric_limits<std::int64_t>::min();
+            }
+            bad();
+        }
+        const std::int64_t v = toks[at++].value.toInteger();
+        return negative ? -v : v;
+    };
+    const auto ident = [&]() {
+        if (at >= toks.size() || toks[at].kind != Tok::Identifier)
+            bad();
+        return toks[at++].text;
+    };
+    while (at < toks.size() && toks[at].kind != Tok::End) {
+        if (word("AS")) {
+            const std::string type = toLower(ident());
+            if (type == "smallint" || type == "int2")
+                q.bits = 16;
+            else if (type == "integer" || type == "int" || type == "int4")
+                q.bits = 32;
+            else if (type == "bigint" || type == "int8")
+                q.bits = 64;
+            else
+                fail("sequence type must be smallint, integer, or bigint");
+        } else if (word("INCREMENT")) {
+            word("BY");
+            q.increment = number();
+            hasInc = true;
+            if (q.increment == 0)
+                fail("INCREMENT must not be zero");
+        } else if (word("MINVALUE")) {
+            q.minValue = number();
+            hasMin = true;
+        } else if (word("MAXVALUE")) {
+            q.maxValue = number();
+            hasMax = true;
+        } else if (word("NO")) {
+            if (word("MINVALUE"))
+                noMin = true;
+            else if (word("MAXVALUE"))
+                noMax = true;
+            else if (word("CYCLE"))
+                q.cycle = false;
+            else
+                bad();
+        } else if (word("START")) {
+            word("WITH");
+            q.start = number();
+            hasStart = true;
+        } else if (word("RESTART")) {
+            restart = true;
+            if (word("WITH") || (at < toks.size() && (toks[at].kind == Tok::Number || toks[at].kind == Tok::Punct))) {
+                restartValue = number();
+                restartAt = true;
+            }
+        } else if (word("CACHE")) {
+            q.cache = number();
+            if (q.cache < 1)
+                fail("CACHE (" + std::to_string(q.cache) + ") must be greater than zero");
+        } else if (word("CYCLE")) {
+            q.cycle = true;
+        } else if (word("OWNED")) {
+            if (!word("BY"))
+                bad();
+            if (word("NONE")) {
+                q.ownerTable.clear();
+                q.ownerColumn.clear();
+            } else {
+                std::vector<std::string> parts{ident()};
+                while (at < toks.size() && toks[at].kind == Tok::Punct && toks[at].text == ".") {
+                    ++at;
+                    parts.push_back(ident());
+                }
+                if (parts.size() < 2)
+                    fail("invalid OWNED BY option");
+                const Table* t = cat.findTable(parts[parts.size() - 2]);
+                if (!t)
+                    noSequence(parts[parts.size() - 2]);
+                const int col = t->find(parts.back());
+                if (col < 0 || col >= int(t->columns.size()))
+                    throw Error(ErrorCode::NoSuchColumn, "column \"" + parts.back() + "\" of relation \"" + t->name +
+                                                             "\" does not exist");
+                q.ownerTable = t->name;
+                q.ownerColumn = t->columns[std::size_t(col)].name;
+            }
+        } else if (action == "alter" && word("RENAME")) {
+            if (!word("TO"))
+                bad();
+            rename = ident();
+        } else if (action == "alter" && (word("OWNER") || word("SET"))) {
+            // OWNER TO role, SET SCHEMA s, SET LOGGED | UNLOGGED: of no effect here.
+            while (at < toks.size() && toks[at].kind != Tok::End)
+                ++at;
+        } else if (word("NOT") || word("LOGGED") || word("UNLOGGED")) {
+        } else {
+            bad();
+        }
+        if (at < toks.size() && toks[at].kind == Tok::Punct && toks[at].text == ",")
+            bad();
+    }
+    if (!rename.empty()) {
+        if (cat.findSequence(rename) || cat.findTable(rename) || cat.findView(rename) || cat.findIndex(rename))
+            throw Error(ErrorCode::TableExists, "relation \"" + rename + "\" already exists");
+        Sequence renamed = q;
+        renamed.name = rename;
+        cat.replaceSequence(name, std::move(renamed));
+        auto& seen = ctx.conn->tsql.currval;
+        const auto it = seen.find(toLower(name));
+        if (it != seen.end()) {
+            const std::int64_t v = it->second;
+            seen.erase(it);
+            seen[toLower(rename)] = v;
+        }
+        return;
+    }
+    // The bounds that were not given follow the direction and the type, as PostgreSQL's do.
+    const bool ascending = q.increment > 0;
+    if (!hasMin && (!existing || noMin || (oldBits != q.bits && q.minValue == (ascending ? 1 : typeMin(oldBits)))))
+        q.minValue = ascending ? 1 : typeMin(q.bits);
+    if (noMin)
+        q.minValue = ascending ? 1 : typeMin(q.bits);
+    if (!hasMax && (!existing || noMax || (oldBits != q.bits && q.maxValue == (ascending ? typeMax(oldBits) : -1))))
+        q.maxValue = ascending ? typeMax(q.bits) : -1;
+    if (noMax)
+        q.maxValue = ascending ? typeMax(q.bits) : -1;
+    if (existing && hasInc && !hasMin && !hasMax && !noMin && !noMax && (existing->increment > 0) != ascending) {
+        q.minValue = ascending ? 1 : typeMin(q.bits);
+        q.maxValue = ascending ? typeMax(q.bits) : -1;
+    }
+    const auto typeName = [](int bits) { return bits == 16 ? "smallint" : bits == 32 ? "integer" : "bigint"; };
+    if (q.minValue < typeMin(q.bits) || q.minValue > typeMax(q.bits))
+        fail("MINVALUE (" + std::to_string(q.minValue) + ") is out of range for sequence data type " + typeName(q.bits));
+    if (q.maxValue < typeMin(q.bits) || q.maxValue > typeMax(q.bits))
+        fail("MAXVALUE (" + std::to_string(q.maxValue) + ") is out of range for sequence data type " + typeName(q.bits));
+    if (q.minValue >= q.maxValue)
+        fail("MINVALUE (" + std::to_string(q.minValue) + ") must be less than MAXVALUE (" + std::to_string(q.maxValue) +
+             ")");
+    if (!hasStart && !existing)
+        q.start = ascending ? q.minValue : q.maxValue;
+    if (q.start < q.minValue)
+        fail("START value (" + std::to_string(q.start) + ") cannot be less than MINVALUE (" +
+             std::to_string(q.minValue) + ")");
+    if (q.start > q.maxValue)
+        fail("START value (" + std::to_string(q.start) + ") cannot be greater than MAXVALUE (" +
+             std::to_string(q.maxValue) + ")");
+    if (restart && !restartAt)
+        restartValue = q.start;
+    if (restart && (restartValue < q.minValue || restartValue > q.maxValue))
+        fail("RESTART value (" + std::to_string(restartValue) + ") cannot be " +
+             (restartValue < q.minValue ? "less than MINVALUE (" + std::to_string(q.minValue)
+                                        : "greater than MAXVALUE (" + std::to_string(q.maxValue)) +
+             ")");
+    if (existing) {
+        cat.replaceSequence(name, q);
+        if (restart)
+            cat.setSequenceValue(*cat.findSequence(name), restartValue, false);
+    } else {
+        q.id = cat.newId();
+        cat.addSequence(std::move(q));
+    }
+}
+
 void fnSleep(FuncContext&, int, Args argv, Value& out)
 {
     const double s = argv[0]->isNull() ? 0 : argv[0]->toReal();
@@ -3608,6 +4044,13 @@ std::string pgSqlState(const Error& e)
         return "22003";
     if (m.rfind("invalid input syntax", 0) == 0 || m.rfind("malformed array literal", 0) == 0)
         return "22P02";
+    if (m.find("reached maximum value of sequence") != std::string_view::npos ||
+        m.find("reached minimum value of sequence") != std::string_view::npos)
+        return "2200H";
+    if (m.find("is out of bounds for sequence") != std::string_view::npos)
+        return "22003";
+    if (m.find("is not yet defined in this session") != std::string_view::npos)
+        return "55000";
     if (m.rfind("value too long for type", 0) == 0)
         return "22001";
     if (m.find("is in a primary key") != std::string_view::npos)
@@ -3728,6 +4171,12 @@ void registerPgFunctions(FunctionRegistry& r)
     add(r, "txid_current", 0, 0, fnTxid, 0);
     add(r, "pg_sleep", 1, 1, fnSleep, 0);
     add(r, "pg_restart_identity", 1, 1, fnRestartIdentity, 0);
+    add(r, "pg_sequence_ddl", 4, 4, fnSequenceDdl, 0);
+    add(r, "nextval", 1, 1, fnNextval, 0);
+    add(r, "currval", 1, 1, fnCurrval, 0);
+    add(r, "lastval", 0, 0, fnLastval, 0);
+    add(r, "setval", 2, 3, fnSetval, 0);
+    add(r, "pg_get_serial_sequence", 2, 2, fnSerialSequence, 0);
 
     // arrays
     add(r, "array_length", 2, 2, fnArrayLength);

@@ -834,6 +834,11 @@ struct ConnectionState
         std::function<void(std::string_view)> onMessage;
         /// PostgreSQL: SET name = value, which SHOW and current_setting() read.
         std::map<std::string, std::string> settings;
+        /// PostgreSQL: the value nextval() last gave in this session, by the lowercase name of the sequence (currval),
+        /// and of any sequence (lastval).
+        std::map<std::string, std::int64_t> currval;
+        std::int64_t lastval = 0;
+        bool lastvalSet = false;
         /// The session of the statement that runs now, and its transaction (a TxnImpl).
         Session* session = nullptr;
         void* txn = nullptr;

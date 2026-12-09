@@ -915,7 +915,20 @@
             out.push_back(statement());
         } else if (t.isKeyword("CREATE") && pgIgnoredCreate()) {
             pgIgnore(out);
-        } else if (t.isKeyword("CREATE") && (peek().isKeyword("SEQUENCE") || peek().isKeyword("TYPE") ||
+        } else if (t.isKeyword("CREATE") &&
+                   (peek().isKeyword("SEQUENCE") ||
+                    ((peek().isKeyword("TEMP") || peek().isKeyword("TEMPORARY") || peek().isKeyword("UNLOGGED")) &&
+                     peek(2).isKeyword("SEQUENCE")))) {
+            ++at_;
+            if (!acceptKeyword("SEQUENCE")) {
+                ++at_;
+                expectKeyword("SEQUENCE");
+            }
+            const bool ifNotExists = acceptIfNotExists();
+            std::string schema, name;
+            qualifiedName(schema, name);
+            pgSequenceStep(out, "create", name, ifNotExists);
+        } else if (t.isKeyword("CREATE") && (peek().isKeyword("TYPE") ||
                                              peek().isKeyword("DOMAIN") || peek().isKeyword("RULE") ||
                                              peek().isKeyword("POLICY") || peek().isKeyword("PUBLICATION"))) {
             throw Error(ErrorCode::Unsupported, "CREATE " + pgUpper(peek().text) + " is not supported");
@@ -1237,10 +1250,52 @@
     }
 
     /// DROP {TABLE | VIEW | INDEX | FUNCTION | PROCEDURE | ...} [IF EXISTS] name [, name] [CASCADE | RESTRICT]
+    static std::string pgQuoted(std::string_view v)
+    {
+        std::string q = "'";
+        for (const char c : v)
+            q += c == '\'' ? std::string("''") : std::string(1, c);
+        return q + "'";
+    }
+
+    /// CREATE, ALTER or DROP SEQUENCE: a step that calls pg_sequence_ddl(action, name, if [not] exists, options), the
+    /// options being the text of the statement from here to its end.
+    void pgSequenceStep(std::vector<StatementNode>& out, const char* action, const std::string& name, bool ifFlag,
+                        bool options = true)
+    {
+        const std::uint32_t from = cur().offset;
+        std::uint32_t to = from;
+        if (options) {
+            int depth = 0;
+            while (cur().kind != Tok::End && (depth > 0 || !cur().isPunct(";"))) {
+                depth += cur().isPunct("(") ? 1 : cur().isPunct(")") ? -1 : 0;
+                ++at_;
+            }
+            to = at_ > 0 && toks_[at_ - 1].offset >= from ? prevEnd() : from;
+        }
+        const std::size_t i = emitStep(out, ScriptStep::Kind::Hidden);
+        out[i].step->text = std::string("SELECT pg_sequence_ddl('") + action + "', " + pgQuoted(name) + ", " +
+                            (ifFlag ? "1" : "0") + ", " + pgQuoted(text_.substr(from, to - from)) + ")";
+        out[i].writes = true;
+    }
+
     void pgDrop(std::vector<StatementNode>& out)
     {
         const std::uint32_t begin = cur().offset;
         ++at_;
+        if (acceptKeyword("SEQUENCE")) {
+            // One step for the list: PostgreSQL drops none when one is missing.
+            const bool ifExists = acceptIfExists();
+            std::string names;
+            do {
+                std::string schema, name;
+                qualifiedName(schema, name);
+                names += names.empty() ? name : "\n" + name;
+            } while (acceptPunct(","));
+            acceptKeyword("CASCADE") || acceptKeyword("RESTRICT");
+            pgSequenceStep(out, "drop", names, ifExists, false);
+            return;
+        }
         DropStmt::Kind kind;
         if (acceptKeyword("TABLE") || (cur().isKeyword("MATERIALIZED") && peek().isKeyword("VIEW") && (at_ += 2))) {
             kind = DropStmt::Kind::Table;
@@ -1347,6 +1402,14 @@
     void pgAlter(std::vector<StatementNode>& out)
     {
         const std::uint32_t begin = cur().offset;
+        if (peek().isKeyword("SEQUENCE")) {
+            at_ += 2;
+            const bool ifExists = acceptIfExists();
+            std::string schema, name;
+            qualifiedName(schema, name);
+            pgSequenceStep(out, "alter", name, ifExists);
+            return;
+        }
         if (!peek().isKeyword("TABLE")) {
             std::size_t k = 1;
             while (peek(k).kind != Tok::End && !peek(k).isPunct(";") && !peek(k).isKeyword("OWNER"))

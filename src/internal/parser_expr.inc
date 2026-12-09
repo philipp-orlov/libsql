@@ -754,6 +754,9 @@
         if (!kStoredFunctions && !knownFunction(fname))
             throw Error(ErrorCode::Unsupported, "no such function: " + fname);
         expectPunct("(");
+        // nextval() and setval() write: the statement that calls one needs a write transaction.
+        if (kPostgresql && (equalsNoCase(fname, "nextval") || equalsNoCase(fname, "setval")))
+            writes_ = true;
         ExprPtr e = makeExpr(ExprKind::Function);
         e->name = fname;
         if (acceptPunct("*")) {

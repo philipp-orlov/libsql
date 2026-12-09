@@ -780,30 +780,26 @@ struct AlterPlan final : ExecPlan
     /// its place. Before the DEFAULT changes they get the value they show now, so that they keep it.
     static void materialize(Catalog& cat, const Table& t, int col)
     {
-        const nosql::Db& rows = cat.rows(t);
-        std::vector<std::pair<std::string, std::string>> rewritten;
-        {
-            nosql::Cursor cur = rows.cursor();
-            std::vector<Value> vals(t.columns.size());
-            std::string out;
-            for (bool ok = cur.first(); ok; ok = cur.next()) {
-                std::string_view payload = viewOf(cur.value());
-                out.clear();
-                if (t.payloadRowid())
-                    putVarint(out, getVarint(payload));
-                const std::size_t have = decodeRowInto(payload, vals.data(), vals.size());
-                if (have > std::size_t(col))
-                    continue;
-                for (std::size_t i = have; i < vals.size(); ++i) {
-                    const Column& cc = t.columns[i];
-                    vals[i] = cc.hasDefault && cc.defaultConstant ? cc.defaultValue : Value();
-                }
-                encodeRowInto(out, vals.data(), vals.size());
-                rewritten.emplace_back(std::string(viewOf(cur.key())), out);
+        // In place, through the cursor (it re-anchors after a write in its transaction): one row in memory.
+        nosql::Cursor cur = cat.rows(t).cursor();
+        std::vector<Value> vals(t.columns.size());
+        std::string key, out;
+        for (bool ok = cur.first(); ok; ok = cur.next()) {
+            std::string_view payload = viewOf(cur.value());
+            out.clear();
+            if (t.payloadRowid())
+                putVarint(out, getVarint(payload));
+            const std::size_t have = decodeRowInto(payload, vals.data(), vals.size());
+            if (have > std::size_t(col))
+                continue;
+            for (std::size_t i = have; i < vals.size(); ++i) {
+                const Column& cc = t.columns[i];
+                vals[i] = cc.hasDefault && cc.defaultConstant ? cc.defaultValue : Value();
             }
+            encodeRowInto(out, vals.data(), vals.size());
+            key.assign(viewOf(cur.key()));
+            cur.put(sliceOf(key), sliceOf(out));
         }
-        for (auto& [k, v] : rewritten)
-            rows.put(sliceOf(k), sliceOf(v));
     }
 
     /// Removes [b, e) from `sql` with the space before it.
@@ -875,6 +871,17 @@ struct AlterPlan final : ExecPlan
                     if (pgKindOf(castType) == PgKind::Integer)
                         return 0;
                     throw Error(ErrorCode::Unsupported, "ALTER COLUMN ... TYPE of the integer key of a table is not supported");
+                }
+                // As in PostgreSQL: a view that reads the column keeps its type. A view that names both the table and
+                // the column is taken to read it.
+                for (const auto& v : cat.schema().views) {
+                    bool table = false, named = false;
+                    for (const Token& tk : tokenize(v->sql)) {
+                        table = table || isName(tk, tableName);
+                        named = named || isName(tk, cn);
+                    }
+                    if (table && named)
+                        throw Error(ErrorCode::Unsupported, "cannot alter type of a column used by a view or rule");
                 }
                 const bool hasUsing = st.usingEnd > st.usingBegin;
                 if (!hasUsing && !pgAssignable(column.declType, castType))
@@ -1332,15 +1339,15 @@ struct AlterPlan final : ExecPlan
                             error(why + "CHECK constraint");
                     }
                 }
-                // Rewrite every row without the column.
-                const nosql::Db& rows = cat.rows(t);
-                std::vector<std::pair<std::string, std::string>> rewritten;
+                // Rewrite every row without the column, in place through the cursor (it re-anchors after a
+                // write in its transaction): one row in memory whatever the table's size, and buffers reused.
                 {
-                    nosql::Cursor cur = rows.cursor();
+                    nosql::Cursor cur = cat.rows(t).cursor();
                     std::vector<Value> vals(t.columns.size());
+                    std::string key, out;
                     for (bool ok = cur.first(); ok; ok = cur.next()) {
                         std::string_view payload = viewOf(cur.value());
-                        std::string out;
+                        out.clear();
                         if (t.payloadRowid())
                             putVarint(out, getVarint(payload));
                         const std::size_t have = decodeRowInto(payload, vals.data(), vals.size());
@@ -1348,14 +1355,13 @@ struct AlterPlan final : ExecPlan
                             const Column& cc = t.columns[i];
                             vals[i] = cc.hasDefault && cc.defaultConstant ? cc.defaultValue : Value();
                         }
-                        vals.erase(vals.begin() + col);
-                        encodeRowInto(out, vals.data(), vals.size());
-                        vals.resize(t.columns.size());
-                        rewritten.emplace_back(std::string(viewOf(cur.key())), std::move(out));
+                        // The dropped column's cell moves to the end, out of the encoded range.
+                        std::rotate(vals.begin() + col, vals.begin() + col + 1, vals.end());
+                        encodeRowInto(out, vals.data(), vals.size() - 1);
+                        key.assign(viewOf(cur.key()));
+                        cur.put(sliceOf(key), sliceOf(out));
                     }
                 }
-                for (auto& [k, v] : rewritten)
-                    rows.put(sliceOf(k), sliceOf(v));
                 cat.replaceTable(tableName, std::move(nt));
                 checkViews(s);
                 return 0;

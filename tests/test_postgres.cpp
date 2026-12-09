@@ -460,6 +460,63 @@ TEST(alterColumnChangesTypeDefaultAndNullability)
     CHECK_EQ(only(db.exec("SELECT typeof(id) FROM p WHERE v = 'a'")), "text");
 }
 
+TEST(sequencesGiveNumbers)
+{
+    tst::Scratch scratch("pg-sequences");
+    Database db = scratch.open();
+    db.exec("CREATE SEQUENCE s START WITH 10 INCREMENT BY 5");
+    CHECK_THROWS(db.exec("SELECT currval('s')"), ErrorCode::Runtime);
+    CHECK_EQ(flatten(db.exec("SELECT nextval('s'), nextval('s'), currval('s'), lastval()")), "10|15|15|15");
+    CHECK_EQ(only(db.exec("SELECT setval('public.s', 100)")), "100");
+    CHECK_EQ(only(db.exec("SELECT nextval('\"s\"')")), "105");
+    CHECK_EQ(flatten(db.exec("SELECT setval('s', 7, false), nextval('s')")), "7|7");
+    db.exec("ALTER SEQUENCE s RESTART");
+    CHECK_EQ(only(db.exec("SELECT nextval('s')")), "10");
+    CHECK_THROWS(db.exec("CREATE SEQUENCE s"), ErrorCode::TableExists);
+    db.exec("CREATE SEQUENCE IF NOT EXISTS s");
+    // Bounds and CYCLE.
+    db.exec("CREATE SEQUENCE down INCREMENT -1 MINVALUE 1 MAXVALUE 3 CYCLE");
+    CHECK_EQ(flatten(db.exec("SELECT nextval('down'), nextval('down'), nextval('down'), nextval('down')")), "3|2|1|3");
+    db.exec("CREATE SEQUENCE small AS smallint MAXVALUE 2");
+    CHECK_EQ(flatten(db.exec("SELECT nextval('small'), nextval('small')")), "1|2");
+    CHECK_THROWS(db.exec("SELECT nextval('small')"), ErrorCode::Runtime);
+    CHECK_THROWS(db.exec("SELECT setval('small', 0)"), ErrorCode::Runtime);
+    CHECK_THROWS(db.exec("CREATE SEQUENCE bad AS smallint MAXVALUE 40000"), ErrorCode::Runtime);
+    // A DEFAULT that takes the next value; a sequence owned by a column goes with its table.
+    db.exec("CREATE TABLE orders (id BIGINT DEFAULT nextval('order_ids') PRIMARY KEY, item TEXT)");
+    db.exec("CREATE SEQUENCE order_ids START 1000 OWNED BY orders.id");
+    db.exec("INSERT INTO orders (item) VALUES ('a'), ('b')");
+    CHECK_EQ(flatten(db.exec("SELECT id FROM orders ORDER BY id")), "1000;1001");
+    CHECK_EQ(only(db.exec("SELECT pg_get_serial_sequence('orders', 'id')")), "public.order_ids");
+    // A SERIAL column has its implicit sequence: nextval() takes a key the next insert will not.
+    db.exec("CREATE TABLE t (id SERIAL PRIMARY KEY, v TEXT)");
+    db.exec("INSERT INTO t (v) VALUES ('a')");
+    CHECK_EQ(flatten(db.exec("SELECT pg_get_serial_sequence('t', 'id'), nextval('t_id_seq')")), "public.t_id_seq|2");
+    CHECK_EQ(only(db.exec("INSERT INTO t (v) VALUES ('b') RETURNING id")), "3");
+    // The value moves in the transaction: a rolled-back savepoint takes back what it gave.
+    db.exec("BEGIN");
+    CHECK_EQ(only(db.exec("SELECT nextval('s')")), "15");
+    db.exec("SAVEPOINT a");
+    CHECK_EQ(only(db.exec("SELECT nextval('s')")), "20");
+    db.exec("ROLLBACK TO SAVEPOINT a");
+    CHECK_EQ(only(db.exec("SELECT nextval('s')")), "20");
+    db.exec("COMMIT");
+    db.exec("ALTER SEQUENCE s RENAME TO s2");
+    db.exec("ALTER SEQUENCE s2 INCREMENT BY 1 OWNER TO someone");
+    CHECK_THROWS(db.exec("DROP SEQUENCE s2, nosuch"), ErrorCode::NoSuchTable);
+    // The sequences and their values are kept across a reopen.
+    db = Database();
+    db = scratch.open();
+    CHECK_EQ(only(db.exec("SELECT nextval('s2')")), "21");
+    db.exec("INSERT INTO orders (item) VALUES ('c')");
+    CHECK_EQ(only(db.exec("SELECT max(id) FROM orders")), "1002");
+    db.exec("DROP TABLE orders");
+    CHECK_THROWS(db.exec("SELECT nextval('order_ids')"), ErrorCode::NoSuchTable);
+    db.exec("DROP SEQUENCE IF EXISTS s2, nosuch");
+    CHECK_THROWS(db.exec("SELECT nextval('s2')"), ErrorCode::NoSuchTable);
+    CHECK_EQ(only(db.exec("PRAGMA integrity_check")), "ok");
+}
+
 int main()
 {
     return tst::runAll("postgres");

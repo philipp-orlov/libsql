@@ -147,6 +147,23 @@ struct Routine
     std::uint64_t id = 0;
 };
 
+/// A sequence (PostgreSQL's CREATE SEQUENCE): its options. The value it is at is kept apart from the schema, so
+/// nextval() does not edit the schema.
+struct Sequence
+{
+    std::string name;
+    std::uint64_t id = 0;
+    std::int64_t increment = 1;
+    std::int64_t minValue = 1;
+    std::int64_t maxValue = 0x7FFFFFFFFFFFFFFF;
+    std::int64_t start = 1;
+    std::int64_t cache = 1;
+    bool cycle = false;
+    std::uint8_t bits = 64;  ///< AS smallint (16), integer (32) or bigint (64)
+    /// OWNED BY table.column: the sequence goes with the table. Empty when it belongs to none.
+    std::string ownerTable, ownerColumn;
+};
+
 /// A process-wide counter: every schema object, and every edit made to one,
 /// takes a fresh value.
 std::uint64_t nextSchemaStamp() noexcept;
@@ -163,6 +180,7 @@ struct Schema
     std::vector<std::unique_ptr<View>> views;
     std::vector<std::unique_ptr<Trigger>> triggers;
     std::vector<std::unique_ptr<Routine>> routines;
+    std::vector<std::unique_ptr<Sequence>> sequences;
     std::int64_t userVersion = 0;
     std::int64_t applicationId = 0;
 
@@ -171,6 +189,7 @@ struct Schema
     const View* findView(std::string_view name) const noexcept;
     const Trigger* findTrigger(std::string_view name) const noexcept;
     const Routine* findRoutine(std::string_view name) const noexcept;
+    const Sequence* findSequence(std::string_view name) const noexcept;
     /// Triggers on `table` for `event`, in creation order.
     std::vector<const Trigger*> triggersOn(std::string_view table) const;
     /// Tables whose foreign keys name `parent`.
