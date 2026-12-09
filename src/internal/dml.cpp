@@ -131,6 +131,17 @@ ExprPtr Writer::bindRowExpr(const std::string& sql, TablePlan& tp, std::size_t b
     return e;
 }
 
+namespace {
+
+[[noreturn]] void domainViolation(const Column& col, std::size_t check)
+{
+    throw Error(ErrorCode::ConstraintViolation, Constraint::Check,
+                "value for domain " + col.userType->name + " violates check constraint \"" +
+                    col.userType->checks[check].name + "\"");
+}
+
+}  // namespace
+
 TablePlan& Writer::plan(const Table& t, std::size_t store)
 {
     auto it = plans_.find(&t);
@@ -155,6 +166,17 @@ TablePlan& Writer::plan(const Table& t, std::size_t store)
             p.defaults[i] = bindRowExpr(c.defaultSql, p, p.newBase, kNoSubquery);
         if (c.notNull)
             p.anyNotNull = true;
+        if (c.userType && !c.userType->isEnum) {
+            const UserType& d = *c.userType;
+            if (!c.hasDefault && !d.defaultSql.empty())
+                p.defaults[i] = bindRowExpr(d.defaultSql, p, p.newBase, kNoSubquery);
+            p.anyDomainNotNull |= d.notNull;
+            for (std::size_t k = 0; k < d.checks.size(); ++k)
+                p.domainChecks.push_back(TablePlan::DomainCheck{
+                    std::uint32_t(i), std::uint32_t(k),
+                    bindRowExpr(pgDomainCheckOn(d.checks[k].sql, c.name), p, p.newBase,
+                                kNoSubquery | kOnlyDeterministic)});
+        }
         if (c.generated) {
             p.anyGenerated = true;
             p.generated[i] = bindRowExpr(c.generatedSql, p, p.newBase, kNoSubquery | kOnlyDeterministic);
@@ -371,8 +393,17 @@ bool Writer::applyColumnRules(TablePlan& tp, Ctx& c, Conflict mode)
         Value& v = row[i];
         if constexpr (kPostgresql) {
             // An assignment cast to the column's type; the integer key of the row keeps its 64 bits.
-            if (col.pgStore.kind != PgStoreType::None && !t.strict && int(i) != t.rowidAlias && !v.isNull())
-                pgStoreConvert(col.pgStore, v, *c.fctx);
+            if (col.pgStore.kind != PgStoreType::None && !t.strict && int(i) != t.rowidAlias && !v.isNull()) {
+                if (col.pgStore.kind == PgStoreType::Enum) {
+                    if (v.type() != Type::Text)
+                        v = Value(v.toText());
+                    if (col.userType->labelIndex(v.text()) < 0)
+                        throw Error(ErrorCode::TypeMismatch, "invalid input value for enum " + col.userType->name +
+                                                              ": \"" + std::string(v.text()) + "\"");
+                } else {
+                    pgStoreConvert(col.pgStore, v, *c.fctx);
+                }
+            }
         }
         if (v.type() == Type::Real && std::isnan(v.real()))
             v.setNull();
@@ -417,6 +448,20 @@ bool Writer::checkConstraints(TablePlan& tp, Ctx& c, Conflict mode)
                       kPostgresql ? "null value in column \"" + col.name + "\" of relation \"" + t.name +
                                         "\" violates not-null constraint"
                                   : "NOT NULL constraint failed: " + t.name + "." + col.name);
+    }
+    if constexpr (kPostgresql) {
+        // A domain's rules hold for its columns whatever the conflict clause says.
+        for (std::size_t i = 0; tp.anyDomainNotNull && i < t.columns.size(); ++i) {
+            const Column& col = t.columns[i];
+            if (col.userType && col.userType->notNull && row[i].isNull())
+                throw Error(ErrorCode::ConstraintViolation, Constraint::NotNull,
+                            "domain " + col.userType->name + " does not allow null values");
+        }
+        for (const TablePlan::DomainCheck& dc : tp.domainChecks) {
+            const Value& v = eval(*dc.expr, c);
+            if (!v.isNull() && !isTrue(v))
+                domainViolation(t.columns[dc.column], dc.check);
+        }
     }
     if (!(c.session && c.session->conn && c.session->conn->ignoreCheckConstraints)) {
         for (std::size_t k = 0; k < tp.checks.size(); ++k) {

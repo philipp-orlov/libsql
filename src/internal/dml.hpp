@@ -86,6 +86,15 @@ struct TablePlan
     bool anyNotNull = false;           ///< some column is NOT NULL (else checkConstraints skips its first loop)
     std::vector<ExprPtr> checks;
     std::vector<std::string> checkNames;
+    /// PostgreSQL: the CHECK constraints of the domains of the columns, VALUE read as the column.
+    struct DomainCheck
+    {
+        std::uint32_t column = 0;
+        std::uint32_t check = 0;  ///< in the domain's checks
+        ExprPtr expr;
+    };
+    std::vector<DomainCheck> domainChecks;
+    bool anyDomainNotNull = false;  ///< some column's domain is NOT NULL
     std::vector<IndexWriter> indexes;
     std::vector<TriggerPlan> triggers;
     std::vector<FkParent> parents;

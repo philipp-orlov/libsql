@@ -7,6 +7,7 @@
 #include <limits>
 
 #include "internal/encoding.hpp"
+#include "internal/func.hpp"
 #include "internal/parser.hpp"
 #include "internal/util.hpp"
 
@@ -21,6 +22,7 @@ constexpr char kRoutine = 'R';
 constexpr char kSequence = 'a';
 constexpr char kSeqDef = 'Q';    ///< CREATE SEQUENCE: the options
 constexpr char kSeqValue = 'w';  ///< the value of a sequence, by id
+constexpr char kTypeDef = 'Y';   ///< CREATE TYPE ... AS ENUM, CREATE DOMAIN
 constexpr char kPragma = 'p';
 constexpr char kVersion = 'v';
 constexpr char kNextId = 'n';
@@ -121,6 +123,55 @@ Sequence decodeSequence(Record& r)
     q.bits = std::uint8_t(getVarint(in));
     q.ownerColumn = getString(in);
     return q;
+}
+
+/// An enum's labels, or a domain's base type, default and checks, as the text of its record.
+std::string encodeType(const UserType& t)
+{
+    std::string out;
+    if (t.isEnum) {
+        putVarint(out, t.labels.size());
+        for (const std::string& l : t.labels)
+            putString(out, l);
+        return out;
+    }
+    putString(out, t.baseType);
+    putVarint(out, t.notNull ? 1 : 0);
+    putString(out, t.defaultSql);
+    putVarint(out, t.checks.size());
+    for (const Check& c : t.checks) {
+        putString(out, c.name);
+        putString(out, c.sql);
+    }
+    return out;
+}
+
+UserType decodeType(Record& r)
+{
+    UserType t;
+    t.name = std::move(r.name);
+    t.id = r.id;
+    t.isEnum = r.kind == 'E';
+    std::string_view in = r.sql;
+    if (t.isEnum) {
+        const std::uint64_t n = getVarint(in);
+        t.labels.reserve(std::size_t(n));
+        for (std::uint64_t i = 0; i < n; ++i)
+            t.labels.push_back(getString(in));
+        return t;
+    }
+    t.baseType = getString(in);
+    t.base = pgStoreTypeOf(t.baseType);
+    t.notNull = getVarint(in) != 0;
+    t.defaultSql = getString(in);
+    const std::uint64_t n = getVarint(in);
+    for (std::uint64_t i = 0; i < n; ++i) {
+        Check c;
+        c.name = getString(in);
+        c.sql = getString(in);
+        t.checks.push_back(std::move(c));
+    }
+    return t;
 }
 
 std::int64_t readInt(const nosql::Db& db, std::string_view key, std::int64_t fallback)
@@ -261,6 +312,11 @@ std::shared_ptr<const Schema> loadSchema(nosql::Txn& txn)
         (void)key;
         Record r = decodeRecord(viewOf(value));
         s->sequences.push_back(std::make_unique<Sequence>(decodeSequence(r)));
+    }
+    for (auto [key, value] : db.prefix(nosql::Slice(&kTypeDef, 1))) {
+        (void)key;
+        Record r = decodeRecord(viewOf(value));
+        s->types.push_back(std::make_unique<UserType>(decodeType(r)));
     }
     std::sort(s->triggers.begin(), s->triggers.end(),
               [](const auto& a, const auto& b) { return a->id < b->id; });
@@ -541,6 +597,42 @@ void Catalog::replaceSequence(std::string_view oldName, Sequence q)
                 eraseObject(kSeqDef, it->name);
             putObject(kSeqDef, q.name, 'S', q.ownerTable, q.id, encodeSequence(q));
             *it = std::move(q);
+            return;
+        }
+    }
+}
+
+void Catalog::addType(UserType t)
+{
+    Schema& s = edit();
+    putObject(kTypeDef, t.name, t.isEnum ? 'E' : 'D', std::string_view(), t.id, encodeType(t));
+    s.types.push_back(std::make_unique<UserType>(std::move(t)));
+    s.settle();
+}
+
+void Catalog::dropType(std::string_view name)
+{
+    Schema& s = edit();
+    for (auto it = s.types.begin(); it != s.types.end(); ++it) {
+        if (equalsNoCase((*it)->name, name)) {
+            eraseObject(kTypeDef, (*it)->name);
+            s.types.erase(it);
+            s.settle();
+            return;
+        }
+    }
+}
+
+void Catalog::replaceType(std::string_view oldName, UserType t)
+{
+    Schema& s = edit();
+    for (auto& it : s.types) {
+        if (equalsNoCase(it->name, oldName)) {
+            if (!equalsNoCase(oldName, t.name))
+                eraseObject(kTypeDef, it->name);
+            putObject(kTypeDef, t.name, t.isEnum ? 'E' : 'D', std::string_view(), t.id, encodeType(t));
+            *it = std::move(t);
+            s.settle();
             return;
         }
     }

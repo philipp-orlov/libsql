@@ -64,6 +64,7 @@ public:
     }
     const Routine* findRoutine(std::string_view name) const noexcept { return schema_->findRoutine(name); }
     const Sequence* findSequence(std::string_view name) const noexcept { return schema_->findSequence(name); }
+    const UserType* findType(std::string_view name) const noexcept { return schema_->findType(name); }
 
     // --- DDL: each writes its records and edits this transaction's schema ---
     std::uint64_t newId();
@@ -81,6 +82,10 @@ public:
     void dropSequence(std::string_view name);  ///< and its value
     /// New options, or a new name (ALTER SEQUENCE); the value stays.
     void replaceSequence(std::string_view oldName, Sequence q);
+    /// PostgreSQL's enum types and domains. A column naming one is resolved to it again.
+    void addType(UserType t);
+    void dropType(std::string_view name);
+    void replaceType(std::string_view oldName, UserType t);
     /// The value a sequence is at, and whether nextval() has returned it (setval's is_called). A new sequence is at
     /// its start, not yet returned.
     std::pair<std::int64_t, bool> sequenceValue(const Sequence& q);

@@ -1180,6 +1180,16 @@ private:
     std::size_t at_ = 0;
 };
 
+/// MERGE: a row of the target that two rows of the source would change.
+[[noreturn]] void fnMergeTwice(FuncContext&, int, Args, Value&)
+{
+    throw Error(ErrorCode::Runtime,
+                "The MERGE statement attempted to UPDATE or DELETE the same row more than once. This happens when a "
+                "target row matches more than one source row. A MERGE statement cannot UPDATE/DELETE the same row of "
+                "the target table multiple times. Refine the ON clause to ensure a target row matches at most one "
+                "source row, or use the GROUP BY clause to group the source rows.");
+}
+
 void add(FunctionRegistry& r, const char* name, int minArgs, int maxArgs, ScalarFn fn, unsigned flags = kDeterministic)
 {
     FunctionDef d;
@@ -1196,6 +1206,7 @@ void add(FunctionRegistry& r, const char* name, int minArgs, int maxArgs, Scalar
 void registerTsqlFunctions(FunctionRegistry& r)
 {
     add(r, "len", 1, 1, fnLen);
+    add(r, "sql_merge_twice", 0, 0, fnMergeTwice, 0);
     add(r, "datalength", 1, 1, fnDatalength);
     add(r, "charindex", 2, 3, fnCharindex);
     add(r, "left", 2, 2, fnLeft);

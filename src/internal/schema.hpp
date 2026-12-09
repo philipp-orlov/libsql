@@ -45,6 +45,7 @@ struct PgStoreType
         Jsonb,
         Bytea,
         Array,
+        Enum,  ///< a CREATE TYPE ... AS ENUM: the column's userType holds the labels
     };
     Kind kind = None;
     bool fixed = false;  ///< Text: char(n), not varchar(n)
@@ -71,6 +72,8 @@ struct Column
     bool defaultConstant = true;  ///< a literal, so `defaultValue` holds it
     Value defaultValue;
     PgStoreType pgStore;  ///< PostgreSQL: what a written value converts to
+    /// PostgreSQL: the enum or domain the column's type names, in the same schema; set by Schema::settle.
+    const struct UserType* userType = nullptr;
 };
 
 struct IndexPart
@@ -196,6 +199,33 @@ struct Sequence
     std::string ownerTable, ownerColumn;
 };
 
+/// PostgreSQL: a type of CREATE TYPE ... AS ENUM, or of CREATE DOMAIN.
+struct UserType
+{
+    std::string name;
+    std::uint64_t id = 0;
+    bool isEnum = true;
+    std::vector<std::string> labels;  ///< enum: in their order
+    // Domain:
+    std::string baseType;  ///< as written
+    PgStoreType base;
+    bool notNull = false;
+    std::string defaultSql;     ///< empty: none
+    std::vector<Check> checks;  ///< CHECK (VALUE ...), by name
+
+    /// The position of `label`, or -1.
+    int labelIndex(std::string_view label) const noexcept
+    {
+        for (std::size_t i = 0; i < labels.size(); ++i)
+            if (labels[i] == label)
+                return int(i);
+        return -1;
+    }
+};
+
+/// A domain's CHECK text with VALUE read as the column `column`.
+std::string pgDomainCheckOn(const std::string& sql, std::string_view column);
+
 /// A process-wide counter: every schema object, and every edit made to one,
 /// takes a fresh value.
 std::uint64_t nextSchemaStamp() noexcept;
@@ -213,6 +243,7 @@ struct Schema
     std::vector<std::unique_ptr<Trigger>> triggers;
     std::vector<std::unique_ptr<Routine>> routines;
     std::vector<std::unique_ptr<Sequence>> sequences;
+    std::vector<std::unique_ptr<UserType>> types;
     std::int64_t userVersion = 0;
     std::int64_t applicationId = 0;
 
@@ -222,6 +253,7 @@ struct Schema
     const Trigger* findTrigger(std::string_view name) const noexcept;
     const Routine* findRoutine(std::string_view name) const noexcept;
     const Sequence* findSequence(std::string_view name) const noexcept;
+    const UserType* findType(std::string_view name) const noexcept;
     /// Triggers on `table` for `event`, in creation order.
     std::vector<const Trigger*> triggersOn(std::string_view table) const;
     /// Tables whose foreign keys name `parent`.
