@@ -27,6 +27,8 @@ namespace sql::internal {
 
 bool mutates(const StatementNode& s) noexcept
 {
+    if (s.writes)
+        return true;
     switch (s.body.index()) {
         case 0:   // SELECT
         case 10:  // transaction control
@@ -447,12 +449,16 @@ private:
         node.arena = std::make_unique<Arena>(tArenaBlock);
         const ArenaScope scope(node.arena.get());
         node.begin = cur().offset;
+        const bool outerWrites = writes_;
+        writes_ = false;
         node.body = statementBody();
         node.end = prevEnd();
         if (kPostgresql && pgStoredEnd_) {
             node.end = pgStoredEnd_;
             pgStoredEnd_ = 0;
         }
+        node.writes = writes_;
+        writes_ = writes_ || outerWrites;
         return node;
     }
 
@@ -753,6 +759,7 @@ private:
     int selectNest_ = 0;
     bool into_ = false;
     bool intoTemp_ = false;
+    bool writes_ = false;  ///< the statement being read calls a function that writes (nextval)
     std::uint32_t pgStoredEnd_ = 0;  ///< PostgreSQL: where the text of CREATE TABLE that the catalog keeps ends
     std::string intoSchema_, intoName_;
     std::unordered_map<std::string, std::string> tableVars_;  ///< @name, in lower case: the temporary table

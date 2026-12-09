@@ -2456,7 +2456,7 @@ bool Database::pristine() const
         return false;
     const internal::DatabaseImpl& d = internal::open(impl_);
     const internal::ConnectionState& c = d.conn;
-    return d.stores.size() == 2 && !d.stores[1] && !d.sqlTxn && !c.foreignKeys && !c.recursiveTriggers &&
+    return d.stores.size() == 2 && !d.stores[1] && !d.sqlTxn && c.foreignKeys == internal::kPostgresql && !c.recursiveTriggers &&
            c.caseSensitiveLike == internal::kLikeHonorsCase && !c.deferForeignKeys && !c.ignoreCheckConstraints && !c.queryOnly &&
            !c.reverseUnorderedSelects && !c.legacyAlterTable && c.cacheSize == -2000 && c.tempStore == 0;
 }

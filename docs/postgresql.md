@@ -106,6 +106,23 @@ The engine stores integers, floating-point numbers, texts and blobs. Each Postgr
   added keep it. `SET NOT NULL` checks the rows first (`column "c" of relation "t" contains null values`).
   `DROP NOT NULL` is refused on a primary key column. `SET STATISTICS`, `SET STORAGE` and `SET (...)` are read,
   with no effect.
+- `ALTER TABLE ... ADD [CONSTRAINT name] CHECK (...) | FOREIGN KEY (...) REFERENCES ... | UNIQUE (...) |
+  PRIMARY KEY (...)`. The rows there are checked first (`check constraint "c" of relation "t" is violated by some
+  row`, `insert or update on table "t" violates foreign key constraint "c"`), unless the constraint is `NOT VALID`;
+  `VALIDATE CONSTRAINT` checks them later. A foreign key needs a unique key in the parent (`there is no unique
+  constraint matching given keys`). `UNIQUE` makes a unique index of the constraint's name. `PRIMARY KEY` moves
+  the rows to a table keyed by it, with the indexes, triggers and sequences of the old one.
+- `DROP CONSTRAINT [IF EXISTS] name` and `RENAME CONSTRAINT a TO b`, for the constraints of `CREATE TABLE` and
+  those added later. A constraint with no name has the name PostgreSQL gives it: `t_pkey`, `t_a_key`,
+  `t_a_check`, `t_a_fkey`. A primary key or `UNIQUE` that a foreign key needs is not dropped (`cannot drop
+  constraint ... because other objects depend on it`). `ALTER CONSTRAINT` is read, with no effect.
+- `CREATE [TEMP] SEQUENCE [IF NOT EXISTS] s [AS smallint | integer | bigint] [INCREMENT [BY] n] [MINVALUE n | NO
+  MINVALUE] [MAXVALUE n | NO MAXVALUE] [START [WITH] n] [CACHE n] [[NO] CYCLE] [OWNED BY t.c | NONE]`,
+  `ALTER SEQUENCE [IF EXISTS] s` with the same options, `RESTART [WITH n]` and `RENAME TO`, and
+  `DROP SEQUENCE [IF EXISTS] a, b`. `nextval`, `currval`, `setval(s, n [, is_called])`, `lastval` and
+  `pg_get_serial_sequence` work as in PostgreSQL, also in a `DEFAULT nextval('s')`. A sequence `OWNED BY` a column
+  goes with its table. A `SERIAL` or `IDENTITY` column has the sequence `t_c_seq`, whose next value is the table's
+  next key.
 - `CREATE OR REPLACE VIEW`, `DROP TABLE | VIEW | INDEX | FUNCTION | PROCEDURE [IF EXISTS] a, b [CASCADE]`.
 - `TRUNCATE a, b [RESTART IDENTITY | CONTINUE IDENTITY] [CASCADE]`.
 - Read, with no effect: `CREATE EXTENSION`, `CREATE SCHEMA`, `CREATE ROLE`, `COMMENT ON`, `GRANT`, `REVOKE`,
@@ -171,8 +188,12 @@ CALL transfer(1, 2, 40);
 - A boolean is 1 or 0, and an array prints as JSON (`[1,2]`, not `{1,2}`).
 - Dates and times are texts. A comparison of two timestamps compares their texts, which sort in time order when
   both have the same form.
-- A function that a query calls reads the database but does not write it. A procedure, a `DO` block and a
-  function in `FROM` can write.
+- A function that a query calls reads the database but does not write it, but for `nextval` and `setval`. A
+  procedure, a `DO` block and a function in `FROM` can write.
+- A sequence's value moves in the transaction: a rolled-back `nextval` gives its value again, where PostgreSQL
+  leaves a gap. Two connections never get the same value, since one writer at a time holds the database.
+- Foreign keys are checked, as in PostgreSQL (`PRAGMA foreign_keys` starts on); `NOT VALID` only skips the rows
+  there when the constraint is added.
 - A `SERIAL` or `IDENTITY` column must be the primary key of its table.
 - Regular expressions use the ECMAScript syntax: `\m`, `\M`, `[[:<:]]` and the other PostgreSQL extensions are
   missing.
@@ -180,14 +201,14 @@ CALL transfer(1, 2, 40);
 
 ## What is left
 
-- `ADD CONSTRAINT`, `ALTER TYPE`, materialized views, `CREATE TYPE`, domains, sequences as objects (`nextval`),
-  `GENERATED ALWAYS AS (expr) STORED`, `DISTINCT ON` in a compound `SELECT`, `ALTER COLUMN ... TYPE` of a
+- `ALTER TYPE`, materialized views, `CREATE TYPE`, domains, `EXCLUDE` constraints, `ADD CONSTRAINT ... USING
+  INDEX`, dropping the primary key of a `SERIAL` column, `GENERATED ALWAYS AS (expr) STORED`, `DISTINCT ON` in a compound `SELECT`, `ALTER COLUMN ... TYPE` of a
   generated column, `ADD`/`DROP IDENTITY`.
 - `INOUT`, `OUT` and `VARIADIC` parameters, overloaded functions, triggers written in PL/pgSQL, named arguments
   in a function call in a query, cursors with parameters, `MOVE`, `FOR r IN EXECUTE`.
 - `U&''` and `B''` literals, `regexp_match`, `regexp_matches`, a set-returning function in the select list.
 - `PREPARE` and `EXECUTE` as SQL statements (use `Statement`), `COPY`, `LISTEN` that delivers.
-- `information_schema` and `pg_catalog` views (use `sqlite_master`).
+- `information_schema` and `pg_catalog` views (use `sqlite_master`), and sequences in them.
 - The PostgreSQL wire protocol: a program uses the C++ interface, the C interface or the remote client.
 
 ## How it works

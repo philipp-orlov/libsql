@@ -348,6 +348,8 @@
         node.begin = cur().offset;
         node.step = std::make_unique<ScriptStep>();
         node.step->kind = kind;
+        const bool outerWrites = writes_;
+        writes_ = false;
         {
             const ArenaScope scope(node.arena.get());
             SelectStmt sel;
@@ -359,6 +361,8 @@
             }
             node.body = std::move(sel);
         }
+        node.writes = writes_;
+        writes_ = writes_ || outerWrites;
         node.end = prevEnd();
         out.push_back(std::move(node));
         return out.size() - 1;

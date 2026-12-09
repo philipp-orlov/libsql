@@ -97,6 +97,10 @@ const Routine* Schema::findRoutine(std::string_view name) const noexcept
 {
     return findByName(routines, name);
 }
+const Sequence* Schema::findSequence(std::string_view name) const noexcept
+{
+    return findByName(sequences, name);
+}
 
 std::vector<const Trigger*> Schema::triggersOn(std::string_view table) const
 {
@@ -138,6 +142,8 @@ std::shared_ptr<Schema> Schema::clone() const
         s->triggers.push_back(std::make_unique<Trigger>(*t));
     for (const auto& r : routines)
         s->routines.push_back(std::make_unique<Routine>(*r));
+    for (const auto& q : sequences)
+        s->sequences.push_back(std::make_unique<Sequence>(*q));
     s->settle();
     return s;
 }

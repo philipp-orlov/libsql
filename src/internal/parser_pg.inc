@@ -915,7 +915,20 @@
             out.push_back(statement());
         } else if (t.isKeyword("CREATE") && pgIgnoredCreate()) {
             pgIgnore(out);
-        } else if (t.isKeyword("CREATE") && (peek().isKeyword("SEQUENCE") || peek().isKeyword("TYPE") ||
+        } else if (t.isKeyword("CREATE") &&
+                   (peek().isKeyword("SEQUENCE") ||
+                    ((peek().isKeyword("TEMP") || peek().isKeyword("TEMPORARY") || peek().isKeyword("UNLOGGED")) &&
+                     peek(2).isKeyword("SEQUENCE")))) {
+            ++at_;
+            if (!acceptKeyword("SEQUENCE")) {
+                ++at_;
+                expectKeyword("SEQUENCE");
+            }
+            const bool ifNotExists = acceptIfNotExists();
+            std::string schema, name;
+            qualifiedName(schema, name);
+            pgSequenceStep(out, "create", name, ifNotExists);
+        } else if (t.isKeyword("CREATE") && (peek().isKeyword("TYPE") ||
                                              peek().isKeyword("DOMAIN") || peek().isKeyword("RULE") ||
                                              peek().isKeyword("POLICY") || peek().isKeyword("PUBLICATION"))) {
             throw Error(ErrorCode::Unsupported, "CREATE " + pgUpper(peek().text) + " is not supported");
@@ -1237,10 +1250,52 @@
     }
 
     /// DROP {TABLE | VIEW | INDEX | FUNCTION | PROCEDURE | ...} [IF EXISTS] name [, name] [CASCADE | RESTRICT]
+    static std::string pgQuoted(std::string_view v)
+    {
+        std::string q = "'";
+        for (const char c : v)
+            q += c == '\'' ? std::string("''") : std::string(1, c);
+        return q + "'";
+    }
+
+    /// CREATE, ALTER or DROP SEQUENCE: a step that calls pg_sequence_ddl(action, name, if [not] exists, options), the
+    /// options being the text of the statement from here to its end.
+    void pgSequenceStep(std::vector<StatementNode>& out, const char* action, const std::string& name, bool ifFlag,
+                        bool options = true)
+    {
+        const std::uint32_t from = cur().offset;
+        std::uint32_t to = from;
+        if (options) {
+            int depth = 0;
+            while (cur().kind != Tok::End && (depth > 0 || !cur().isPunct(";"))) {
+                depth += cur().isPunct("(") ? 1 : cur().isPunct(")") ? -1 : 0;
+                ++at_;
+            }
+            to = at_ > 0 && toks_[at_ - 1].offset >= from ? prevEnd() : from;
+        }
+        const std::size_t i = emitStep(out, ScriptStep::Kind::Hidden);
+        out[i].step->text = std::string("SELECT pg_sequence_ddl('") + action + "', " + pgQuoted(name) + ", " +
+                            (ifFlag ? "1" : "0") + ", " + pgQuoted(text_.substr(from, to - from)) + ")";
+        out[i].writes = true;
+    }
+
     void pgDrop(std::vector<StatementNode>& out)
     {
         const std::uint32_t begin = cur().offset;
         ++at_;
+        if (acceptKeyword("SEQUENCE")) {
+            // One step for the list: PostgreSQL drops none when one is missing.
+            const bool ifExists = acceptIfExists();
+            std::string names;
+            do {
+                std::string schema, name;
+                qualifiedName(schema, name);
+                names += names.empty() ? name : "\n" + name;
+            } while (acceptPunct(","));
+            acceptKeyword("CASCADE") || acceptKeyword("RESTRICT");
+            pgSequenceStep(out, "drop", names, ifExists, false);
+            return;
+        }
         DropStmt::Kind kind;
         if (acceptKeyword("TABLE") || (cur().isKeyword("MATERIALIZED") && peek().isKeyword("VIEW") && (at_ += 2))) {
             kind = DropStmt::Kind::Table;
@@ -1347,6 +1402,14 @@
     void pgAlter(std::vector<StatementNode>& out)
     {
         const std::uint32_t begin = cur().offset;
+        if (peek().isKeyword("SEQUENCE")) {
+            at_ += 2;
+            const bool ifExists = acceptIfExists();
+            std::string schema, name;
+            qualifiedName(schema, name);
+            pgSequenceStep(out, "alter", name, ifExists);
+            return;
+        }
         if (!peek().isKeyword("TABLE")) {
             std::size_t k = 1;
             while (peek(k).kind != Tok::End && !peek(k).isPunct(";") && !peek(k).isKeyword("OWNER"))
@@ -1372,8 +1435,14 @@
                     s.action = AlterTableStmt::Action::RenameTable;
                     s.newName = name();
                 } else {
-                    if (cur().isKeyword("CONSTRAINT"))
-                        throw Error(ErrorCode::Unsupported, "ALTER TABLE ... RENAME CONSTRAINT is not supported");
+                    if (acceptKeyword("CONSTRAINT")) {
+                        s.action = AlterTableStmt::Action::RenameConstraint;
+                        s.column = name();
+                        expectKeyword("TO");
+                        s.newName = name();
+                        out.push_back(pgNode(std::move(s), begin));
+                        continue;
+                    }
                     acceptKeyword("COLUMN");
                     s.action = AlterTableStmt::Action::RenameColumn;
                     s.column = name();
@@ -1382,8 +1451,41 @@
                 }
             } else if (acceptKeyword("ADD")) {
                 if (cur().isKeyword("CONSTRAINT") || cur().isKeyword("PRIMARY") || cur().isKeyword("UNIQUE") ||
-                    cur().isKeyword("CHECK") || cur().isKeyword("FOREIGN") || cur().isKeyword("EXCLUDE"))
-                    throw Error(ErrorCode::Unsupported, "ALTER TABLE ... ADD CONSTRAINT is not supported");
+                    cur().isKeyword("CHECK") || cur().isKeyword("FOREIGN") || cur().isKeyword("EXCLUDE")) {
+                    {
+                        std::size_t k = cur().isKeyword("CONSTRAINT") ? 2 : 0;
+                        if (peek(k).isKeyword("EXCLUDE"))
+                            throw Error(ErrorCode::Unsupported, "EXCLUDE constraints are not supported");
+                        if ((peek(k).isKeyword("UNIQUE") && peek(k + 1).isKeyword("USING")) ||
+                            (peek(k).isKeyword("PRIMARY") && peek(k + 2).isKeyword("USING")))
+                            throw Error(ErrorCode::Unsupported, "ADD CONSTRAINT ... USING INDEX is not supported");
+                    }
+                    s.action = AlterTableStmt::Action::AddConstraint;
+                    s.defBegin = cur().offset;
+                    s.constraint = tableConstraint();
+                    s.defEnd = prevEnd();
+                    // What only changes how PostgreSQL checks it; NOT VALID leaves the rows there unchecked.
+                    for (;;) {
+                        if (cur().isKeyword("NOT") && peek().isKeyword("VALID")) {
+                            at_ += 2;
+                            s.notValid = true;
+                        } else if (cur().isKeyword("NO") && peek().isKeyword("INHERIT")) {
+                            at_ += 2;
+                        } else if (cur().isKeyword("NOT") && peek().isKeyword("DEFERRABLE")) {
+                            at_ += 2;
+                        } else if (acceptKeyword("DEFERRABLE")) {
+                        } else if (acceptKeyword("INITIALLY")) {
+                            acceptKeyword("DEFERRED") || acceptKeyword("IMMEDIATE");
+                        } else {
+                            break;
+                        }
+                    }
+                    if (s.notValid && s.constraint.kind != TableConstraint::Kind::Check &&
+                        s.constraint.kind != TableConstraint::Kind::ForeignKey)
+                        throw Error(ErrorCode::Unsupported, "only CHECK and FOREIGN KEY constraints can be NOT VALID");
+                    out.push_back(pgNode(std::move(s), begin));
+                    continue;
+                }
                 acceptKeyword("COLUMN");
                 s.ifExists = acceptIfNotExists();
                 s.action = AlterTableStmt::Action::AddColumn;
@@ -1391,14 +1493,31 @@
                 s.def = columnDef();
                 s.defEnd = prevEnd();
             } else if (acceptKeyword("DROP")) {
-                if (cur().isKeyword("CONSTRAINT"))
-                    throw Error(ErrorCode::Unsupported, "ALTER TABLE ... DROP CONSTRAINT is not supported");
+                if (acceptKeyword("CONSTRAINT")) {
+                    s.action = AlterTableStmt::Action::DropConstraint;
+                    s.ifExists = acceptIfExists();
+                    s.column = name();
+                    acceptKeyword("CASCADE") || acceptKeyword("RESTRICT");
+                    out.push_back(pgNode(std::move(s), begin));
+                    continue;
+                }
                 acceptKeyword("COLUMN");
                 s.ifExists = acceptIfExists();
                 s.action = AlterTableStmt::Action::DropColumn;
                 s.column = name();
                 acceptKeyword("CASCADE") || acceptKeyword("RESTRICT");
+            } else if (acceptKeyword("VALIDATE")) {
+                expectKeyword("CONSTRAINT");
+                s.action = AlterTableStmt::Action::ValidateConstraint;
+                s.column = name();
             } else if (acceptKeyword("ALTER")) {
+                if (cur().isKeyword("CONSTRAINT")) {
+                    // ALTER CONSTRAINT name [NOT] DEFERRABLE ...: every check here is immediate.
+                    while (cur().kind != Tok::End && !cur().isPunct(";") && !cur().isPunct(","))
+                        ++at_;
+                    emitStep(out, ScriptStep::Kind::Nop);
+                    continue;
+                }
                 if (!pgAlterColumn(s)) {
                     // SET STATISTICS, SET STORAGE, SET (options), RESET (options): how PostgreSQL stores the column.
                     while (cur().kind != Tok::End && !cur().isPunct(";") && !cur().isPunct(","))
@@ -1489,7 +1608,9 @@
         if (!cur().isKeyword("DECLARE") && !cur().isKeyword("BEGIN"))
             fail();
         plBlock(out, std::move(label));
-        acceptPunct(";");
+        // END's ';' is optional: the one after the closing $$ belongs to the statement.
+        if (at_ < end)
+            acceptPunct(";");
         if (at_ != end)
             fail();
     }

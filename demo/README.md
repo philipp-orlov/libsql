@@ -15,6 +15,14 @@ give the same results on it. Give it the reports of `sales_demo.sqldb`:
 sql demo/sales_demo_mssql.sqldb --listen 8080 --reports demo/sales_demo.sqldb.reports --tds 1433
 ```
 
+A `sql` tool built for PostgreSQL (`-DSQL_DIALECT=postgresql`) opens `sales_demo_postgresql.sqldb` the same way: the
+same data with PostgreSQL types (`INTEGER`, `VARCHAR`, `NUMERIC(18,2)`, `DATE`) and a view written with `EXTRACT` and
+`to_char`.
+
+```
+sql demo/sales_demo_postgresql.sqldb --listen 8080 --reports demo/sales_demo.sqldb.reports
+```
+
 Open <http://127.0.0.1:8080/> and choose the **Reports** tab (or <http://127.0.0.1:8080/reports> for the customer view). The reports are in
 `sales_demo.sqldb.reports/`, where the tool looks for them by default; **Report Designer** edits them. (The tool locks the database file: work
 on a copy if you want to keep the original untouched.)
@@ -56,7 +64,8 @@ The database file is about 1 MB.
 writes the report definitions, which are plain JSON you can also edit by hand or in the designer.
 
 ```
-./build.sh path/to/sql [path/to/mssql/sql]   # generate.py, then sql sales_demo.sqldb -f sales_demo.sql
-                                            # with a mssql build of the tool, also sales_demo_mssql.sqldb
+./build.sh path/to/sql [path/to/mssql/sql] [path/to/postgresql/sql]
+        # generate.py, then sql sales_demo.sqldb -f sales_demo.sql; with a mssql build of the tool, also
+        # sales_demo_mssql.sqldb, and with a postgresql build, sales_demo_postgresql.sqldb
 python3 make_reports.py
 ```

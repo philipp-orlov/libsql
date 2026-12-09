@@ -24,12 +24,13 @@ const EMPTY_SCHEMA: Schema = { tables: [], views: [], indexes: [], triggers: [] 
 export const SERVER_INFO_PATH = '/api/v1/server';
 
 /** The server's dialect and TDS server; a server without the route is of the SQLite dialect and has none. */
-async function serverInfo(): Promise<{ dialect: 'sqlite' | 'mssql'; tds: TdsInfo | null }> {
+async function serverInfo(): Promise<{ dialect: 'sqlite' | 'mssql' | 'postgresql'; tds: TdsInfo | null }> {
   try {
     const reply = await fetch(SERVER_INFO_PATH, { cache: 'no-store' });
     if (reply.ok) {
       const info = (await reply.json()) as { dialect?: string; tds?: TdsInfo | null };
-      return { dialect: info.dialect === 'mssql' ? 'mssql' : 'sqlite', tds: info.tds ?? null };
+      const dialect = info.dialect === 'mssql' || info.dialect === 'postgresql' ? info.dialect : 'sqlite';
+      return { dialect, tds: info.tds ?? null };
     }
   } catch {
     // an older server, or none: the defaults

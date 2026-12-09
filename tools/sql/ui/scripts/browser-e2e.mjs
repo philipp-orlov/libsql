@@ -3,7 +3,8 @@
 // is opened with sub-protocol librpc.v1 and the database's tables show up on the page, so the front end's RPC
 // client works in a browser, not just under Node. A build with the TDS server (SQL_DIALECT=mssql) also serves the
 // database over TDS: the page names the TDS address and the dialect, and a batch shows each of its result sets and its
-// PRINT messages in Execute SQL.
+// PRINT messages in Execute SQL. A PostgreSQL build (SQL_DIALECT=postgresql): the page names the dialect, and Execute SQL
+// runs a DO block whose $$ body has semicolons in it.
 //   node scripts/browser-e2e.mjs path/to/sql [path/to/chrome]    (or CHROME_BIN)
 import { spawn, spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
@@ -134,5 +135,25 @@ if (tdsPort) {
     fs.writeFileSync(process.env.SQL_SCREENSHOT, Buffer.from(shot.result.data, 'base64'));
   }
   console.log('Execute SQL shows each result set of a batch and its messages: ok');
+}
+const info = await (await fetch(`http://127.0.0.1:${port}/api/v1/server`)).json();
+if (info.dialect === 'postgresql') {
+  assert(text.includes('PostgreSQL'), `the page does not name the dialect; it shows: ${text.slice(-300)}`);
+  console.log('the page names the dialect: ok');
+  const clickText = async label =>
+    evaluate(`(() => { const e = [...document.querySelectorAll('[role=tab], button')].find(b => b.innerText.trim().endsWith(${JSON.stringify(label)})); if (e) e.click(); return !!e; })()`);
+  assert(await clickText('Execute SQL'), 'no Execute SQL tab');
+  await sleep(300);
+  await evaluate("document.querySelector('.cm-content').focus()");
+  await send('Input.insertText', {
+    text: "DO $$ BEGIN INSERT INTO zebra_stripes VALUES (4, 'dollar;quoted'); END $$; SELECT name FROM zebra_stripes WHERE id = 4",
+  });
+  assert(await clickText('Execute'), 'no Execute button');
+  for (let i = 0; i < 100 && !text.includes('dollar;quoted'); i++) {
+    await sleep(100);
+    text = (await evaluate('document.body.innerText')) ?? '';
+  }
+  assert(text.includes('dollar;quoted'), `the DO block's row is not shown: ${text.slice(-400)}`);
+  console.log('Execute SQL runs a DO block with a $$ body: ok');
 }
 await finish(0);

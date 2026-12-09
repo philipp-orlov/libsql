@@ -6,6 +6,7 @@
 
 #include "internal/lexer.hpp"
 
+#include <cctype>
 
 #include "internal/cnumeric.hpp"
 #include "internal/dialect.hpp"
@@ -660,8 +661,57 @@ void tokenizeInto(std::string_view text, std::vector<Token>& out)
     out.push_back(std::move(end));
 }
 
+namespace {
+
+/// PostgreSQL: whether `text` ends inside a dollar-quoted string ($$ ... or $tag$ ...), outside quotes and comments.
+bool inDollarQuote(std::string_view text)
+{
+    const auto tagChar = [](char ch) {
+        return std::isalnum(static_cast<unsigned char>(ch)) || ch == '_' || static_cast<unsigned char>(ch) >= 0x80;
+    };
+    for (std::size_t i = 0; i < text.size();) {
+        const char ch = text[i];
+        if (ch == '\'' || ch == '"') {
+            const std::size_t close = text.find(ch, i + 1);
+            if (close == std::string_view::npos)
+                return false;
+            i = close + 1;
+        } else if (ch == '-' && i + 1 < text.size() && text[i + 1] == '-') {
+            const std::size_t nl = text.find('\n', i);
+            i = nl == std::string_view::npos ? text.size() : nl + 1;
+        } else if (ch == '/' && i + 1 < text.size() && text[i + 1] == '*') {
+            const std::size_t close = text.find("*/", i + 2);
+            i = close == std::string_view::npos ? text.size() : close + 2;
+        } else if (ch == '$' && (i == 0 || !tagChar(text[i - 1]))) {
+            std::size_t j = i + 1;
+            if (j < text.size() && std::isdigit(static_cast<unsigned char>(text[j]))) {
+                i = j;  // $1: a parameter
+                continue;
+            }
+            while (j < text.size() && tagChar(text[j]))
+                ++j;
+            if (j >= text.size() || text[j] != '$') {
+                i = j;
+                continue;
+            }
+            const std::string_view tag = text.substr(i, j + 1 - i);
+            const std::size_t close = text.find(tag, j + 1);
+            if (close == std::string_view::npos)
+                return true;
+            i = close + tag.size();
+        } else {
+            ++i;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
 bool isCompleteStatement(std::string_view text)
 {
+    if (kPostgresql && inDollarQuote(text))
+        return false;
     // A token-level version of sqlite3_complete: track whether the last
     // significant token is a ';' outside a CREATE TRIGGER body.
     std::vector<Token> toks;

@@ -29,7 +29,7 @@ export interface DatabaseInfo extends Pending {
   /** Function names for the SQL editor to offer. */
   functions: string[];
   /** The SQL dialect of the server's build; sqlite when it does not say. */
-  dialect?: 'sqlite' | 'mssql';
+  dialect?: 'sqlite' | 'mssql' | 'postgresql';
   /** Where SQL Server clients reach the same database (sql --tds), if they can. */
   tds?: TdsInfo | null;
 }

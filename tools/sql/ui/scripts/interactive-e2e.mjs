@@ -3,7 +3,8 @@
 // switches a series off, a table sorted by a click on its heading and a group folded by a click on its heading; in the
 // designer, a click on an item of the preview that opens it, a field dragged onto a shelf, and undo.
 //   node scripts/interactive-e2e.mjs path/to/sql path/to/chrome path/to/demo [database]
-// database: the demo database's name, sales_demo (default) or sales_demo_mssql (a build with SQL_DIALECT=mssql); the
+// database: the demo database's name, sales_demo (default), sales_demo_mssql (a build with SQL_DIALECT=mssql) or
+// sales_demo_postgresql (SQL_DIALECT=postgresql); the
 // reports are those of sales_demo either way.
 import { spawn } from 'node:child_process';
 import assert from 'node:assert/strict';

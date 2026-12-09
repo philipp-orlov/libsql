@@ -19,6 +19,8 @@ constexpr char kObject = 'o';
 constexpr char kTrigger = 'g';
 constexpr char kRoutine = 'R';
 constexpr char kSequence = 'a';
+constexpr char kSeqDef = 'Q';    ///< CREATE SEQUENCE: the options
+constexpr char kSeqValue = 'w';  ///< the value of a sequence, by id
 constexpr char kPragma = 'p';
 constexpr char kVersion = 'v';
 constexpr char kNextId = 'n';
@@ -76,6 +78,49 @@ Record decodeRecord(std::string_view in)
     r.id = getVarint(in);
     r.sql = getString(in);
     return r;
+}
+
+std::uint64_t zigzag(std::int64_t v) noexcept
+{
+    return (std::uint64_t(v) << 1) ^ std::uint64_t(v >> 63);
+}
+
+std::int64_t unzigzag(std::uint64_t u) noexcept
+{
+    return std::int64_t(u >> 1) ^ -std::int64_t(u & 1);
+}
+
+/// A sequence's options, as the text of its record: varints, then the owning column.
+std::string encodeSequence(const Sequence& q)
+{
+    std::string out;
+    putVarint(out, zigzag(q.increment));
+    putVarint(out, zigzag(q.minValue));
+    putVarint(out, zigzag(q.maxValue));
+    putVarint(out, zigzag(q.start));
+    putVarint(out, zigzag(q.cache));
+    putVarint(out, q.cycle ? 1 : 0);
+    putVarint(out, q.bits);
+    putString(out, q.ownerColumn);
+    return out;
+}
+
+Sequence decodeSequence(Record& r)
+{
+    Sequence q;
+    q.name = std::move(r.name);
+    q.ownerTable = std::move(r.table);
+    q.id = r.id;
+    std::string_view in = r.sql;
+    q.increment = unzigzag(getVarint(in));
+    q.minValue = unzigzag(getVarint(in));
+    q.maxValue = unzigzag(getVarint(in));
+    q.start = unzigzag(getVarint(in));
+    q.cache = unzigzag(getVarint(in));
+    q.cycle = getVarint(in) != 0;
+    q.bits = std::uint8_t(getVarint(in));
+    q.ownerColumn = getString(in);
+    return q;
 }
 
 std::int64_t readInt(const nosql::Db& db, std::string_view key, std::int64_t fallback)
@@ -211,6 +256,11 @@ std::shared_ptr<const Schema> loadSchema(nosql::Txn& txn)
         routine->function = r.kind == 'F';
         routine->id = r.id;
         s->routines.push_back(std::move(routine));
+    }
+    for (auto [key, value] : db.prefix(nosql::Slice(&kSeqDef, 1))) {
+        (void)key;
+        Record r = decodeRecord(viewOf(value));
+        s->sequences.push_back(std::make_unique<Sequence>(decodeSequence(r)));
     }
     std::sort(s->triggers.begin(), s->triggers.end(),
               [](const auto& a, const auto& b) { return a->id < b->id; });
@@ -411,6 +461,13 @@ void Catalog::dropTable(std::string_view name)
     }
     for (const std::string& n : triggers)
         dropTrigger(n);
+    std::vector<std::string> owned;
+    for (const auto& q : s.sequences) {
+        if (equalsNoCase(q->ownerTable, name))
+            owned.push_back(q->name);
+    }
+    for (const std::string& n : owned)
+        dropSequence(n);
     for (auto it = s.tables.begin(); it != s.tables.end(); ++it) {
         if (!equalsNoCase((*it)->name, name))
             continue;
@@ -455,6 +512,58 @@ void Catalog::dropRoutine(std::string_view name)
     }
 }
 
+void Catalog::addSequence(Sequence q)
+{
+    Schema& s = edit();
+    putObject(kSeqDef, q.name, 'S', q.ownerTable, q.id, encodeSequence(q));
+    s.sequences.push_back(std::make_unique<Sequence>(std::move(q)));
+}
+
+void Catalog::dropSequence(std::string_view name)
+{
+    Schema& s = edit();
+    for (auto it = s.sequences.begin(); it != s.sequences.end(); ++it) {
+        if (equalsNoCase((*it)->name, name)) {
+            eraseObject(kSeqDef, (*it)->name);
+            meta(true).erase(sliceOf(idKey(kSeqValue, (*it)->id)));
+            s.sequences.erase(it);
+            return;
+        }
+    }
+}
+
+void Catalog::replaceSequence(std::string_view oldName, Sequence q)
+{
+    Schema& s = edit();
+    for (auto& it : s.sequences) {
+        if (equalsNoCase(it->name, oldName)) {
+            if (!equalsNoCase(oldName, q.name))
+                eraseObject(kSeqDef, it->name);
+            putObject(kSeqDef, q.name, 'S', q.ownerTable, q.id, encodeSequence(q));
+            *it = std::move(q);
+            return;
+        }
+    }
+}
+
+std::pair<std::int64_t, bool> Catalog::sequenceValue(const Sequence& q)
+{
+    if (const auto raw = meta().get(sliceOf(idKey(kSeqValue, q.id)))) {
+        std::string_view in = viewOf(*raw);
+        const std::int64_t v = unzigzag(getVarint(in));
+        return {v, !in.empty() && in[0] != 0};
+    }
+    return {q.start, false};
+}
+
+void Catalog::setSequenceValue(const Sequence& q, std::int64_t value, bool called)
+{
+    std::string out;
+    putVarint(out, zigzag(value));
+    out.push_back(called ? 1 : 0);
+    meta(true).put(sliceOf(idKey(kSeqValue, q.id)), sliceOf(out));
+}
+
 void Catalog::dropTrigger(std::string_view name)
 {
     Schema& s = edit();
@@ -477,6 +586,15 @@ void Catalog::replaceTable(std::string_view oldName, Table t)
         t.id = p->id;
         t.dataDb = p->dataDb;
         putObject(kObject, t.name, 't', t.name, t.id, t.sql);
+        // A renamed table keeps its sequences (OWNED BY).
+        if (!equalsNoCase(oldName, t.name)) {
+            for (auto& q : s.sequences) {
+                if (equalsNoCase(q->ownerTable, oldName)) {
+                    q->ownerTable = t.name;
+                    putObject(kSeqDef, q->name, 'S', q->ownerTable, q->id, encodeSequence(*q));
+                }
+            }
+        }
         *p = std::move(t);
         break;
     }

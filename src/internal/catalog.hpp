@@ -63,6 +63,7 @@ public:
         return schema_->findTrigger(name);
     }
     const Routine* findRoutine(std::string_view name) const noexcept { return schema_->findRoutine(name); }
+    const Sequence* findSequence(std::string_view name) const noexcept { return schema_->findSequence(name); }
 
     // --- DDL: each writes its records and edits this transaction's schema ---
     std::uint64_t newId();
@@ -76,6 +77,14 @@ public:
     void dropTrigger(std::string_view name);
     void addRoutine(Routine r);
     void dropRoutine(std::string_view name);
+    void addSequence(Sequence q);
+    void dropSequence(std::string_view name);  ///< and its value
+    /// New options, or a new name (ALTER SEQUENCE); the value stays.
+    void replaceSequence(std::string_view oldName, Sequence q);
+    /// The value a sequence is at, and whether nextval() has returned it (setval's is_called). A new sequence is at
+    /// its start, not yet returned.
+    std::pair<std::int64_t, bool> sequenceValue(const Sequence& q);
+    void setSequenceValue(const Sequence& q, std::int64_t value, bool called);
     /// Replaces a table's definition (ALTER TABLE): same id and data.
     void replaceTable(std::string_view oldName, Table t);
     void replaceIndex(std::string_view oldName, Index ix);

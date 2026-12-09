@@ -5,7 +5,7 @@
       <mat-label>Table name</mat-label>
       <input matInput #tableName [value]="name()" (input)="name.set(tableName.value)" />
     </mat-form-field>
-    @if (dialect !== 'mssql') {
+    @if (dialect === 'sqlite') {
       <mat-checkbox [checked]="withoutRowid()" (change)="withoutRowid.set($event.checked)">Without rowid</mat-checkbox>
       <mat-checkbox [checked]="strict()" (change)="strict.set($event.checked)">Strict</mat-checkbox>
     }

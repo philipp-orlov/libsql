@@ -460,6 +460,145 @@ TEST(alterColumnChangesTypeDefaultAndNullability)
     CHECK_EQ(only(db.exec("SELECT typeof(id) FROM p WHERE v = 'a'")), "text");
 }
 
+TEST(sequencesGiveNumbers)
+{
+    tst::Scratch scratch("pg-sequences");
+    Database db = scratch.open();
+    db.exec("CREATE SEQUENCE s START WITH 10 INCREMENT BY 5");
+    CHECK_THROWS(db.exec("SELECT currval('s')"), ErrorCode::Runtime);
+    CHECK_EQ(flatten(db.exec("SELECT nextval('s'), nextval('s'), currval('s'), lastval()")), "10|15|15|15");
+    CHECK_EQ(only(db.exec("SELECT setval('public.s', 100)")), "100");
+    CHECK_EQ(only(db.exec("SELECT nextval('\"s\"')")), "105");
+    CHECK_EQ(flatten(db.exec("SELECT setval('s', 7, false), nextval('s')")), "7|7");
+    db.exec("ALTER SEQUENCE s RESTART");
+    CHECK_EQ(only(db.exec("SELECT nextval('s')")), "10");
+    CHECK_THROWS(db.exec("CREATE SEQUENCE s"), ErrorCode::TableExists);
+    db.exec("CREATE SEQUENCE IF NOT EXISTS s");
+    // Bounds and CYCLE.
+    db.exec("CREATE SEQUENCE down INCREMENT -1 MINVALUE 1 MAXVALUE 3 CYCLE");
+    CHECK_EQ(flatten(db.exec("SELECT nextval('down'), nextval('down'), nextval('down'), nextval('down')")), "3|2|1|3");
+    db.exec("CREATE SEQUENCE small AS smallint MAXVALUE 2");
+    CHECK_EQ(flatten(db.exec("SELECT nextval('small'), nextval('small')")), "1|2");
+    CHECK_THROWS(db.exec("SELECT nextval('small')"), ErrorCode::Runtime);
+    CHECK_THROWS(db.exec("SELECT setval('small', 0)"), ErrorCode::Runtime);
+    CHECK_THROWS(db.exec("CREATE SEQUENCE bad AS smallint MAXVALUE 40000"), ErrorCode::Runtime);
+    // A DEFAULT that takes the next value; a sequence owned by a column goes with its table.
+    db.exec("CREATE TABLE orders (id BIGINT DEFAULT nextval('order_ids') PRIMARY KEY, item TEXT)");
+    db.exec("CREATE SEQUENCE order_ids START 1000 OWNED BY orders.id");
+    db.exec("INSERT INTO orders (item) VALUES ('a'), ('b')");
+    CHECK_EQ(flatten(db.exec("SELECT id FROM orders ORDER BY id")), "1000;1001");
+    CHECK_EQ(only(db.exec("SELECT pg_get_serial_sequence('orders', 'id')")), "public.order_ids");
+    // A SERIAL column has its implicit sequence: nextval() takes a key the next insert will not.
+    db.exec("CREATE TABLE t (id SERIAL PRIMARY KEY, v TEXT)");
+    db.exec("INSERT INTO t (v) VALUES ('a')");
+    CHECK_EQ(flatten(db.exec("SELECT pg_get_serial_sequence('t', 'id'), nextval('t_id_seq')")), "public.t_id_seq|2");
+    CHECK_EQ(only(db.exec("INSERT INTO t (v) VALUES ('b') RETURNING id")), "3");
+    // The value moves in the transaction: a rolled-back savepoint takes back what it gave.
+    db.exec("BEGIN");
+    CHECK_EQ(only(db.exec("SELECT nextval('s')")), "15");
+    db.exec("SAVEPOINT a");
+    CHECK_EQ(only(db.exec("SELECT nextval('s')")), "20");
+    db.exec("ROLLBACK TO SAVEPOINT a");
+    CHECK_EQ(only(db.exec("SELECT nextval('s')")), "20");
+    db.exec("COMMIT");
+    db.exec("ALTER SEQUENCE s RENAME TO s2");
+    db.exec("ALTER SEQUENCE s2 INCREMENT BY 1 OWNER TO someone");
+    CHECK_THROWS(db.exec("DROP SEQUENCE s2, nosuch"), ErrorCode::NoSuchTable);
+    // The sequences and their values are kept across a reopen.
+    db = Database();
+    db = scratch.open();
+    CHECK_EQ(only(db.exec("SELECT nextval('s2')")), "21");
+    db.exec("INSERT INTO orders (item) VALUES ('c')");
+    CHECK_EQ(only(db.exec("SELECT max(id) FROM orders")), "1002");
+    db.exec("DROP TABLE orders");
+    CHECK_THROWS(db.exec("SELECT nextval('order_ids')"), ErrorCode::NoSuchTable);
+    db.exec("DROP SEQUENCE IF EXISTS s2, nosuch");
+    CHECK_THROWS(db.exec("SELECT nextval('s2')"), ErrorCode::NoSuchTable);
+    CHECK_EQ(only(db.exec("PRAGMA integrity_check")), "ok");
+}
+
+TEST(constraintsAreAddedAndDropped)
+{
+    tst::Scratch scratch("pg-constraints");
+    Database db = scratch.open();
+    db.exec("CREATE TABLE parent (id INT, code TEXT)");
+    db.exec("INSERT INTO parent VALUES (1, 'a'), (2, 'b')");
+    db.exec("CREATE INDEX parent_code ON parent (code)");
+    db.exec("CREATE TABLE log (id INT)");
+    db.exec("CREATE TRIGGER parent_log AFTER INSERT ON parent BEGIN INSERT INTO log VALUES (new.id); END");
+    // A primary key: the rows move to a table keyed by it; indexes and triggers stay.
+    db.exec("ALTER TABLE parent ADD PRIMARY KEY (id)");
+    CHECK_EQ(only(db.exec("SELECT sql FROM sqlite_master WHERE name = 'parent'")),
+             "CREATE TABLE parent (id INT, code TEXT, PRIMARY KEY (id))");
+    CHECK_THROWS(db.exec("INSERT INTO parent VALUES (1, 'x')"), ErrorCode::ConstraintViolation);
+    db.exec("INSERT INTO parent VALUES (3, 'c')");
+    CHECK_EQ(only(db.exec("SELECT count(*) FROM log")), "1");
+    CHECK_EQ(only(db.exec("SELECT count(*) FROM sqlite_master WHERE name = 'parent_code'")), "1");
+    CHECK_THROWS(db.exec("ALTER TABLE parent ADD PRIMARY KEY (code)"), ErrorCode::InvalidArgument);
+    // UNIQUE: a unique index of the constraint's name.
+    db.exec("ALTER TABLE parent ADD UNIQUE (code)");
+    CHECK_EQ(only(db.exec("SELECT count(*) FROM sqlite_master WHERE name = 'parent_code_key'")), "1");
+    CHECK_THROWS(db.exec("INSERT INTO parent VALUES (4, 'a')"), ErrorCode::ConstraintViolation);
+    // FOREIGN KEY and CHECK: checked against the rows unless NOT VALID; VALIDATE checks them later.
+    db.exec("CREATE TABLE child (id SERIAL PRIMARY KEY, pid INT, qty INT)");
+    db.exec("INSERT INTO child (pid, qty) VALUES (1, 5), (9, -1)");
+    CHECK_THROWS(db.exec("ALTER TABLE child ADD CONSTRAINT child_parent FOREIGN KEY (pid) REFERENCES parent (id)"),
+                 ErrorCode::ConstraintViolation);
+    db.exec("ALTER TABLE child ADD CONSTRAINT child_parent FOREIGN KEY (pid) REFERENCES parent (id) NOT VALID");
+    CHECK_THROWS(db.exec("ALTER TABLE child VALIDATE CONSTRAINT child_parent"), ErrorCode::ConstraintViolation);
+    CHECK_THROWS(db.exec("INSERT INTO child (pid, qty) VALUES (8, 1)"), ErrorCode::ConstraintViolation);
+    CHECK_THROWS(db.exec("ALTER TABLE child ADD CHECK (qty > 0)"), ErrorCode::ConstraintViolation);
+    db.exec("ALTER TABLE child ADD CHECK (qty > 0) NOT VALID");
+    CHECK_THROWS(db.exec("INSERT INTO child (pid, qty) VALUES (1, 0)"), ErrorCode::ConstraintViolation);
+    db.exec("DELETE FROM child WHERE pid = 9");
+    db.exec("ALTER TABLE child VALIDATE CONSTRAINT child_parent, VALIDATE CONSTRAINT child_qty_check");
+    CHECK_THROWS(db.exec("ALTER TABLE child ADD FOREIGN KEY (qty) REFERENCES log (id)"), ErrorCode::InvalidArgument);
+    // The parent's key cannot go while a foreign key needs it.
+    CHECK_THROWS(db.exec("ALTER TABLE parent DROP CONSTRAINT parent_pkey"), ErrorCode::InvalidArgument);
+    db.exec("ALTER TABLE child RENAME CONSTRAINT child_qty_check TO qty_positive");
+    CHECK_EQ(only(db.exec("SELECT sql FROM sqlite_master WHERE name = 'child'")),
+             "CREATE TABLE child (id SERIAL PRIMARY KEY, pid INT, qty INT, CONSTRAINT child_parent FOREIGN KEY (pid) "
+             "REFERENCES parent (id), CONSTRAINT qty_positive CHECK (qty > 0))");
+    db.exec("ALTER TABLE child DROP CONSTRAINT child_parent, DROP CONSTRAINT qty_positive, "
+            "DROP CONSTRAINT IF EXISTS no_such");
+    CHECK_THROWS(db.exec("ALTER TABLE child DROP CONSTRAINT no_such"), ErrorCode::NoSuchIndex);
+    CHECK_EQ(only(db.exec("SELECT sql FROM sqlite_master WHERE name = 'child'")),
+             "CREATE TABLE child (id SERIAL PRIMARY KEY, pid INT, qty INT)");
+    db.exec("INSERT INTO child (pid, qty) VALUES (7, -7)");
+    db.exec("ALTER TABLE parent DROP CONSTRAINT parent_pkey, DROP CONSTRAINT parent_code_key");
+    db.exec("INSERT INTO parent VALUES (1, 'a')");
+    CHECK_EQ(only(db.exec("SELECT count(*) FROM parent")), "4");
+    // Column constraints have their names too.
+    db.exec("CREATE TABLE item (sku TEXT CONSTRAINT sku_ok CHECK (length(sku) > 1), price INT CHECK (price >= 0))");
+    db.exec("ALTER TABLE item DROP CONSTRAINT item_price_check");
+    db.exec("INSERT INTO item VALUES ('ab', -1)");
+    db.exec("ALTER TABLE item DROP CONSTRAINT sku_ok");
+    db.exec("INSERT INTO item VALUES ('a', 1)");
+    CHECK_EQ(only(db.exec("PRAGMA integrity_check")), "ok");
+    db = Database();
+    db = scratch.open();
+    CHECK_EQ(only(db.exec("SELECT count(*) FROM item")), "2");
+    CHECK_EQ(only(db.exec("SELECT count(*) FROM child")), "2");
+}
+
+TEST(scriptsSplitOutsideDollarQuotes)
+{
+    // A ';' inside $$ ... $$ does not end the statement (the command line's prompt, sqlite3_complete).
+    CHECK(!sql::complete("DO $$ BEGIN INSERT INTO t VALUES (1);"));
+    CHECK(!sql::complete("CREATE FUNCTION f() RETURNS int AS $body$ BEGIN RETURN 1;"));
+    CHECK(sql::complete("DO $$ BEGIN INSERT INTO t VALUES (1); END $$;"));
+    CHECK(sql::complete("SELECT '$$';"));
+    CHECK(sql::complete("SELECT $1 + $2;"));
+    CHECK(!sql::complete("SELECT $tag$ a; b"));
+    // The ';' after the closing $$ ends the DO, with or without one after END.
+    tst::Scratch scratch("pg-dollar");
+    Database db = scratch.open();
+    db.exec("CREATE TABLE t (v TEXT)");
+    db.exec("DO $$ BEGIN INSERT INTO t VALUES ('a;'); END $$;");
+    db.exec("DO $$ BEGIN INSERT INTO t VALUES ('b'); END; $$;");
+    CHECK_EQ(flatten(db.exec("SELECT v FROM t ORDER BY v")), "a;;b");
+}
+
 int main()
 {
     return tst::runAll("postgres");

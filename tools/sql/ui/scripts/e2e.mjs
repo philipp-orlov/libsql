@@ -327,7 +327,7 @@ await assert.rejects(storage.loadPage(conn, 99999999), /beyond the last page/);
 await assert.rejects(storage.loadPage(conn, 1.5), /bad page number/);
 ok('bad page numbers are refused');
 
-// ---- every result set of a batch, and its messages (a build of the Transact-SQL dialect has batches)
+// ---- every result set of a batch, and its messages (the Transact-SQL and the PostgreSQL builds have batches)
 const info = await (await fetch(`http://127.0.0.1:${port}/api/v1/server`)).json();
 assert.equal(info.tds, null);
 if (info.dialect === 'mssql') {
@@ -336,6 +336,12 @@ if (info.dialect === 'mssql') {
   assert.deepEqual(all.done.messages, ['first', 'second']);
   assert.equal(all.view, all.views[1]);
   ok('a batch gives every result set and its messages');
+} else if (info.dialect === 'postgresql') {
+  const all = await socket.execAll("DO $$ BEGIN RAISE NOTICE 'first;'; END $$; SELECT 1 AS a; SELECT 2 AS b");
+  assert.deepEqual(all.views.map(v => [v.columns, v.rowCount]), [[['a'], 1], [['b'], 1]]);
+  assert.deepEqual(all.done.messages, ['first;']);
+  assert.equal(all.view, all.views[1]);
+  ok('a batch with a DO block gives every result set and its notices');
 } else {
   assert.equal(info.dialect, 'sqlite');
   const one = await socket.execAll('SELECT 1 AS a; SELECT 2 AS b');

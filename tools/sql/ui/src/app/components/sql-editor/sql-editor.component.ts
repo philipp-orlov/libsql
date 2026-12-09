@@ -1,6 +1,6 @@
 import { autocompletion, closeBrackets, closeBracketsKeymap, completionKeymap } from '@codemirror/autocomplete';
 import { defaultKeymap, history, historyKeymap } from '@codemirror/commands';
-import { MSSQL, SQLDialect, SQLite, sql } from '@codemirror/lang-sql';
+import { MSSQL, PostgreSQL, SQLDialect, SQLite, sql } from '@codemirror/lang-sql';
 import { bracketMatching, defaultHighlightStyle, syntaxHighlighting } from '@codemirror/language';
 import { Compartment, EditorState, Extension } from '@codemirror/state';
 import { EditorView, highlightActiveLine, keymap, lineNumbers, placeholder } from '@codemirror/view';
@@ -27,8 +27,8 @@ export class SqlEditorComponent implements AfterViewInit, OnDestroy {
   readonly value = model('');
   readonly schema = input<Schema>({ tables: [], views: [], indexes: [], triggers: [] });
   readonly functions = input<string[]>([]);
-  /** The server's dialect: Transact-SQL keywords, @variables and [names] for mssql. */
-  readonly dialect = input<'sqlite' | 'mssql'>('sqlite');
+  /** The server's dialect: Transact-SQL keywords, @variables and [names] for mssql; $$ strings for postgresql. */
+  readonly dialect = input<'sqlite' | 'mssql' | 'postgresql'>('sqlite');
   /** Ctrl+Enter. */
   readonly run = output<void>();
 
@@ -108,10 +108,10 @@ export class SqlEditorComponent implements AfterViewInit, OnDestroy {
     return from === to ? state.doc.toString() : state.sliceDoc(from, to);
   }
 
-  private languageExtension(schema: Schema, functions: string[], kind: 'sqlite' | 'mssql'): Extension {
+  private languageExtension(schema: Schema, functions: string[], kind: 'sqlite' | 'mssql' | 'postgresql'): Extension {
     // The list also holds operators such as ->, which are not words to complete.
     const names = functions.filter(name => /^\w+$/.test(name));
-    const base = kind === 'mssql' ? MSSQL.spec : SQLite.spec;
+    const base = kind === 'mssql' ? MSSQL.spec : kind === 'postgresql' ? PostgreSQL.spec : SQLite.spec;
     const dialect = SQLDialect.define({ ...base, builtin: [base.builtin ?? '', ...names].join(' ').trim() });
     return sql({ dialect, schema: completionSchema(schema), upperCaseKeywords: true });
   }
