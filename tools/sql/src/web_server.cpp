@@ -364,6 +364,8 @@ struct WebServer::Impl
     {
 #ifdef SQL_DIALECT_MSSQL
         std::string body = "{\"dialect\":\"mssql\",\"tds\":";
+#elif defined(SQL_DIALECT_POSTGRESQL)
+        std::string body = "{\"dialect\":\"postgresql\",\"tds\":";
 #else
         std::string body = "{\"dialect\":\"sqlite\",\"tds\":";
 #endif

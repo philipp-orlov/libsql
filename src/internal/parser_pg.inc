@@ -1608,7 +1608,9 @@
         if (!cur().isKeyword("DECLARE") && !cur().isKeyword("BEGIN"))
             fail();
         plBlock(out, std::move(label));
-        acceptPunct(";");
+        // END's ';' is optional: the one after the closing $$ belongs to the statement.
+        if (at_ < end)
+            acceptPunct(";");
         if (at_ != end)
             fail();
     }

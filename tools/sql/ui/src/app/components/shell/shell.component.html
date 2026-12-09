@@ -72,7 +72,7 @@
           TDS {{ tdsAddress() }}
         </span>
       }
-      <span>libsql {{ info.version }}{{ info.dialect === 'mssql' ? ' · Transact-SQL' : '' }}</span>
+      <span>libsql {{ info.version }}{{ info.dialect === 'mssql' ? ' · Transact-SQL' : info.dialect === 'postgresql' ? ' · PostgreSQL' : '' }}</span>
     }
   </footer>
 </div>

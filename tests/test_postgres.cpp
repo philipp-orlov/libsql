@@ -581,6 +581,24 @@ TEST(constraintsAreAddedAndDropped)
     CHECK_EQ(only(db.exec("SELECT count(*) FROM child")), "2");
 }
 
+TEST(scriptsSplitOutsideDollarQuotes)
+{
+    // A ';' inside $$ ... $$ does not end the statement (the command line's prompt, sqlite3_complete).
+    CHECK(!sql::complete("DO $$ BEGIN INSERT INTO t VALUES (1);"));
+    CHECK(!sql::complete("CREATE FUNCTION f() RETURNS int AS $body$ BEGIN RETURN 1;"));
+    CHECK(sql::complete("DO $$ BEGIN INSERT INTO t VALUES (1); END $$;"));
+    CHECK(sql::complete("SELECT '$$';"));
+    CHECK(sql::complete("SELECT $1 + $2;"));
+    CHECK(!sql::complete("SELECT $tag$ a; b"));
+    // The ';' after the closing $$ ends the DO, with or without one after END.
+    tst::Scratch scratch("pg-dollar");
+    Database db = scratch.open();
+    db.exec("CREATE TABLE t (v TEXT)");
+    db.exec("DO $$ BEGIN INSERT INTO t VALUES ('a;'); END $$;");
+    db.exec("DO $$ BEGIN INSERT INTO t VALUES ('b'); END; $$;");
+    CHECK_EQ(flatten(db.exec("SELECT v FROM t ORDER BY v")), "a;;b");
+}
+
 int main()
 {
     return tst::runAll("postgres");

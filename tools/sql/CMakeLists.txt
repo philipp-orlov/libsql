@@ -121,9 +121,12 @@ if(SQL_TOOL_WEB)
                 add_test(NAME web_ui_reports COMMAND ${SQL_NODE} scripts/reports-e2e.mjs $<TARGET_FILE:sql_cli> ${SQL_CHROME}
                          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/ui)
                 set_tests_properties(web_ui_reports PROPERTIES TIMEOUT 180)
-                # The demo database of the build's dialect: sales_demo, or sales_demo_mssql (the same data in Transact-SQL).
+                # The demo database of the build's dialect: sales_demo, sales_demo_mssql (the same data in Transact-SQL)
+                # or sales_demo_postgresql.
                 if(SQL_DIALECT STREQUAL "mssql")
                     set(SQL_DEMO_DATABASE sales_demo_mssql)
+                elseif(SQL_DIALECT STREQUAL "postgresql")
+                    set(SQL_DEMO_DATABASE sales_demo_postgresql)
                 else()
                     set(SQL_DEMO_DATABASE sales_demo)
                 endif()

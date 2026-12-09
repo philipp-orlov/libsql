@@ -4,6 +4,7 @@ every time (fixed seed). Build the database with build.sh. Every company, person
 
     python3 generate.py > sales_demo.sql
     python3 generate.py --dialect mssql > sales_demo_mssql.sql    # the same data in Transact-SQL (SQL_DIALECT=mssql)
+    python3 generate.py --dialect postgresql > sales_demo_postgresql.sql    # in PostgreSQL (SQL_DIALECT=postgresql)
 """
 import datetime
 import math
@@ -13,8 +14,9 @@ import sys
 from assets import ICONS, LOGO, TAGLINES, svg_uri, tile
 
 MSSQL = sys.argv[1:] == ['--dialect', 'mssql']
-if sys.argv[1:] and not MSSQL:
-    sys.exit('usage: generate.py [--dialect mssql]')
+POSTGRESQL = sys.argv[1:] == ['--dialect', 'postgresql']
+if sys.argv[1:] and not MSSQL and not POSTGRESQL:
+    sys.exit('usage: generate.py [--dialect mssql | --dialect postgresql]')
 
 rnd = random.Random(2026)
 TODAY = datetime.date(2026, 10, 29)  # the demo's "now": the newest orders are still pending
@@ -310,7 +312,52 @@ LEFT JOIN employees e ON e.id = o.rep_id
 WHERE o.status <> 'Cancelled';
 GO
 '''
-print(MSSQL_SCHEMA if MSSQL else '''CREATE TABLE employees(
+# And in PostgreSQL.
+POSTGRESQL_SCHEMA = '''CREATE TABLE employees(
+  id INTEGER PRIMARY KEY, name VARCHAR(100) NOT NULL, title VARCHAR(100), region VARCHAR(50) NOT NULL, hired DATE,
+  annual_quota NUMERIC(18,2));
+CREATE TABLE customers(
+  id INTEGER PRIMARY KEY, name VARCHAR(200) NOT NULL UNIQUE, country VARCHAR(100) NOT NULL, region VARCHAR(50) NOT NULL,
+  city VARCHAR(100), segment VARCHAR(50) NOT NULL, industry VARCHAR(100), customer_since DATE,
+  rep_id INTEGER REFERENCES employees(id), credit_limit NUMERIC(18,2), contact VARCHAR(100));
+CREATE TABLE products(
+  id INTEGER PRIMARY KEY, sku VARCHAR(40) NOT NULL UNIQUE, name VARCHAR(200) NOT NULL, category VARCHAR(50) NOT NULL,
+  unit_price NUMERIC(18,2) NOT NULL, unit_cost NUMERIC(18,2) NOT NULL);
+CREATE TABLE orders(
+  id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL REFERENCES customers(id), rep_id INTEGER REFERENCES employees(id),
+  order_date DATE NOT NULL, ship_date DATE, status VARCHAR(20) NOT NULL, channel VARCHAR(20) NOT NULL,
+  discount NUMERIC(5,2) NOT NULL DEFAULT 0);
+CREATE TABLE order_items(
+  id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL REFERENCES orders(id), product_id INTEGER NOT NULL REFERENCES products(id),
+  quantity INTEGER NOT NULL, unit_price NUMERIC(18,2) NOT NULL);
+CREATE TABLE categories(
+  name VARCHAR(50) PRIMARY KEY, color VARCHAR(20) NOT NULL, tagline VARCHAR(200), icon TEXT);
+CREATE TABLE company(
+  id INTEGER PRIMARY KEY, name VARCHAR(100) NOT NULL, tagline VARCHAR(200), logo TEXT);
+CREATE INDEX orders_by_customer ON orders(customer_id);
+CREATE INDEX orders_by_date ON orders(order_date);
+CREATE INDEX items_by_order ON order_items(order_id);
+
+-- One row per order line that counts as sales (cancelled orders do not), with everything a report groups by.
+CREATE VIEW sales AS
+SELECT i.id AS line_id, o.id AS order_id, o.order_date,
+       EXTRACT(YEAR FROM o.order_date)::integer AS year,
+       to_char(o.order_date, 'YYYY-MM') AS month,
+       'Q' || EXTRACT(QUARTER FROM o.order_date)::integer AS quarter,
+       c.id AS customer_id, c.name AS customer, c.country, c.region, c.segment, c.industry,
+       e.name AS rep, p.id AS product_id, p.category, p.name AS product,
+       i.quantity, i.unit_price, o.discount,
+       round(i.quantity * i.unit_price * (1 - o.discount), 2) AS revenue,
+       round(i.quantity * p.unit_cost, 2) AS cost,
+       o.status, o.channel
+FROM order_items i
+JOIN orders o ON o.id = i.order_id
+JOIN customers c ON c.id = o.customer_id
+JOIN products p ON p.id = i.product_id
+LEFT JOIN employees e ON e.id = o.rep_id
+WHERE o.status <> 'Cancelled';
+'''
+print(MSSQL_SCHEMA if MSSQL else POSTGRESQL_SCHEMA if POSTGRESQL else '''CREATE TABLE employees(
   id INTEGER PRIMARY KEY, name TEXT NOT NULL, title TEXT, region TEXT NOT NULL, hired TEXT, annual_quota REAL);
 CREATE TABLE customers(
   id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, country TEXT NOT NULL, region TEXT NOT NULL, city TEXT, segment TEXT NOT NULL,
