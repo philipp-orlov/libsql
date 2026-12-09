@@ -52,6 +52,15 @@
         ExprPtr top;
         ++selectNest_;
         s.cores.push_back(selectCore(&top));
+        // GROUP BY ROLLUP, CUBE and GROUPING SETS: a core for each grouping set, joined by UNION ALL.
+        const auto takeGroupingCores = [&] {
+            for (SelectCore& c : pgPendingCores_) {
+                s.ops.push_back(CompoundOp::UnionAll);
+                s.cores.push_back(std::move(c));
+            }
+            pgPendingCores_.clear();
+        };
+        takeGroupingCores();
         for (;;) {
             CompoundOp op;
             if (cur().isKeyword("UNION")) {
@@ -68,6 +77,7 @@
                 failWith("too many terms in compound SELECT");
             s.ops.push_back(op);
             s.cores.push_back(selectCore());
+            takeGroupingCores();
         }
         --selectNest_;
         if (cur().isKeyword("ORDER") && peek().isKeyword("BY")) {
@@ -198,6 +208,12 @@
             } while (acceptPunct(","));
             return core;
         }
+        // PostgreSQL grouping sets: this read is for grouping set `pass` (-1: the first read, which finds them).
+        const int pass = pgGroupingPass_;
+        pgGroupingPass_ = -1;
+        const std::size_t startToken = at_;
+        const bool intoBefore = into_;
+        PgGrouping grouping;
         if (!(kPostgresql && plpgsql_ && selectNest_ == 1 && acceptKeyword("PERFORM")))
             expectKeyword("SELECT");
         if (kPostgresql && cur().isKeyword("DISTINCT") && peek().isKeyword("ON")) {
@@ -259,9 +275,13 @@
         if (cur().isKeyword("GROUP")) {
             ++at_;
             expectKeyword("BY");
-            do
-                core.groupBy.push_back(expr());
-            while (acceptPunct(","));
+            if (kPostgresql)
+                pgGroupBy(core, pass, grouping);
+            else {
+                do
+                    core.groupBy.push_back(expr());
+                while (acceptPunct(","));
+            }
         }
         if (acceptKeyword("HAVING"))
             core.having = expr();
@@ -274,6 +294,28 @@
                 w.spec = windowDefinition();
                 core.windows.push_back(std::move(w));
             } while (acceptPunct(","));
+        }
+        if constexpr (kPostgresql) {
+            if (grouping.sets > 0 && pass < 0) {
+                // Read the core again for each grouping set.
+                const std::size_t endToken = at_;
+                const bool intoAfter = into_;
+                std::vector<SelectCore> cores;
+                for (std::size_t k = 0; k < grouping.sets; ++k) {
+                    at_ = startToken;
+                    into_ = intoBefore;
+                    pgGroupingPass_ = int(k);
+                    cores.push_back(selectCore(top));
+                }
+                at_ = endToken;
+                into_ = intoAfter;
+                for (std::size_t k = 1; k < cores.size(); ++k)
+                    pgPendingCores_.push_back(std::move(cores[k]));
+                return std::move(cores[0]);
+            }
+            if (pass >= 0)
+                pgApplyGroupingSet(core, grouping);
+            pgSetReturningColumns(core);
         }
         return core;
     }
@@ -393,6 +435,9 @@
     FromItem fromItem()
     {
         FromItem item;
+        const bool lateral = kPostgresql && cur().isKeyword("LATERAL") && (peek().isPunct("(") || peek().kind == Tok::Identifier);
+        if (lateral)
+            ++at_;
         if (acceptPunct("(")) {
             enter();
             if (cur().isKeyword("SELECT") || cur().isKeyword("VALUES") || cur().isKeyword("WITH")) {
@@ -416,6 +461,10 @@
                     while (acceptPunct(","));
                 }
                 expectPunct(")");
+                if (kPostgresql && cur().isKeyword("WITH") && peek().isKeyword("ORDINALITY")) {
+                    at_ += 2;
+                    item.ordinality = true;
+                }
                 if (kMssql && item.schema.empty() && equalsNoCase(item.name, "openjson") && cur().isKeyword("WITH") &&
                     peek().isPunct("(")) {
                     // OPENJSON ... WITH (name type 'path' [AS JSON]): the columns go in the name of the function.
@@ -450,42 +499,20 @@
             item.alias = item.name.substr(0, item.name.size() - body_.trigger.size() - 1);
         if ((kMssql || kPostgresql) && item.kind == FromItem::Kind::Subquery && !item.alias.empty() && cur().isPunct("("))
             derivedColumns(item);
-        // f(x) AS t(a): the one column of a function of one column takes the name; f(x) AS t names it t when f
-        // returns a scalar (generate_series, unnest).
-        // The column of generate_series and unnest is named as the function: (SELECT f AS a FROM f(x)) AS t.
-        if (kPostgresql && item.kind == FromItem::Kind::Function && !item.alias.empty() &&
-            (cur().isPunct("(") || (item.schema.empty() && (toLower(item.name) == "generate_series" ||
-                                                          toLower(item.name) == "unnest")))) {
-            std::string column;
+        // f(x) AS t(a, b) and t AS x(a, b): the names of the columns, in order. f(x) AS t names the one column of a
+        // function of one column t.
+        if (kPostgresql && (item.kind == FromItem::Kind::Function || item.kind == FromItem::Kind::Table) &&
+            !item.alias.empty()) {
             if (acceptPunct("(")) {
-                column = name();
-                if (acceptPunct(","))
-                    throw Error(ErrorCode::Unsupported, "a column list for a function of several columns is not supported");
+                do
+                    item.columnNames.push_back(name());
+                while (acceptPunct(","));
                 expectPunct(")");
-            } else {
-                column = item.alias;
+            } else if (item.kind == FromItem::Kind::Function) {
+                item.aliasNamesColumn = true;
             }
-            auto sel = std::make_unique<SelectStmt>();
-            SelectCore core;
-            ExprPtr c = makeExpr(ExprKind::Column);
-            c->name = toLower(item.name);
-            c->begin = c->end = prevEnd();
-            ResultColumn rc = this->column(std::move(c));
-            rc.alias = std::move(column);
-            core.columns.push_back(std::move(rc));
-            FromItem inner;
-            inner.kind = FromItem::Kind::Function;
-            inner.schema = std::move(item.schema);
-            inner.name = std::move(item.name);
-            inner.args = std::move(item.args);
-            core.from.push_back(std::move(inner));
-            sel->cores.push_back(std::move(core));
-            item.kind = FromItem::Kind::Subquery;
-            item.subquery = std::move(sel);
-            item.schema.clear();
-            item.name.clear();
-            item.args.clear();
         }
+        item.lateral = lateral;
         if (kMssql && cur().isKeyword("WITH") && peek().isPunct("(")) {
             ++at_;
             skipParenthesized();

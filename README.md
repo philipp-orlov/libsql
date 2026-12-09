@@ -1368,9 +1368,12 @@ SQLite: `x::type`, `SERIAL` and `IDENTITY`, `ILIKE`, `SIMILAR TO` and `~`, `= AN
 intervals, `ON CONFLICT`, `RETURNING`, `DELETE ... USING`, `SELECT DISTINCT ON`, `FETCH FIRST`,
 `ALTER TABLE ... ALTER COLUMN ... TYPE ... USING`, `ADD | DROP | VALIDATE | RENAME CONSTRAINT`, sequences
 (`CREATE SEQUENCE`, `nextval`, `currval`, `setval`), foreign keys that are always checked, NULLs that sort last,
-dollar-quoted strings, and the functions
-of PostgreSQL (`to_char`, `date_trunc`, `age`, `split_part`, `format`, `generate_series`, `unnest`, `string_agg`,
-...). Names fold to lower case and result columns have PostgreSQL's names (`count`, `?column?`).
+dollar-quoted strings, `LATERAL`, `WITH ORDINALITY`, set-returning functions in the select list,
+`GROUP BY ROLLUP | CUBE | GROUPING SETS`, `WITHIN GROUP`, the jsonb operators (`@>`, `?`, `#>`, `||`, `-`), and the
+functions of PostgreSQL (`to_char`, `date_trunc`, `age`, `split_part`, `format`, `generate_series`, `unnest`,
+`string_agg`, `regexp_matches`, `jsonb_each`, ...). Names fold to lower case and result columns have PostgreSQL's
+names (`count`, `?column?`). `INSERT` and `UPDATE` convert values to the column's type as PostgreSQL does
+(`varchar(n)`, `numeric(p, s)`, `smallint`, `boolean`, `date`, arrays, `jsonb`), with PostgreSQL's errors.
 
 ```sql
 CREATE TABLE accounts (id SERIAL PRIMARY KEY, owner TEXT NOT NULL, balance NUMERIC(18, 2) NOT NULL DEFAULT 0);
@@ -1400,7 +1403,7 @@ database for it.
 
 A database file belongs to the dialect that made it. [docs/postgresql.md](docs/postgresql.md) lists what the
 build reads, the types and how they are stored (`numeric` is not exact, arrays are JSON, dates are text), where
-it differs from PostgreSQL, and what is left (`ALTER TYPE`, domains, the catalog views, the wire protocol).
+it differs from PostgreSQL, and what is left (`CREATE TYPE`, domains, `MERGE`, the catalog views, the wire protocol).
 
 ## Building
 

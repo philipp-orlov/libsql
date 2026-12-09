@@ -22,6 +22,37 @@
 
 namespace sql::internal {
 
+/// PostgreSQL: the type a column converts a value to when a row is written (an assignment cast).
+struct PgStoreType
+{
+    enum Kind : std::uint8_t
+    {
+        None,
+        Int16,
+        Int32,
+        Int64,
+        Numeric,
+        Float,
+        Text,       ///< text, varchar(n), char(n): n is the length, -1 for none
+        Bool,
+        Date,
+        Timestamp,
+        Timestamptz,
+        Time,
+        Interval,
+        Uuid,
+        Json,
+        Jsonb,
+        Bytea,
+        Array,
+    };
+    Kind kind = None;
+    bool fixed = false;  ///< Text: char(n), not varchar(n)
+    std::int32_t n = -1;          ///< Text: the length
+    std::int32_t precision = -1;  ///< Numeric
+    std::int32_t scale = -1;      ///< Numeric
+};
+
 struct Column
 {
     std::string name;
@@ -39,6 +70,7 @@ struct Column
     std::string defaultSql;    ///< the DEFAULT expression's text
     bool defaultConstant = true;  ///< a literal, so `defaultValue` holds it
     Value defaultValue;
+    PgStoreType pgStore;  ///< PostgreSQL: what a written value converts to
 };
 
 struct IndexPart

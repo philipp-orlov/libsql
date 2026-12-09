@@ -1074,7 +1074,10 @@ bool nextOther(SourceNode& s, Ctx& c)
             if (cur.eof())
                 return false;
             const int hiddenStart = s.function->hiddenStart;
-            for (int i = 0; i < int(s.width); ++i) {
+            const int width = int(s.width) - (s.ordinality ? 1 : 0);
+            if (s.ordinality)
+                c.slots[s.base + std::size_t(width)].setInteger(cur.rowid());
+            for (int i = 0; i < width; ++i) {
                 if (i < hiddenStart)
                     cur.column(*c.fctx, i, c.slots[s.base + std::size_t(i)]);
                 else if (std::size_t(i - hiddenStart) < s.argv.size())

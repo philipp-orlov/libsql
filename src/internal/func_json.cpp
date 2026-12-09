@@ -2122,6 +2122,451 @@ void addJsonTable(FunctionRegistry& registry, const char* name,
     });
 }
 
+
+// ------------------------------------------------------------ PostgreSQL ----
+// jsonb operators and functions. A PostgreSQL array is a JSON array here, so the array forms of || share them.
+
+/// A document, or PostgreSQL's error for text that is not one.
+Node pgDocument(FuncContext& ctx, const Value& v)
+{
+    try {
+        return parseJsonArg(ctx, v);
+    } catch (const Error&) {
+        ctx.error("invalid input syntax for type json");
+    }
+}
+
+/// Text that holds a JSON array or object, parsed into `out`.
+bool pgContainerText(FuncContext& ctx, const Value& v, Node& out)
+{
+    if (v.type() != Type::Text)
+        return false;
+    const std::string_view t = v.text();
+    std::size_t k = 0;
+    while (k < t.size() && isSpace(t[k]))
+        ++k;
+    if (k >= t.size() || (t[k] != '[' && t[k] != '{'))
+        return false;
+    try {
+        out = JsonParser(ctx, t, false).parse();
+    } catch (const Error&) {
+        return false;
+    }
+    return out.kind == JKind::Array || out.kind == JKind::Object;
+}
+
+void pgCall(FuncContext& ctx, const char* name, std::initializer_list<const Value*> args, Value& out)
+{
+    const FunctionDef* def = FunctionRegistry::builtins().find(name, int(args.size()));
+    if (!def || !def->scalar)
+        ctx.error(std::string("no such function: ") + name);
+    const FunctionDef* saved = ctx.def;
+    ctx.def = def;
+    def->scalar(ctx, int(args.size()), args.begin(), out);
+    ctx.def = saved;
+}
+
+/// An operand of || or -: a JSON value; text that holds a JSON container or a PostgreSQL array literal ('{a,b}')
+/// is that container, other values are scalars.
+Node pgOperand(FuncContext& ctx, const Value& v)
+{
+    if (v.type() == Type::Text && v.subtype() == kJsonSubtype)
+        return pgDocument(ctx, v);
+    Node n;
+    if (pgContainerText(ctx, v, n))
+        return n;
+    if (v.type() == Type::Text && !v.text().empty() && v.text()[0] == '{') {
+        Value array;
+        pgCall(ctx, "pg_array", {&v}, array);
+        return parseJsonArg(ctx, array);
+    }
+    Value plain = v;
+    plain.setSubtype(0);
+    return valueToJson(ctx, plain);
+}
+
+bool pgNumber(const Node& n) noexcept
+{
+    return n.kind == JKind::Integer || n.kind == JKind::Real;
+}
+
+bool pgSameScalar(const Node& a, const Node& b)
+{
+    if (pgNumber(a) && pgNumber(b))
+        return std::strtod(a.text.c_str(), nullptr) == std::strtod(b.text.c_str(), nullptr);
+    return a.kind == b.kind && a.text == b.text;
+}
+
+/// jsonb containment: a @> b.
+bool pgContains(const Node& a, const Node& b, bool top)
+{
+    if (a.kind == JKind::Object) {
+        if (b.kind != JKind::Object)
+            return false;
+        for (const Member& m : b.object) {
+            const Node* found = nullptr;
+            for (const Member& x : a.object)
+                if (x.key.text == m.key.text)
+                    found = &x.value;
+            if (!found || !pgContains(*found, m.value, false))
+                return false;
+        }
+        return true;
+    }
+    if (a.kind == JKind::Array) {
+        if (b.kind == JKind::Array) {
+            for (const Node& x : b.array) {
+                bool any = false;
+                for (const Node& y : a.array) {
+                    if ((x.kind == JKind::Array || x.kind == JKind::Object) ? pgContains(y, x, false)
+                                                                            : pgSameScalar(y, x)) {
+                        any = true;
+                        break;
+                    }
+                }
+                if (!any)
+                    return false;
+            }
+            return true;
+        }
+        if (top && b.kind != JKind::Object) {
+            for (const Node& y : a.array)
+                if (pgSameScalar(y, b))
+                    return true;
+        }
+        return false;
+    }
+    return b.kind != JKind::Array && b.kind != JKind::Object && pgSameScalar(a, b);
+}
+
+void fnPgJsonbConcat(FuncContext& ctx, int, Args argv, Value& out)
+{
+    if (argv[0]->isNull() || argv[1]->isNull()) {
+        out.setNull();
+        return;
+    }
+    Node a = pgOperand(ctx, *argv[0]);
+    Node b = pgOperand(ctx, *argv[1]);
+    Node r;
+    if (a.kind == JKind::Object && b.kind == JKind::Object) {
+        r = std::move(a);
+        for (Member& m : b.object) {
+            bool replaced = false;
+            for (Member& x : r.object) {
+                if (x.key.text == m.key.text) {
+                    x.value = std::move(m.value);
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced)
+                r.object.push_back(std::move(m));
+        }
+    } else {
+        r.kind = JKind::Array;
+        if (a.kind == JKind::Array)
+            r.array = std::move(a.array);
+        else
+            r.array.push_back(std::move(a));
+        if (b.kind == JKind::Array) {
+            for (Node& x : b.array)
+                r.array.push_back(std::move(x));
+        } else {
+            r.array.push_back(std::move(b));
+        }
+    }
+    jsonResult(out, toJson(r));
+}
+
+/// jsonb - key, jsonb - index, jsonb - text[].
+void fnPgJsonbMinus(FuncContext& ctx, int, Args argv, Value& out)
+{
+    if (argv[0]->isNull() || argv[1]->isNull()) {
+        out.setNull();
+        return;
+    }
+    Node a = pgDocument(ctx, *argv[0]);
+    if (a.kind != JKind::Array && a.kind != JKind::Object)
+        ctx.error("cannot delete from scalar");
+    const Value& b = *argv[1];
+    if (b.type() == Type::Integer) {
+        if (a.kind == JKind::Object)
+            ctx.error("cannot delete from object using integer index");
+        std::int64_t i = b.integer();
+        const std::int64_t n = std::int64_t(a.array.size());
+        if (i < 0)
+            i += n;
+        if (i >= 0 && i < n)
+            a.array.erase(a.array.begin() + i);
+        jsonResult(out, toJson(a));
+        return;
+    }
+    std::vector<std::string> keys;
+    if (b.type() == Type::Text && b.subtype() == kJsonSubtype) {
+        const Node k = pgDocument(ctx, b);
+        if (k.kind == JKind::Array) {
+            for (const Node& x : k.array)
+                if (x.kind == JKind::Text)
+                    keys.push_back(x.text);
+        } else if (k.kind == JKind::Text) {
+            keys.push_back(k.text);
+        }
+    } else {
+        keys.push_back(b.toText());
+    }
+    for (const std::string& key : keys) {
+        if (a.kind == JKind::Object) {
+            for (std::size_t i = 0; i < a.object.size(); ++i) {
+                if (a.object[i].key.text == key) {
+                    a.object.erase(a.object.begin() + std::ptrdiff_t(i));
+                    break;
+                }
+            }
+        } else {
+            for (std::size_t i = a.array.size(); i-- > 0;)
+                if (a.array[i].kind == JKind::Text && a.array[i].text == key)
+                    a.array.erase(a.array.begin() + std::ptrdiff_t(i));
+        }
+    }
+    jsonResult(out, toJson(a));
+}
+
+void fnPgJsonbContains(FuncContext& ctx, int, Args argv, Value& out)
+{
+    if (argv[0]->isNull() || argv[1]->isNull()) {
+        out.setNull();
+        return;
+    }
+    out.setInteger(pgContains(pgOperand(ctx, *argv[0]), pgOperand(ctx, *argv[1]), true) ? 1 : 0);
+}
+
+/// jsonb ? key: a key of the object, a string of the array, or the string itself.
+void fnPgJsonbExists(FuncContext& ctx, int, Args argv, Value& out)
+{
+    if (argv[0]->isNull() || argv[1]->isNull()) {
+        out.setNull();
+        return;
+    }
+    const Node a = pgDocument(ctx, *argv[0]);
+    const std::string key = argv[1]->toText();
+    bool found = false;
+    if (a.kind == JKind::Object) {
+        for (const Member& m : a.object)
+            found = found || m.key.text == key;
+    } else if (a.kind == JKind::Array) {
+        for (const Node& x : a.array)
+            found = found || (x.kind == JKind::Text && x.text == key);
+    } else {
+        found = a.kind == JKind::Text && a.text == key;
+    }
+    out.setInteger(found ? 1 : 0);
+}
+
+void appendPretty(const Node& n, std::string& out, int depth)
+{
+    auto indent = [&](int d) { out.append(std::size_t(d) * 4, ' '); };
+    if (n.kind == JKind::Array) {
+        if (n.array.empty()) {
+            out += "[]";
+            return;
+        }
+        out += "[\n";
+        for (std::size_t i = 0; i < n.array.size(); ++i) {
+            indent(depth + 1);
+            appendPretty(n.array[i], out, depth + 1);
+            out += i + 1 < n.array.size() ? ",\n" : "\n";
+        }
+        indent(depth);
+        out += ']';
+    } else if (n.kind == JKind::Object) {
+        if (n.object.empty()) {
+            out += "{}";
+            return;
+        }
+        out += "{\n";
+        for (std::size_t i = 0; i < n.object.size(); ++i) {
+            indent(depth + 1);
+            appendJsonString(n.object[i].key.text, out);
+            out += ": ";
+            appendPretty(n.object[i].value, out, depth + 1);
+            out += i + 1 < n.object.size() ? ",\n" : "\n";
+        }
+        indent(depth);
+        out += '}';
+    } else {
+        appendJson(n, out);
+    }
+}
+
+void fnPgJsonbPretty(FuncContext& ctx, int, Args argv, Value& out)
+{
+    if (nullDoc(*argv[0], out))
+        return;
+    std::string text;
+    appendPretty(pgDocument(ctx, *argv[0]), text, 0);
+    out.setText(text);
+}
+
+void stripNulls(Node& n)
+{
+    if (n.kind == JKind::Object) {
+        std::vector<Member> kept;
+        kept.reserve(n.object.size());
+        for (Member& m : n.object) {
+            if (m.value.kind == JKind::Null)
+                continue;
+            stripNulls(m.value);
+            kept.push_back(std::move(m));
+        }
+        n.object = std::move(kept);
+    } else if (n.kind == JKind::Array) {
+        for (Node& x : n.array)
+            stripNulls(x);
+    }
+}
+
+void fnPgJsonbStripNulls(FuncContext& ctx, int, Args argv, Value& out)
+{
+    if (nullDoc(*argv[0], out))
+        return;
+    Node n = pgDocument(ctx, *argv[0]);
+    stripNulls(n);
+    jsonResult(out, toJson(n));
+}
+
+/// A value of a JSON document as text: strings without their quotes, containers as JSON, null as NULL.
+void pgNodeText(const Node& n, Value& out)
+{
+    switch (n.kind) {
+        case JKind::Null: out.setNull(); break;
+        case JKind::True: out.setText("true"); break;
+        case JKind::False: out.setText("false"); break;
+        case JKind::Text: out.setText(n.text); break;
+        default: out.setText(toJson(n)); break;
+    }
+}
+
+/// jsonb_each[_text], jsonb_array_elements[_text], jsonb_object_keys and their json_ forms.
+class PgJsonRows final : public TableFunctionCursor
+{
+public:
+    enum Mode : std::uint8_t
+    {
+        Each,
+        EachText,
+        Elements,
+        ElementsText,
+        Keys,
+    };
+    PgJsonRows(Mode mode, const char* name) : mode_(mode), name_(name) {}
+
+    void open(FuncContext& ctx, int, Args argv) override
+    {
+        at_ = 0;
+        doc_ = Node();
+        if (argv[0]->isNull())
+            return;
+        doc_ = pgDocument(ctx, *argv[0]);
+        const bool object = mode_ == Each || mode_ == EachText || mode_ == Keys;
+        if (object && doc_.kind != JKind::Object)
+            ctx.error(std::string("cannot call ") + name_ + " on a non-object");
+        if (!object && doc_.kind != JKind::Array)
+            ctx.error(doc_.kind == JKind::Object ? "cannot extract elements from an object"
+                                                 : "cannot extract elements from a scalar");
+    }
+    bool eof() const override { return at_ >= size(); }
+    void next(FuncContext&) override { ++at_; }
+    void column(FuncContext&, int i, Value& out) override
+    {
+        switch (mode_) {
+            case Each:
+            case EachText:
+                if (i == 0) {
+                    out.setText(doc_.object[at_].key.text);
+                } else if (mode_ == Each) {
+                    jsonResult(out, toJson(doc_.object[at_].value));
+                } else {
+                    pgNodeText(doc_.object[at_].value, out);
+                }
+                return;
+            case Elements: jsonResult(out, toJson(doc_.array[at_])); return;
+            case ElementsText: pgNodeText(doc_.array[at_], out); return;
+            case Keys: out.setText(doc_.object[at_].key.text); return;
+        }
+    }
+    std::int64_t rowid() const override { return std::int64_t(at_) + 1; }
+
+private:
+    std::size_t size() const
+    {
+        if (doc_.kind == JKind::Object)
+            return doc_.object.size();
+        if (doc_.kind == JKind::Array)
+            return doc_.array.size();
+        return 0;
+    }
+    Mode mode_;
+    const char* name_;
+    Node doc_;
+    std::size_t at_ = 0;
+};
+
+template <PgJsonRows::Mode M>
+std::unique_ptr<TableFunctionCursor> makePgJsonRows()
+{
+    static const char* const kNames[] = {"jsonb_each", "jsonb_each_text", "jsonb_array_elements",
+                                         "jsonb_array_elements_text", "jsonb_object_keys"};
+    return std::unique_ptr<TableFunctionCursor>(new PgJsonRows(M, kNames[M]));
+}
+
+void registerPgJson(FunctionRegistry& r)
+{
+    addScalar(r, "pg_jsonb_concat", 2, 2, fnPgJsonbConcat);
+    addScalar(r, "pg_jsonb_minus", 2, 2, fnPgJsonbMinus);
+    addScalar(r, "pg_jsonb_contains", 2, 2, fnPgJsonbContains);
+    addScalar(r, "pg_jsonb_exists", 2, 2, fnPgJsonbExists);
+    addScalar(r, "jsonb_pretty", 1, 1, fnPgJsonbPretty);
+    addScalar(r, "jsonb_strip_nulls", 1, 1, fnPgJsonbStripNulls);
+    addScalar(r, "json_strip_nulls", 1, 1, fnPgJsonbStripNulls);
+    struct Table
+    {
+        const char* name;
+        PgJsonRows::Mode mode;
+    };
+    static const Table kTables[] = {
+        {"jsonb_each", PgJsonRows::Each},
+        {"json_each_text", PgJsonRows::EachText},
+        {"jsonb_each_text", PgJsonRows::EachText},
+        {"json_array_elements", PgJsonRows::Elements},
+        {"jsonb_array_elements", PgJsonRows::Elements},
+        {"json_array_elements_text", PgJsonRows::ElementsText},
+        {"jsonb_array_elements_text", PgJsonRows::ElementsText},
+        {"json_object_keys", PgJsonRows::Keys},
+        {"jsonb_object_keys", PgJsonRows::Keys},
+    };
+    for (const Table& t : kTables) {
+        TableFunctionDef d;
+        d.name = t.name;
+        switch (t.mode) {
+            case PgJsonRows::Each:
+            case PgJsonRows::EachText: d.columns = {"key", "value", "from_json"}; break;
+            case PgJsonRows::Elements:
+            case PgJsonRows::ElementsText: d.columns = {"value", "from_json"}; break;
+            case PgJsonRows::Keys: d.columns = {t.name, "from_json"}; break;
+        }
+        d.hiddenStart = int(d.columns.size()) - 1;
+        d.minArgs = d.maxArgs = 1;
+        switch (t.mode) {
+            case PgJsonRows::Each: d.make = makePgJsonRows<PgJsonRows::Each>; break;
+            case PgJsonRows::EachText: d.make = makePgJsonRows<PgJsonRows::EachText>; break;
+            case PgJsonRows::Elements: d.make = makePgJsonRows<PgJsonRows::Elements>; break;
+            case PgJsonRows::ElementsText: d.make = makePgJsonRows<PgJsonRows::ElementsText>; break;
+            case PgJsonRows::Keys: d.make = makePgJsonRows<PgJsonRows::Keys>; break;
+        }
+        r.addTable(std::move(d));
+    }
+}
+
 }  // namespace
 
 std::unique_ptr<TableFunctionCursor> makeOpenJson(std::vector<OpenJsonColumn> columns)
@@ -2166,6 +2611,8 @@ void registerJsonFunctions(FunctionRegistry& r)
 
     addJsonTable(r, "json_each", makeJsonEach);
     addJsonTable(r, "json_tree", makeJsonTree);
+    if (kPostgresql)
+        registerPgJson(r);
 }
 
 }  // namespace sql::internal

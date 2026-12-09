@@ -406,14 +406,17 @@ bool parseMoment(FuncContext& ctx, std::string_view s, Moment& m)
     }
     std::size_t i = 0;
     bool negativeYear = false;
-    if (s.size() >= 10 && std::isdigit(static_cast<unsigned char>(s[0])) && s.find('-') != std::string_view::npos &&
-        s.find('-') >= 4) {
+    const std::size_t dash = s.find_first_of("-/");
+    if (s.size() >= 8 && std::isdigit(static_cast<unsigned char>(s[0])) && dash != std::string_view::npos &&
+        dash >= 4) {
+        // YYYY-MM-DD, YYYY-M-D, YYYY/MM/DD.
+        const char sep = s[dash];
         const int y = digits(s, i, 6);
-        if (y < 0 || i >= s.size() || s[i] != '-')
+        if (y < 0 || i >= s.size() || s[i] != sep)
             return false;
         ++i;
         const int mo = digits(s, i, 2);
-        if (mo < 1 || mo > 12 || i >= s.size() || s[i] != '-')
+        if (mo < 1 || mo > 12 || i >= s.size() || s[i] != sep)
             return false;
         ++i;
         const int d = digits(s, i, 2);
@@ -1234,9 +1237,16 @@ std::string numberChar(double v, std::string_view fmt)
     out = intPart;
     if (point) {
         out += '.';
-        if (fm)
-            while (!frac.empty() && frac.back() == '0')
+        if (fm) {
+            // FM drops the trailing zeros of 9 places; a 0 place keeps its digit.
+            std::string places;
+            const std::size_t at = fmt.find_first_of(".Dd");
+            for (std::size_t k = at == std::string_view::npos ? fmt.size() : at + 1; k < fmt.size(); ++k)
+                if (fmt[k] == '9' || fmt[k] == '0')
+                    places += fmt[k];
+            while (!frac.empty() && frac.back() == '0' && frac.size() <= places.size() && places[frac.size() - 1] == '9')
                 frac.pop_back();
+        }
         out += frac;
     }
     // The sign goes before the first digit.
@@ -3423,10 +3433,24 @@ bool arrayHolds(const std::vector<Value>& items, const Value& v)
 }
 
 /// a @> b: every element of b is in a.
-void fnArrayContains(FuncContext&, int, Args argv, Value& out)
+/// Text that is a JSON object: jsonb, not an array ('{a,b}' is not JSON).
+bool jsonObjectText(const Value& v)
+{
+    if (v.type() != Type::Text)
+        return false;
+    const std::string_view t = trimmed(v.text());
+    return t.size() >= 2 && t.front() == '{' && t.back() == '}' && (t.size() == 2 || t.find(':') != std::string_view::npos);
+}
+
+void fnArrayContains(FuncContext& ctx, int, Args argv, Value& out)
 {
     if (argv[0]->isNull() || argv[1]->isNull()) {
         out.setNull();
+        return;
+    }
+    if (jsonObjectText(*argv[0]) || jsonObjectText(*argv[1]) ||
+        (argv[0]->subtype() == kJsonSubtype && argv[1]->subtype() == kJsonSubtype)) {
+        builtin(ctx, "pg_jsonb_contains", {argv[0], argv[1]}, out);
         return;
     }
     const std::vector<Value> haystack = elementsOf(*argv[0]);
@@ -3551,6 +3575,58 @@ void jsonPathCall(FuncContext& ctx, int argc, Args argv, Value& out, bool asText
     }
     const Value path(p);
     builtin(ctx, asText ? "->>" : "->", {argv[0], &path}, out);
+}
+
+/// The SQLite path of a PostgreSQL path array: '{a,0,b}' is $."a"[0]."b".
+std::string sqlitePath(const std::vector<Value>& keys)
+{
+    std::string p = "$";
+    for (const Value& key : keys) {
+        const std::string k = key.toText();
+        std::int64_t n = 0;
+        double d = 0;
+        if (parseNumber(k, n, d, true) == NumKind::Integer)
+            p += "[" + k + "]";
+        else
+            p += ".\"" + k + "\"";
+    }
+    return p;
+}
+
+/// jsonb #> path, jsonb #>> path.
+template <bool Text>
+void fnJsonPathArray(FuncContext& ctx, int, Args argv, Value& out)
+{
+    if (anyNull(2, argv, out))
+        return;
+    const Value path(sqlitePath(elementsOf(*argv[1])));
+    builtin(ctx, Text ? "->>" : "->", {argv[0], &path}, out);
+}
+
+/// jsonb #- path.
+void fnJsonbDeletePath(FuncContext& ctx, int, Args argv, Value& out)
+{
+    if (anyNull(2, argv, out))
+        return;
+    const Value path(sqlitePath(elementsOf(*argv[1])));
+    builtin(ctx, "json_remove", {argv[0], &path}, out);
+}
+
+/// jsonb ?| keys, jsonb ?& keys.
+template <bool All>
+void fnJsonbExistsSome(FuncContext& ctx, int, Args argv, Value& out)
+{
+    if (anyNull(2, argv, out))
+        return;
+    for (const Value& key : elementsOf(*argv[1])) {
+        Value hit;
+        builtin(ctx, "pg_jsonb_exists", {argv[0], &key}, hit);
+        if (hit.truthy() != All) {
+            out.setInteger(All ? 0 : 1);
+            return;
+        }
+    }
+    out.setInteger(All ? 1 : 0);
 }
 
 void fnJsonPath(FuncContext& ctx, int argc, Args argv, Value& out)
@@ -3695,6 +3771,306 @@ private:
     Interval step_;
 };
 
+// --------------------------------------------- regular expressions: rows ----
+
+bool regexFlagIcase(int argc, Args argv, int at)
+{
+    if (argc <= at || argv[at]->isNull())
+        return false;
+    std::string scratch;
+    return textOf(*argv[at], scratch).find('i') != std::string_view::npos;
+}
+
+using SvMatch = std::match_results<std::string_view::const_iterator>;
+
+/// The groups of a match, or the whole match when the pattern has none; a group that took no part is NULL.
+std::vector<Value> matchGroups(const SvMatch& m)
+{
+    std::vector<Value> out;
+    if (m.size() <= 1) {
+        out.emplace_back(m.str(0));
+        return out;
+    }
+    for (std::size_t g = 1; g < m.size(); ++g) {
+        if (m[g].matched)
+            out.emplace_back(m.str(g));
+        else
+            out.emplace_back();
+    }
+    return out;
+}
+
+/// regexp_match(text, pattern [, flags]): the groups of the first match as an array, or NULL.
+void fnRegexpMatch(FuncContext&, int argc, Args argv, Value& out)
+{
+    if (anyNull(2, argv, out))
+        return;
+    std::string a, b;
+    const std::string_view s = textOf(*argv[0], a), p = textOf(*argv[1], b);
+    SvMatch m;
+    if (!std::regex_search(s.begin(), s.end(), m, compiled(p, regexFlagIcase(argc, argv, 2)))) {
+        out.setNull();
+        return;
+    }
+    setArray(out, matchGroups(m));
+}
+
+/// regexp_count(text, pattern [, start [, flags]]): how many times the pattern matches.
+void fnRegexpCount(FuncContext&, int argc, Args argv, Value& out)
+{
+    if (anyNull(2, argv, out))
+        return;
+    std::string a, b;
+    const std::string_view s = textOf(*argv[0], a), p = textOf(*argv[1], b);
+    std::size_t from = 0;
+    if (argc > 2 && !argv[2]->isNull()) {
+        const std::int64_t start = argv[2]->toInteger();
+        if (start < 1)
+            fail("invalid value for parameter \"start\": " + std::to_string(start));
+        from = offsetOf(s, std::size_t(start - 1));
+    }
+    const std::regex& re = compiled(p, regexFlagIcase(argc, argv, 3));
+    std::int64_t n = 0;
+    for (auto it = std::regex_iterator<std::string_view::const_iterator>(s.begin() + std::ptrdiff_t(from), s.end(), re);
+         it != std::regex_iterator<std::string_view::const_iterator>(); ++it)
+        ++n;
+    out.setInteger(n);
+}
+
+/// The pieces of `s` between the matches of `re`, as regexp_split_to_array cuts them.
+std::vector<Value> splitPieces(std::string_view s, const std::regex& re)
+{
+    std::vector<Value> pieces;
+    std::size_t start = 0, from = 0;
+    SvMatch m;
+    while (from <= s.size()) {
+        const auto flags = from > 0 ? std::regex_constants::match_prev_avail : std::regex_constants::match_default;
+        if (!std::regex_search(s.begin() + std::ptrdiff_t(from), s.end(), m, re, flags))
+            break;
+        const std::size_t at = from + std::size_t(m.position(0)), length = std::size_t(m.length(0));
+        if (length == 0) {
+            // An empty match splits between characters, not before the first or after the last.
+            if (at >= s.size())
+                break;
+            std::size_t next = at + 1;
+            while (next < s.size() && (static_cast<unsigned char>(s[next]) & 0xC0) == 0x80)
+                ++next;
+            if (at > start) {
+                pieces.emplace_back(std::string(s.substr(start, at - start)));
+                start = at;
+            }
+            from = next;
+            continue;
+        }
+        pieces.emplace_back(std::string(s.substr(start, at - start)));
+        start = from = at + length;
+    }
+    pieces.emplace_back(std::string(s.substr(start)));
+    return pieces;
+}
+
+void fnRegexpSplitToArray(FuncContext&, int argc, Args argv, Value& out)
+{
+    if (anyNull(2, argv, out))
+        return;
+    std::string a, b;
+    const std::string_view s = textOf(*argv[0], a), p = textOf(*argv[1], b);
+    setArray(out, splitPieces(s, compiled(p, regexFlagIcase(argc, argv, 2))));
+}
+
+/// regexp_matches(text, pattern [, flags]): a row for the first match, or for each with g; regexp_split_to_table:
+/// a row for each piece.
+class RegexRowsCursor final : public TableFunctionCursor
+{
+public:
+    explicit RegexRowsCursor(bool split) : split_(split) {}
+    void open(FuncContext&, int argc, Args argv) override
+    {
+        rows_.clear();
+        at_ = 0;
+        if (argc < 2 || argv[0]->isNull() || argv[1]->isNull())
+            return;
+        std::string a, b, c;
+        const std::string_view s = textOf(*argv[0], a), p = textOf(*argv[1], b);
+        const std::string_view flags = argc > 2 && !argv[2]->isNull() ? textOf(*argv[2], c) : std::string_view();
+        const std::regex& re = compiled(p, flags.find('i') != std::string_view::npos);
+        if (split_) {
+            rows_ = splitPieces(s, re);
+            return;
+        }
+        const bool global = flags.find('g') != std::string_view::npos;
+        for (auto it = std::regex_iterator<std::string_view::const_iterator>(s.begin(), s.end(), re);
+             it != std::regex_iterator<std::string_view::const_iterator>(); ++it) {
+            Value row;
+            setArray(row, matchGroups(*it));
+            rows_.push_back(std::move(row));
+            if (!global)
+                break;
+        }
+    }
+    bool eof() const override { return at_ >= rows_.size(); }
+    void next(FuncContext&) override { ++at_; }
+    void column(FuncContext&, int i, Value& out) override
+    {
+        if (i == 0)
+            out = rows_[at_];
+        else
+            out.setNull();
+    }
+    std::int64_t rowid() const override { return std::int64_t(at_) + 1; }
+
+private:
+    bool split_;
+    std::vector<Value> rows_;
+    std::size_t at_ = 0;
+};
+
+// ------------------------------------------------- ordered-set aggregates ----
+
+/// percentile_cont, percentile_disc and mode, with WITHIN GROUP (ORDER BY x [DESC]): the values, sorted at the end.
+/// Arguments: x, the fraction (not for mode), and 1 for DESC.
+template <int Kind>  // 0 percentile_cont, 1 percentile_disc, 2 mode
+class OrderedSetState final : public AggregateState
+{
+public:
+    void step(FuncContext&, int argc, Args argv) override
+    {
+        if (Kind != 2 && fraction_.isNull() && !argv[1]->isNull())
+            fraction_ = *argv[1];
+        desc_ = argv[argc - 1]->toInteger() != 0;
+        if (argv[0]->isNull())
+            return;
+        if (Kind == 0)
+            reals_.push_back(argv[0]->toReal());
+        else
+            values_.push_back(*argv[0]);
+    }
+    void value(FuncContext&, Value& out) override
+    {
+        out.setNull();
+        if (Kind != 2) {
+            if (fraction_.isNull())
+                return;
+            const double f = fraction_.toReal();
+            if (!(f >= 0 && f <= 1))
+                fail("percentile value " + realToText(f) + " is not between 0 and 1");
+            if (Kind == 0) {
+                if (reals_.empty())
+                    return;
+                std::sort(reals_.begin(), reals_.end());
+                if (desc_)
+                    std::reverse(reals_.begin(), reals_.end());
+                const double pos = f * double(reals_.size() - 1);
+                const std::size_t lo = std::size_t(std::floor(pos)), hi = std::size_t(std::ceil(pos));
+                out.setReal(reals_[lo] + (reals_[hi] - reals_[lo]) * (pos - double(lo)));
+                return;
+            }
+            if (values_.empty())
+                return;
+            sortValues();
+            const double rank = std::ceil(f * double(values_.size()));
+            const std::size_t at = rank < 1 ? 0 : std::min(values_.size() - 1, std::size_t(rank) - 1);
+            out = values_[at];
+            return;
+        }
+        if (values_.empty())
+            return;
+        sortValues();
+        std::size_t best = 0, bestCount = 0;
+        for (std::size_t i = 0; i < values_.size();) {
+            std::size_t j = i + 1;
+            while (j < values_.size() && compareValues(values_[i], values_[j]) == 0)
+                ++j;
+            if (j - i > bestCount) {
+                best = i;
+                bestCount = j - i;
+            }
+            i = j;
+        }
+        out = values_[best];
+    }
+    void reset() override
+    {
+        // Keep a modest buffer for the next group; give back a large one.
+        constexpr std::size_t kKeep = 4096;
+        reals_.clear();
+        values_.clear();
+        if (reals_.capacity() > kKeep)
+            std::vector<double>().swap(reals_);
+        if (values_.capacity() > kKeep)
+            std::vector<Value>().swap(values_);
+        fraction_.setNull();
+    }
+
+private:
+    void sortValues()
+    {
+        std::stable_sort(values_.begin(), values_.end(), [this](const Value& a, const Value& b) {
+            const int c = compareValues(a, b);
+            return desc_ ? c > 0 : c < 0;
+        });
+    }
+    std::vector<double> reals_;
+    std::vector<Value> values_;
+    Value fraction_;
+    bool desc_ = false;
+};
+
+template <int Kind>
+std::unique_ptr<AggregateState> makeOrderedSet()
+{
+    return std::make_unique<OrderedSetState<Kind>>();
+}
+
+// ----------------------------------------------------- odds and ends ----
+
+/// x BETWEEN SYMMETRIC a AND b.
+void fnBetweenSymmetric(FuncContext&, int, Args argv, Value& out)
+{
+    if (anyNull(3, argv, out))
+        return;
+    const Value* lo = argv[1];
+    const Value* hi = argv[2];
+    if (compareValues(*lo, *hi) > 0)
+        std::swap(lo, hi);
+    out.setInteger(compareValues(*argv[0], *lo) >= 0 && compareValues(*argv[0], *hi) <= 0 ? 1 : 0);
+}
+
+/// justify_hours: 24 hours are a day; justify_days: 30 days are a month; justify_interval: both, with one sign.
+template <int Which>  // 0 hours, 1 days, 2 both
+void fnJustify(FuncContext&, int, Args argv, Value& out)
+{
+    if (anyNull(1, argv, out))
+        return;
+    Interval v = intervalOf(*argv[0]);
+    if (Which != 1) {
+        v.days += v.usec / kUsecPerDay;
+        v.usec %= kUsecPerDay;
+    }
+    if (Which != 0) {
+        v.months += v.days / 30;
+        v.days %= 30;
+    }
+    if (Which == 2) {
+        // One sign throughout: borrow from the larger unit.
+        if (v.months > 0 && (v.days < 0 || (v.days == 0 && v.usec < 0))) {
+            --v.months;
+            v.days += 30;
+        } else if (v.months < 0 && (v.days > 0 || (v.days == 0 && v.usec > 0))) {
+            ++v.months;
+            v.days -= 30;
+        }
+        if (v.days > 0 && v.usec < 0) {
+            --v.days;
+            v.usec += kUsecPerDay;
+        } else if (v.days < 0 && v.usec > 0) {
+            ++v.days;
+            v.usec -= kUsecPerDay;
+        }
+    }
+    out.setText(intervalText(v));
+}
+
 /// unnest(array): one row for each element, in the column unnest.
 class UnnestCursor final : public TableFunctionCursor
 {
@@ -3713,8 +4089,6 @@ public:
     {
         if (i == 0)
             out = items_[at_];
-        else if (i == 1)
-            out.setInteger(std::int64_t(at_) + 1);
         else
             out.setNull();
     }
@@ -3996,11 +4370,11 @@ void add(FunctionRegistry& r, const char* name, int minArgs, int maxArgs, Scalar
     r.add(std::move(d));
 }
 
-void addAggregate(FunctionRegistry& r, const char* name, AggregateFactory make)
+void addAggregate(FunctionRegistry& r, const char* name, AggregateFactory make, int argc = 1)
 {
     FunctionDef d;
     d.name = name;
-    d.minArgs = d.maxArgs = 1;
+    d.minArgs = d.maxArgs = argc;
     d.aggregate = make;
     r.add(std::move(d));
 }
@@ -4187,7 +4561,7 @@ void registerPgFunctions(FunctionRegistry& r)
     add(r, "array_prepend", 2, 2, fnArrayPrepend, kDeterministic | kSubtypeAware);
     add(r, "array_cat", 2, 2, fnArrayCat, kDeterministic | kSubtypeAware);
     add(r, "array_position", 2, 2, fnArrayPosition);
-    add(r, "pg_array_contains", 2, 2, fnArrayContains);
+    add(r, "pg_array_contains", 2, 2, fnArrayContains, kDeterministic | kSubtypeAware);
     add(r, "pg_array_overlap", 2, 2, fnArrayOverlap);
     add(r, "array_remove", 2, 2, fnArrayRemove, kDeterministic | kSubtypeAware);
 
@@ -4197,6 +4571,11 @@ void registerPgFunctions(FunctionRegistry& r)
     add(r, "pg_jsonb_set", 3, 4, fnJsonbSet, kDeterministic | kSubtypeAware);
     add(r, "pg_json_path", 1, -1, fnJsonPath, kDeterministic | kSubtypeAware);
     add(r, "pg_json_path_text", 1, -1, fnJsonPathText, kDeterministic | kSubtypeAware);
+    add(r, "pg_json_path_array", 2, 2, fnJsonPathArray<false>, kDeterministic | kSubtypeAware);
+    add(r, "pg_json_path_array_text", 2, 2, fnJsonPathArray<true>, kDeterministic | kSubtypeAware);
+    add(r, "pg_jsonb_delete_path", 2, 2, fnJsonbDeletePath, kDeterministic | kSubtypeAware);
+    add(r, "pg_jsonb_exists_any", 2, 2, fnJsonbExistsSome<false>, kDeterministic | kSubtypeAware);
+    add(r, "pg_jsonb_exists_all", 2, 2, fnJsonbExistsSome<true>, kDeterministic | kSubtypeAware);
 
     // aggregates
     addAggregate(r, "stddev_samp", makeVariance<true, true>);
@@ -4223,13 +4602,263 @@ void registerPgFunctions(FunctionRegistry& r)
     series.maxArgs = 3;
     series.make = [] { return std::unique_ptr<TableFunctionCursor>(new SeriesCursor()); };
     r.addTable(std::move(series));
+    add(r, "regexp_match", 2, 3, fnRegexpMatch);
+    add(r, "regexp_count", 2, 4, fnRegexpCount);
+    add(r, "regexp_split_to_array", 2, 3, fnRegexpSplitToArray);
+    add(r, "pg_between_symmetric", 3, 3, fnBetweenSymmetric);
+    add(r, "justify_hours", 1, 1, fnJustify<0>);
+    add(r, "justify_days", 1, 1, fnJustify<1>);
+    add(r, "justify_interval", 1, 1, fnJustify<2>);
+    addAggregate(r, "pg_percentile_cont", makeOrderedSet<0>, 3);
+    addAggregate(r, "pg_percentile_disc", makeOrderedSet<1>, 3);
+    addAggregate(r, "pg_mode", makeOrderedSet<2>, 2);
+    TableFunctionDef matches;
+    matches.name = "regexp_matches";
+    matches.columns = {"regexp_matches", "string", "pattern", "flags"};
+    matches.hiddenStart = 1;
+    matches.minArgs = 2;
+    matches.maxArgs = 3;
+    matches.make = [] { return std::unique_ptr<TableFunctionCursor>(new RegexRowsCursor(false)); };
+    r.addTable(std::move(matches));
+    TableFunctionDef split;
+    split.name = "regexp_split_to_table";
+    split.columns = {"regexp_split_to_table", "string", "pattern", "flags"};
+    split.hiddenStart = 1;
+    split.minArgs = 2;
+    split.maxArgs = 3;
+    split.make = [] { return std::unique_ptr<TableFunctionCursor>(new RegexRowsCursor(true)); };
+    r.addTable(std::move(split));
     TableFunctionDef unnest;
     unnest.name = "unnest";
-    unnest.columns = {"unnest", "ordinality", "array"};
-    unnest.hiddenStart = 2;
+    unnest.columns = {"unnest", "array"};
+    unnest.hiddenStart = 1;
     unnest.minArgs = unnest.maxArgs = 1;
     unnest.make = [] { return std::unique_ptr<TableFunctionCursor>(new UnnestCursor()); };
     r.addTable(std::move(unnest));
+}
+
+PgStoreType pgStoreTypeOf(std::string_view declType)
+{
+    PgStoreType t;
+    std::string u;
+    u.reserve(declType.size());
+    for (const char c : declType)
+        u += char(c >= 'a' && c <= 'z' ? c - 32 : c);
+    auto trim = [](std::string& x) {
+        while (!x.empty() && std::isspace(static_cast<unsigned char>(x.back())))
+            x.pop_back();
+        std::size_t k = 0;
+        while (k < x.size() && std::isspace(static_cast<unsigned char>(x[k])))
+            ++k;
+        x.erase(0, k);
+    };
+    trim(u);
+    if (u.empty())
+        return t;
+    if (u.find('[') != std::string::npos || (u.size() > 6 && u.compare(u.size() - 6, 6, " ARRAY") == 0)) {
+        t.kind = PgStoreType::Array;
+        return t;
+    }
+    // The numbers in parentheses: varchar(n), numeric(p, s), timestamp(3) with time zone.
+    std::int32_t nums[2] = {-1, -1};
+    int count = 0;
+    const std::size_t open = u.find('(');
+    if (open != std::string::npos) {
+        const std::size_t close = u.find(')', open);
+        if (close == std::string::npos)
+            return t;
+        std::string inner = u.substr(open + 1, close - open - 1);
+        std::size_t k = 0;
+        while (k < inner.size() && count < 2) {
+            while (k < inner.size() && !std::isdigit(static_cast<unsigned char>(inner[k])) && inner[k] != '-')
+                ++k;
+            if (k >= inner.size())
+                break;
+            nums[count++] = std::int32_t(std::strtol(inner.c_str() + k, nullptr, 10));
+            while (k < inner.size() && inner[k] != ',')
+                ++k;
+        }
+        u = u.substr(0, open) + u.substr(close + 1);
+    }
+    // One space between words.
+    std::string b;
+    for (const char c : u) {
+        if (std::isspace(static_cast<unsigned char>(c))) {
+            if (!b.empty() && b.back() != ' ')
+                b += ' ';
+        } else {
+            b += c;
+        }
+    }
+    trim(b);
+    auto is = [&](std::initializer_list<const char*> names) {
+        for (const char* n : names)
+            if (b == n)
+                return true;
+        return false;
+    };
+    if (is({"SMALLINT", "INT2", "SMALLSERIAL", "SERIAL2"}))
+        t.kind = PgStoreType::Int16;
+    else if (is({"INTEGER", "INT", "INT4", "SERIAL", "SERIAL4"}))
+        t.kind = PgStoreType::Int32;
+    else if (is({"BIGINT", "INT8", "BIGSERIAL", "SERIAL8"}))
+        t.kind = PgStoreType::Int64;
+    else if (is({"NUMERIC", "DECIMAL", "DEC"})) {
+        t.kind = PgStoreType::Numeric;
+        t.precision = nums[0];
+        t.scale = count > 1 ? nums[1] : (count == 1 ? 0 : -1);
+    } else if (is({"MONEY"})) {
+        t.kind = PgStoreType::Numeric;
+        t.scale = 2;
+    } else if (is({"REAL", "FLOAT4", "FLOAT8", "FLOAT", "DOUBLE PRECISION", "DOUBLE"}))
+        t.kind = PgStoreType::Float;
+    else if (is({"VARCHAR", "CHARACTER VARYING", "CHAR VARYING", "NVARCHAR"})) {
+        t.kind = PgStoreType::Text;
+        t.n = nums[0];
+    } else if (is({"CHAR", "CHARACTER", "BPCHAR", "NCHAR"})) {
+        t.kind = PgStoreType::Text;
+        t.fixed = true;
+        t.n = count ? nums[0] : (b == "BPCHAR" ? -1 : 1);
+    } else if (is({"TEXT", "NAME", "CITEXT"}))
+        t.kind = PgStoreType::Text;
+    else if (is({"BOOLEAN", "BOOL"}))
+        t.kind = PgStoreType::Bool;
+    else if (is({"DATE"}))
+        t.kind = PgStoreType::Date;
+    else if (is({"TIMESTAMP", "TIMESTAMP WITHOUT TIME ZONE"}))
+        t.kind = PgStoreType::Timestamp;
+    else if (is({"TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE"}))
+        t.kind = PgStoreType::Timestamptz;
+    else if (is({"TIME", "TIME WITHOUT TIME ZONE", "TIMETZ", "TIME WITH TIME ZONE"}))
+        t.kind = PgStoreType::Time;
+    else if (b.rfind("INTERVAL", 0) == 0)
+        t.kind = PgStoreType::Interval;
+    else if (is({"UUID"}))
+        t.kind = PgStoreType::Uuid;
+    else if (is({"JSON"}))
+        t.kind = PgStoreType::Json;
+    else if (is({"JSONB"}))
+        t.kind = PgStoreType::Jsonb;
+    else if (is({"BYTEA"}))
+        t.kind = PgStoreType::Bytea;
+    return t;
+}
+
+void pgStoreConvert(const PgStoreType& t, Value& v, FuncContext& ctx)
+{
+    if (v.isNull())
+        return;
+    const Value* argv[2] = {&v, nullptr};
+    Value arg, out;
+    auto call = [&](void (*fn)(FuncContext&, int, Args, Value&), int argc) {
+        fn(ctx, argc, argv, out);
+        v = std::move(out);
+    };
+    switch (t.kind) {
+        case PgStoreType::None: return;
+        case PgStoreType::Int16:
+        case PgStoreType::Int32:
+        case PgStoreType::Int64: {
+            const int bits = t.kind == PgStoreType::Int16 ? 16 : t.kind == PgStoreType::Int32 ? 32 : 64;
+            if (v.type() == Type::Integer) {
+                const std::int64_t i = v.integer();
+                if (bits == 64 || (bits == 32 && i >= INT32_MIN && i <= INT32_MAX) ||
+                    (bits == 16 && i >= INT16_MIN && i <= INT16_MAX))
+                    return;
+            }
+            arg.setInteger(bits);
+            argv[1] = &arg;
+            call(fnCastInt, 2);
+            return;
+        }
+        case PgStoreType::Numeric: {
+            if (t.scale >= 0) {
+                arg.setInteger(t.scale);
+                argv[1] = &arg;
+                call(fnNumeric, 2);
+            } else if (v.type() != Type::Integer && v.type() != Type::Real) {
+                call(fnNumeric, 1);
+            }
+            if (t.precision > 0) {
+                const double limit = std::pow(10.0, double(t.precision - std::max(t.scale, 0)));
+                const double x = std::fabs(v.toReal());
+                if (!(x < limit) && !std::isnan(x))
+                    fail("numeric field overflow");
+            }
+            return;
+        }
+        case PgStoreType::Float:
+            if (v.type() == Type::Real)
+                return;
+            call(fnCastFloat, 1);
+            return;
+        case PgStoreType::Text: {
+            if (v.type() != Type::Text) {
+                if (v.type() == Type::Blob)
+                    return;
+                call(fnText, 1);
+            }
+            if (t.n < 0)
+                return;
+            const std::string_view s = v.text();
+            const std::size_t length = chars(s);
+            if (length <= std::size_t(t.n))
+                return;
+            // Spaces past the length are cut; anything else is an error.
+            const std::size_t cut = offsetOf(s, std::size_t(t.n));
+            for (std::size_t k = cut; k < s.size(); ++k)
+                if (s[k] != ' ')
+                    fail("value too long for type " + std::string(t.fixed ? "character" : "character varying") + "(" +
+                         std::to_string(t.n) + ")");
+            v.setText(std::string(s.substr(0, cut)));
+            return;
+        }
+        case PgStoreType::Bool:
+            if (v.type() == Type::Integer && (v.integer() == 0 || v.integer() == 1))
+                return;
+            call(fnCastBool, 1);
+            return;
+        case PgStoreType::Date:
+            if (v.type() == Type::Integer || v.type() == Type::Real)
+                fail("column is of type date but expression is of type " +
+                     std::string(v.type() == Type::Integer ? "integer" : "numeric"));
+            call(fnDate, 1);
+            return;
+        case PgStoreType::Timestamp:
+        case PgStoreType::Timestamptz:
+            if (v.type() == Type::Integer || v.type() == Type::Real)
+                fail(std::string("column is of type ") +
+                     (t.kind == PgStoreType::Timestamp ? "timestamp without time zone" : "timestamp with time zone") +
+                     " but expression is of type " + (v.type() == Type::Integer ? "integer" : "numeric"));
+            arg.setInteger(t.kind == PgStoreType::Timestamptz);
+            argv[1] = &arg;
+            call(fnTimestamp, 2);
+            return;
+        case PgStoreType::Time: call(fnTime, 1); return;
+        case PgStoreType::Interval: call(fnInterval, 1); return;
+        case PgStoreType::Uuid: call(fnCastUuid, 1); return;
+        case PgStoreType::Json:
+        case PgStoreType::Jsonb:
+            if (v.type() != Type::Text || v.subtype() == kJsonSubtype)
+                return;
+            arg.setInteger(t.kind == PgStoreType::Jsonb);
+            argv[1] = &arg;
+            call(fnJson, 2);
+            return;
+        case PgStoreType::Bytea:
+            if (v.type() == Type::Text)
+                call(fnBytea, 1);
+            return;
+        case PgStoreType::Array: {
+            if (v.type() != Type::Text)
+                return;
+            const std::string_view x = v.text();
+            if (x.empty() || x[0] != '{')
+                return;
+            call(fnArray, 1);
+            return;
+        }
+    }
 }
 
 }  // namespace sql::internal

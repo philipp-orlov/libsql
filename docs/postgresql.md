@@ -35,16 +35,21 @@ PostgreSQL, and what is left.
 | `LIMIT ALL`, `OFFSET n ROWS`, `FETCH FIRST n ROWS ONLY` | `FOR UPDATE` and `FOR SHARE` are read, with no effect: a writer has the database to itself. |
 | `ILIKE`, `SIMILAR TO`, `~`, `~*`, `!~`, `!~*` | The regular expressions use the ECMAScript syntax of `std::regex`. |
 | `x = ANY (array or subquery)`, `x <> ALL (...)`, `x > ANY (...)` | |
-| `ARRAY[1, 2]`, `'{1,2}'::int[]`, `a[i]`, `@>`, `<@`, `&&` | An array is stored as a JSON array. |
+| `ARRAY[1, 2]`, `ARRAY(SELECT ...)`, `'{1,2}'::int[]`, `a[i]`, `@>`, `<@`, `&&`, `\|\|` | An array is stored as a JSON array. `\|\|` joins two arrays, or adds an element at either end. |
 | `+`, `-`, `*` and `/` with `DATE`, `TIMESTAMP` and `INTERVAL` | `date + integer` adds days, `date - date` gives days, `interval * 2` scales. |
 | `EXTRACT(field FROM x)`, `POSITION(a IN b)`, `SUBSTRING(s FROM n FOR m)`, `SUBSTRING(s FROM pattern)`, `TRIM(BOTH x FROM s)`, `OVERLAY(...)` | |
-| `->`, `->>` on `json` and `jsonb` | |
-| `f(x) AS t`, `f(x) AS t(a)` in `FROM` | For `generate_series` and `unnest` the name of the table is also the name of the column. |
+| `->`, `->>`, `#>`, `#>>`, `#-`, `?`, `?\|`, `?&`, `@>`, `<@`, `\|\|`, `-` on `json` and `jsonb` | `\|\|` merges two objects or joins arrays; `-` removes a key, the strings of a `text[]`, or an element by its index. The planner takes `\|\|` and `-` for jsonb when an operand is a json, jsonb or array column, a cast to one, or a JSON function; otherwise they are text and arithmetic. |
+| `f(x) AS t`, `f(x) AS t(a, b)`, `t AS x(a, b)`, `f(x) WITH ORDINALITY` in `FROM` | A function of one column that is only aliased names its column after the alias. The arguments of a function may read the items to its left (`FROM t, unnest(t.tags) AS tag`), as in PostgreSQL. |
+| `LATERAL (SELECT ...)`, `JOIN LATERAL ... ON true` | The sub-query reads the items to its left and runs again for each of their rows. |
+| `SELECT generate_series(1, 3)`, `SELECT id, unnest(tags) FROM t` | A function that returns rows, in the select list, gives a row for each of its rows. One such function per select list, and not in a query that aggregates. |
+| `GROUP BY ROLLUP (...)`, `CUBE (...)`, `GROUPING SETS (...)`, `grouping(a, b)` | Each grouping set is a part of a `UNION ALL`, so an `ORDER BY` names output columns. |
+| `percentile_cont(f)`, `percentile_disc(f)`, `mode()` `WITHIN GROUP (ORDER BY x)` | |
+| `x BETWEEN SYMMETRIC a AND b`, `(a, b) IN ((1, 2), (3, 4))`, `CURRENT_TIMESTAMP(0)` | |
 | `INSERT ... ON CONFLICT ... DO UPDATE / DO NOTHING`, `RETURNING` | `excluded` is the row that was not inserted. |
 | `DELETE ... USING` | |
 | `SELECT ... INTO [TEMP] table` | Makes the table. In PL/pgSQL it sets variables. |
 | `TABLE t`, `SHOW name`, `EXPLAIN` | `EXPLAIN` gives the plan of libsql. |
-| `string_agg(x, ',' ORDER BY y)`, `array_agg`, `bool_and`, `bool_or`, `every`, `stddev`, `variance` | |
+| `string_agg([DISTINCT] x, ',' ORDER BY y)`, `array_agg`, `bool_and`, `bool_or`, `every`, `stddev`, `variance` | |
 | `WITH RECURSIVE`, window functions, `FILTER (WHERE ...)` | As in the SQLite build. |
 
 ### Functions
@@ -54,34 +59,41 @@ In addition to the functions of the SQLite build:
 - Strings: `substr`, `substring`, `position`, `strpos`, `split_part`, `lpad`, `rpad`, `btrim`, `initcap`,
   `repeat`, `reverse`, `left`, `right`, `chr`, `ascii`, `md5`, `to_hex`, `encode`, `decode`, `quote_ident`,
   `quote_literal`, `quote_nullable`, `format`, `concat`, `concat_ws`, `starts_with`, `translate`, `bit_length`,
-  `octet_length`, `regexp_replace`, `greatest`, `least`.
+  `octet_length`, `regexp_replace`, `regexp_match`, `regexp_count`, `regexp_split_to_array`, `regexp_like`,
+  `greatest`, `least`.
 - Numbers: `div`, `mod`, `trunc`, `cbrt`, `factorial`, `gcd`, `lcm`, `random`, `power`.
 - Dates: `now`, `current_date`, `current_timestamp`, `localtimestamp`, `clock_timestamp`, `date_trunc`,
   `date_part`, `extract`, `age`, `to_char`, `to_date`, `to_timestamp`, `make_date`, `make_timestamp`,
-  `make_interval`.
+  `make_interval`, `justify_hours`, `justify_days`, `justify_interval`.
 - Arrays and JSON: `array_length`, `cardinality`, `array_append`, `array_prepend`, `array_cat`, `array_position`,
   `array_remove`, `array_to_string`, `string_to_array`, `json_build_object`, `json_build_array`, `to_json`,
-  `jsonb_extract_path_text`, and the `jsonb_` forms of them.
-- Table functions, in `FROM`: `generate_series` (integers, numbers, timestamps with an interval step) and
-  `unnest`.
+  `jsonb_extract_path_text`, `jsonb_set`, `jsonb_pretty`, `jsonb_strip_nulls`, `row_to_json(t)` and `to_jsonb(t)`
+  of a row, and the `jsonb_` forms of them.
+- Table functions, in `FROM` or the select list: `generate_series` (integers, numbers, timestamps with an interval
+  step), `unnest`, `regexp_matches`, `regexp_split_to_table`, `jsonb_each`, `jsonb_each_text`,
+  `jsonb_array_elements`, `jsonb_array_elements_text`, `jsonb_object_keys`, and their `json_` forms.
 - The session: `gen_random_uuid`, `version`, `current_setting`, `set_config`, `pg_typeof`, `pg_sleep`,
   `current_user`, `current_database`.
 
 ### Types
 
-The engine stores integers, floating-point numbers, texts and blobs. Each PostgreSQL type maps to one of them:
+The engine stores integers, floating-point numbers, texts and blobs. Each PostgreSQL type maps to one of them.
+`INSERT` and `UPDATE` convert a value to the type of its column as PostgreSQL's assignment does, with PostgreSQL's
+errors: `'12'` into an `integer` is 12, `'yes'` into a `boolean` is 1, `'2024-1-5'` into a `date` is
+`2024-01-05`, `'{a,b}'` into a `text[]` is an array, and `'abcd'` into a `varchar(3)` is `value too long for type
+character varying(3)`. A `STRICT` table keeps SQLite's rules.
 
 | Type | Stored as | What a conversion does |
 |---|---|---|
-| `smallint`, `integer`, `bigint`, `serial`, `bigserial` | Integer | Rounds a fraction, and checks the range. |
+| `smallint`, `integer`, `bigint`, `serial`, `bigserial` | Integer | Rounds a fraction, and checks the range (`integer` is 32 bits). |
 | `boolean` | Integer 1 or 0 | Reads `true`, `yes`, `on`, `1`, `t` and the opposites. |
-| `numeric(p, s)`, `decimal(p, s)` | Number | Rounds to `s` digits. |
+| `numeric(p, s)`, `decimal(p, s)` | Number | Rounds to `s` digits; more than `p - s` digits before the point is `numeric field overflow`. |
 | `real`, `double precision`, `float` | Floating-point number | |
-| `text`, `varchar(n)`, `char(n)`, `uuid`, `citext` | Text (UTF-8) | `varchar(n)` cuts to `n` characters. |
+| `text`, `varchar(n)`, `char(n)`, `uuid`, `citext` | Text (UTF-8) | A cast to `varchar(n)` cuts to `n` characters; a write of a longer value is an error, but for trailing spaces. `char(n)` is not padded. |
 | `date` | Text `YYYY-MM-DD` | |
 | `timestamp`, `timestamptz` | Text `YYYY-MM-DD HH:MM:SS[.ffffff]` | A time zone is read and the time is kept in UTC. |
 | `time`, `interval` | Text | `interval` prints as PostgreSQL does: `1 year 2 mons 3 days 04:05:06`. |
-| `json`, `jsonb` | Text | |
+| `json`, `jsonb` | Text | A write checks the JSON; `jsonb` is stored compact (`{"a":1}`, where PostgreSQL prints `{"a": 1}`). |
 | `type[]` | Text: a JSON array | `'{1,2}'` reads as an array. |
 | `bytea` | Blob | |
 
@@ -205,12 +217,14 @@ CALL transfer(1, 2, 40);
 
 ## What is left
 
-- `ALTER TYPE`, materialized views, `CREATE TYPE`, domains, `EXCLUDE` constraints, `ADD CONSTRAINT ... USING
-  INDEX`, dropping the primary key of a `SERIAL` column, `GENERATED ALWAYS AS (expr) STORED`, `DISTINCT ON` in a compound `SELECT`, `ALTER COLUMN ... TYPE` of a
-  generated column, `ADD`/`DROP IDENTITY`.
+- `CREATE TYPE` (enums and composite types), `ALTER TYPE`, domains, materialized views, `EXCLUDE` constraints,
+  `ADD CONSTRAINT ... USING INDEX`, dropping the primary key of a `SERIAL` column, `DISTINCT ON` in a compound
+  `SELECT`, `ALTER COLUMN ... TYPE` of a generated column, `ADD`/`DROP IDENTITY`.
+- `MERGE`, `INSERT`, `UPDATE` and `DELETE` in a `WITH`, more than one set-returning function in a select list, a
+  set-returning function in a query that aggregates, `ROWS FROM (...)`, array slices (`a[1:2]`).
 - `INOUT`, `OUT` and `VARIADIC` parameters, overloaded functions, triggers written in PL/pgSQL, named arguments
   in a function call in a query, cursors with parameters, `MOVE`, `FOR r IN EXECUTE`.
-- `U&''` and `B''` literals, `regexp_match`, `regexp_matches`, a set-returning function in the select list.
+- `U&''` and `B''` literals, the operators `@` (absolute value), `|/` and `||/`.
 - `PREPARE` and `EXECUTE` as SQL statements (use `Statement`), `COPY`, `LISTEN` that delivers.
 - `information_schema` and `pg_catalog` views (use `sqlite_master`), and sequences in them.
 - The PostgreSQL wire protocol: a program uses the C++ interface, the C interface or the remote client.

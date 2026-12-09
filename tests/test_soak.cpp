@@ -519,7 +519,11 @@ TEST(aGrowingDatabaseConvergesRatherThanKeepingPace)
              std::int64_t((4 + 2 * half) * perBatch));
     if (kSanitized)
         return;  // too short to have converged, and the wrong allocator anyway
-    CHECK(secondHeap <= firstHeap);
+    // The heap may take one step that the first half did not: a growing store doubles its page table, and when no
+    // free hole holds the new table, glibc extends the top of the heap by it and its 128 KiB pad. That is one step,
+    // not cost that keeps pace with the traffic; the live bytes, which count every allocation, stay exact.
+    constexpr long long kOneHeapStep = 256 * 1024;
+    CHECK(secondHeap <= firstHeap + kOneHeapStep);
     CHECK(secondLive <= firstLive);
     CHECK(end.liveBlocks - start.liveBlocks <= 512);
 }

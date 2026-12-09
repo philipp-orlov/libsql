@@ -160,7 +160,7 @@ TEST(parity_select_and_dml)
 TEST(parity_values_roundtrip)
 {
     parity("values", [](Database& db, Log& log) {
-        db.exec("CREATE TABLE v(i INTEGER, r REAL, t TEXT, b BLOB, d DATETIME, a)");
+        db.exec("CREATE TABLE v(i BIGINT, r REAL, t TEXT, b BLOB, d DATETIME, a)");
         std::vector<Params> rows = {
             {Value(0), Value(0.0), Value(""), Value::blob("", 0), Value(Datetime{0}), Value()},
             {Value(std::int64_t(1) << 62), Value(-1.5e300), Value("text with 'quotes' and \"doubles\""), Value::blob("\xff\x00\x01", 3),

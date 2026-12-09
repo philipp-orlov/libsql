@@ -467,6 +467,123 @@ void Planner::resolve(ExprPtr& ep, Scope& scope, unsigned flags)
     for (ExprPtr& x : e.list)
         resolve(x, scope, flags);
     computeExprMeta(e);
+    if constexpr (kPostgresql) {
+        if (e.kind == ExprKind::Binary)
+            pgRetype(ep);
+    }
+}
+
+namespace {
+
+/// PostgreSQL: whether an expression is json, jsonb or an array, as far as the plan knows.
+bool pgJsonish(const Expr& e)
+{
+    if (e.kind == ExprKind::Column)
+        return e.pgJson != 0;
+    if (e.kind != ExprKind::Function && e.kind != ExprKind::Aggregate)
+        return false;
+    static const char* const kNames[] = {
+        "pg_json", "pg_array", "json_array", "json_object", "json_group_array", "json_group_object", "pg_to_json",
+        "pg_jsonb_set", "pg_json_path", "pg_json_path_array", "->", "json", "jsonb", "json_set", "json_insert",
+        "json_replace", "json_remove", "json_patch", "array_append", "array_prepend", "array_cat", "array_remove",
+        "string_to_array", "pg_jsonb_concat", "pg_jsonb_minus", "pg_jsonb_delete_path", "jsonb_strip_nulls",
+        "json_strip_nulls", "regexp_split_to_array", "regexp_match", "pg_array_fill"};
+    for (const char* n : kNames)
+        if (equalsNoCase(e.name, n))
+            return true;
+    return false;
+}
+
+}  // namespace
+
+void Planner::pgRetype(ExprPtr& ep)
+{
+    Expr& e = *ep;
+    const BinaryOp op = BinaryOp(e.op);
+    const char* name = nullptr;
+    if (op == BinaryOp::Concat && (pgJsonish(*e.lhs) || pgJsonish(*e.rhs)))
+        name = "pg_jsonb_concat";
+    else if (op == BinaryOp::Sub && pgJsonish(*e.lhs))
+        name = "pg_jsonb_minus";
+    if (!name)
+        return;
+    ExprPtr f = makeExpr(ExprKind::Function);
+    f->name = name;
+    f->begin = e.begin;
+    f->end = e.end;
+    f->height = e.height;
+    f->list.push_back(std::move(e.lhs));
+    f->list.push_back(std::move(e.rhs));
+    f->fn = findFunction(session_.conn, name, 2);
+    if (!f->fn)
+        error(std::string("no such function: ") + name);
+    computeExprMeta(*f);
+    ep = std::move(f);
+}
+
+bool Planner::pgExpandRow(Expr& e, Scope& scope)
+{
+    if (e.list.size() != 1 || e.list[0]->kind != ExprKind::Column || !e.list[0]->table.empty())
+        return false;
+    const std::string alias = e.list[0]->name;
+    for (Scope* s = &scope; s; s = s->parent) {
+        if (!s->sources)
+            continue;
+        const std::size_t limit = std::min(s->visible, s->sources->size());
+        // A column of that name wins over the row.
+        for (std::size_t i = 0; i < limit; ++i) {
+            const SourceNode& src = (*s->sources)[i];
+            for (const std::string& c : src.columns)
+                if (equalsNoCase(c, alias))
+                    return false;
+            if (src.table && src.table->find(alias) >= 0)
+                return false;
+        }
+        for (std::size_t i = 0; i < limit; ++i) {
+            const SourceNode& src = (*s->sources)[i];
+            if (!equalsNoCase(src.alias, alias))
+                continue;
+            std::vector<std::string> names;
+            std::vector<bool> json;
+            if (src.table) {
+                for (const Column& c : src.table->columns) {
+                    names.push_back(c.name);
+                    json.push_back(c.pgStore.kind == PgStoreType::Json || c.pgStore.kind == PgStoreType::Jsonb ||
+                                   c.pgStore.kind == PgStoreType::Array);
+                }
+            } else {
+                for (std::size_t k = 0; k < src.columns.size(); ++k)
+                    if (k >= src.hidden.size() || !src.hidden[k])
+                        names.push_back(src.columns[k]);
+            }
+            const std::uint32_t at = e.list[0]->begin;
+            e.list.clear();
+            json.resize(names.size(), false);
+            for (std::size_t k = 0; k < names.size(); ++k) {
+                const std::string& n = names[k];
+                ExprPtr key = makeExpr(ExprKind::Literal);
+                key->literal = Value(n);
+                key->begin = key->end = at;
+                ExprPtr col = makeExpr(ExprKind::Column);
+                col->name = n;
+                col->table = src.alias;
+                col->begin = col->end = at;
+                if (json[k]) {
+                    // A json or array column is a JSON value in the object, not a string.
+                    ExprPtr doc = makeExpr(ExprKind::Function);
+                    doc->name = "json";
+                    doc->begin = doc->end = at;
+                    doc->list.push_back(std::move(col));
+                    col = std::move(doc);
+                }
+                e.list.push_back(std::move(key));
+                e.list.push_back(std::move(col));
+            }
+            e.name = "json_object";
+            return true;
+        }
+    }
+    return false;
 }
 
 void Planner::resolveColumn(ExprPtr& ep, Scope& scope, unsigned flags)
@@ -535,6 +652,12 @@ void Planner::resolveColumn(ExprPtr& ep, Scope& scope, unsigned flags)
             if (found->table && found->table->strict &&
                 found->table->columns[std::size_t(foundCol)].strictType == StrictType::Datetime)
                 e.strictDatetime = true;
+            if constexpr (kPostgresql) {
+                if (found->table) {
+                    const PgStoreType::Kind k = found->table->columns[std::size_t(foundCol)].pgStore.kind;
+                    e.pgJson = k == PgStoreType::Json || k == PgStoreType::Jsonb ? 1 : k == PgStoreType::Array ? 2 : 0;
+                }
+            }
             if (found->kind == SourceNode::Kind::Table)
                 useColumn(*found, std::size_t(foundCol));
             if (found->table && found->table->rowidAlias == foundCol)
@@ -581,6 +704,10 @@ void Planner::resolveColumn(ExprPtr& ep, Scope& scope, unsigned flags)
 void Planner::resolveFunction(ExprPtr& ep, Scope& scope, unsigned flags)
 {
     Expr& e = *ep;
+    if constexpr (kPostgresql) {
+        if (equalsNoCase(e.name, "pg_to_json"))
+            pgExpandRow(e, scope);
+    }
     const int argc = int(e.list.size());
     const FunctionDef* def = findFunction(session_.conn, e.name, argc);
     if (!def && session_.conn && session_.conn->tsql.findFunction)
@@ -602,7 +729,8 @@ void Planner::resolveFunction(ExprPtr& ep, Scope& scope, unsigned flags)
             error("misuse of aggregate function " + e.name + "()");
         if (!(flags & kAllowAggregate) || !scope.core)
             error("misuse of aggregate function " + e.name + "()");
-        if (e.distinct && argc != 1)
+        // PostgreSQL: string_agg(DISTINCT x, ','): the first argument is the one that is distinct.
+        if (e.distinct && argc != 1 && !kPostgresql)
             error("DISTINCT aggregates must have exactly one argument");
         const unsigned inner = (flags & ~(kAllowWindow | kAllowAlias)) | kInAggregate;
         for (ExprPtr& x : e.list)
@@ -660,6 +788,19 @@ void Planner::resolveFunction(ExprPtr& ep, Scope& scope, unsigned flags)
     if (e.op == kIdentity && !e.list.empty()) {
         e.affinity = e.list[0]->affinity;
         e.hasAffinity = e.list[0]->hasAffinity;
+    }
+    if constexpr (kPostgresql) {
+        // jsonb @> jsonb: containment of documents, not of arrays.
+        if (equalsNoCase(e.name, "pg_array_contains") && e.list.size() == 2) {
+            bool json = false;
+            for (const ExprPtr& x : e.list)
+                json = json || (pgJsonish(*x) && !(x->kind == ExprKind::Column && x->pgJson == 2) &&
+                                !equalsNoCase(x->name, "pg_array") && !equalsNoCase(x->name, "json_array"));
+            if (json) {
+                e.name = "pg_jsonb_contains";
+                e.fn = findFunction(session_.conn, e.name, 2);
+            }
+        }
     }
 }
 
@@ -979,6 +1120,22 @@ SubqueryPlan* Planner::planView(const View& v, std::size_t store)
     return sub;
 }
 
+/// AS t(a, b): the visible columns of a source take the names, in order.
+void Planner::nameColumns(SourceNode& src, const FromItem& item)
+{
+    if (item.columnNames.empty())
+        return;
+    std::size_t k = 0;
+    for (std::size_t i = 0; i < src.columns.size() && k < item.columnNames.size(); ++i) {
+        if (i < src.hidden.size() && src.hidden[i])
+            continue;
+        src.columns[i] = item.columnNames[k++];
+    }
+    if (k < item.columnNames.size())
+        error("table \"" + (item.alias.empty() ? item.name : item.alias) + "\" has " + std::to_string(k) +
+              " columns available but " + std::to_string(item.columnNames.size()) + " columns specified");
+}
+
 void Planner::addSource(FromItem& item, CorePlan& core, Scope& scope)
 {
     if (item.kind == FromItem::Kind::Group) {
@@ -996,7 +1153,15 @@ void Planner::addSource(FromItem& item, CorePlan& core, Scope& scope)
     if (item.kind == FromItem::Kind::Subquery) {
         src.kind = SourceNode::Kind::Rows;
         SubqueryPlan* sub = newSubquery(SubqueryPlan::Kind::Rows);
-        sub->select = planSelect(*item.subquery, scope.parent, scope.text, sub);
+        if (item.lateral) {
+            // LATERAL: the sub-query reads the items to its left, and runs again for each of their rows.
+            const std::size_t saved = scope.visible;
+            scope.visible = core.sources.size();
+            sub->select = planSelect(*item.subquery, &scope, scope.text, sub);
+            scope.visible = saved;
+        } else {
+            sub->select = planSelect(*item.subquery, scope.parent, scope.text, sub);
+        }
         sub->width = sub->select->columns;
         sub->exclusive = true;
         src.rows = sub;
@@ -1038,7 +1203,22 @@ void Planner::addSource(FromItem& item, CorePlan& core, Scope& scope)
             src.collation.push_back(kDefaultCollation);
             src.hidden.push_back(int(i) >= fn->hiddenStart);
         }
-        src.width = fn->columns.size();
+        if (item.ordinality) {
+            src.columns.push_back("ordinality");
+            src.affinity.push_back(Affinity::Integer);
+            src.collation.push_back(kDefaultCollation);
+            src.hidden.push_back(false);
+            src.ordinality = true;
+        }
+        if (item.aliasNamesColumn && item.columnNames.empty()) {
+            int visible = 0;
+            for (std::size_t i = 0; i < fn->columns.size(); ++i)
+                visible += int(i) < fn->hiddenStart;
+            if (visible == 1)
+                src.columns[0] = item.alias;
+        }
+        nameColumns(src, item);
+        src.width = src.columns.size();
         src.base = allocate(src.width);
         // Arguments may read the sources to the left (and outer queries).
         const std::size_t saved = scope.visible;
@@ -1100,6 +1280,7 @@ void Planner::addSource(FromItem& item, CorePlan& core, Scope& scope)
     }
     if (const Table* t = findTable(item.schema, item.name, store)) {
         SourceNode& added = addTableSource(core.sources, *t, store, item.alias);
+        nameColumns(added, item);
         added.join = item.join;
         added.indexedBy = item.indexedBy;
         added.notIndexed = item.notIndexed;

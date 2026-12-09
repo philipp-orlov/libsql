@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 
+#include "internal/func.hpp"
 #include "internal/lexer.hpp"
 #include "internal/parser.hpp"
 #include "internal/util.hpp"
@@ -326,6 +327,8 @@ Table buildTable(const CreateTableStmt& s, std::string sql)
         c.name = d.name;
         c.declType = d.type;
         c.affinity = affinityOfTypeName(d.type);
+        if (kPostgresql)
+            c.pgStore = pgStoreTypeOf(d.type);
         if (s.strict) {
             if (d.type.empty())
                 invalid("missing datatype for " + s.name + "." + d.name);
