@@ -247,11 +247,17 @@
     {
         ColumnDef c;
         c.name = name();
+        c.typeBegin = prevEnd();
+        const std::size_t typeAt = at_;
         c.type = typeName();
+        if (at_ != typeAt)
+            c.typeBegin = toks_[typeAt].offset;
+        c.typeEnd = at_ != typeAt ? prevEnd() : c.typeBegin;
         if (kPostgresql && pgSerial(pgUpper(c.type)))
             c.identity = true;
         for (;;) {
             std::string cname;
+            const std::uint32_t itemBegin = cur().offset;  // with its CONSTRAINT name
             if (acceptKeyword("CONSTRAINT"))
                 cname = name();
             if (cur().isKeyword("PRIMARY")) {
@@ -271,9 +277,11 @@
                 at_ += 2;
                 c.notNull = true;
                 c.notNullConflict = onConflict();
+                c.nullSpans.emplace_back(itemBegin, prevEnd());
             } else if (cur().isKeyword("NULL")) {
                 ++at_;
                 (void)onConflict();
+                c.nullSpans.emplace_back(itemBegin, prevEnd());
             } else if (kMssql && cur().isKeyword("IDENTITY")) {
                 ++at_;
                 if (cur().isPunct("("))
@@ -291,8 +299,11 @@
                 ck.expr = expr();
                 expectPunct(")");
                 c.checks.push_back(std::move(ck));
-            } else if (acceptKeyword("DEFAULT")) {
+            } else if (cur().isKeyword("DEFAULT")) {
+                c.defaultBegin = itemBegin;
+                ++at_;
                 c.defaultExpr = defaultValue();
+                c.defaultEnd = prevEnd();
             } else if (acceptKeyword("COLLATE")) {
                 c.collation = name();
             } else if (cur().isKeyword("REFERENCES")) {
@@ -331,6 +342,7 @@
                 break;
             }
         }
+        c.end = prevEnd();
         return c;
     }
 

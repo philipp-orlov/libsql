@@ -1364,7 +1364,8 @@ transactions), what is left (exact decimals, `PIVOT`, bulk load), and how to add
 
 A build with `-DSQL_DIALECT=postgresql` reads the SQL of PostgreSQL 16 and PL/pgSQL in place of the language of
 SQLite: `x::type`, `SERIAL` and `IDENTITY`, `ILIKE`, `SIMILAR TO` and `~`, `= ANY (array)`, arrays, dates with
-intervals, `ON CONFLICT`, `RETURNING`, `DELETE ... USING`, `FETCH FIRST`, dollar-quoted strings, and the functions
+intervals, `ON CONFLICT`, `RETURNING`, `DELETE ... USING`, `SELECT DISTINCT ON`, `FETCH FIRST`,
+`ALTER TABLE ... ALTER COLUMN ... TYPE ... USING`, NULLs that sort last, dollar-quoted strings, and the functions
 of PostgreSQL (`to_char`, `date_trunc`, `age`, `split_part`, `format`, `generate_series`, `unnest`, `string_agg`,
 ...). Names fold to lower case and result columns have PostgreSQL's names (`count`, `?column?`).
 
@@ -1392,7 +1393,7 @@ SQLSTATE. `SET`, `SHOW` and `current_setting` keep the settings of the connectio
 
 A database file belongs to the dialect that made it. [docs/postgresql.md](docs/postgresql.md) lists what the
 build reads, the types and how they are stored (`numeric` is not exact, arrays are JSON, dates are text), where
-it differs from PostgreSQL, and what is left (`DISTINCT ON`, `ALTER COLUMN`, the wire protocol).
+it differs from PostgreSQL, and what is left (`ADD CONSTRAINT`, sequences, the wire protocol).
 
 ## Building
 

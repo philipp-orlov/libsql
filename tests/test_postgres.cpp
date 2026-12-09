@@ -367,6 +367,99 @@ END $$)");
     CHECK_EQ(only(db.exec("SELECT k FROM kv WHERE v = 0")), "count=2 k1=10 k2=20 k3=30");
 }
 
+TEST(distinctOnKeepsTheFirstRowOfEachKey)
+{
+    tst::Scratch scratch("pg-distinct-on");
+    Database db = scratch.open();
+    db.exec("CREATE TABLE w (city TEXT, day INT, temp INT)");
+    db.exec("INSERT INTO w VALUES ('a', 1, 10), ('a', 2, 15), ('b', 1, 20), ('b', 3, 5), (NULL, 1, 1), (NULL, 2, 2), "
+            "('c', 1, NULL), ('c', 2, 7)");
+    // NULL sorts last ascending and first descending, as in PostgreSQL.
+    CHECK_EQ(flatten(db.exec("SELECT x FROM (VALUES (1), (NULL), (3)) v(x) ORDER BY x")), "1;3;NULL");
+    CHECK_EQ(flatten(db.exec("SELECT x FROM (VALUES (1), (NULL), (3)) v(x) ORDER BY x DESC")), "NULL;3;1");
+    CHECK_EQ(flatten(db.exec("SELECT DISTINCT ON (city) city, day, temp FROM w ORDER BY city, day DESC")),
+             "a|2|15;b|3|5;c|2|7;NULL|2|2");
+    CHECK_EQ(flatten(db.exec("SELECT DISTINCT ON (city) city, temp FROM w ORDER BY city, temp DESC")),
+             "a|15;b|20;c|NULL;NULL|2");
+    // With no ORDER BY the rows come out in key order.
+    CHECK_EQ(flatten(db.exec("SELECT DISTINCT ON (city) city FROM w")), "a;b;c;NULL");
+    // A position and an alias name the key; OFFSET and LIMIT count the rows that are left.
+    CHECK_EQ(flatten(db.exec("SELECT DISTINCT ON (1) city AS c, day FROM w ORDER BY 1, day LIMIT 2 OFFSET 1")),
+             "b|1;c|1");
+    CHECK_EQ(flatten(db.exec("SELECT DISTINCT ON (c) city AS c, day FROM w ORDER BY c, day DESC")),
+             "a|2;b|3;c|2;NULL|2");
+    CHECK_EQ(flatten(db.exec("SELECT DISTINCT ON (upper(city), day > 1) day FROM w ORDER BY upper(city), day > 1, day")),
+             "1;2;1;3;1;2;1;2");
+    CHECK_THROWS(db.exec("SELECT DISTINCT ON (city) city FROM w ORDER BY day"), ErrorCode::InvalidArgument);
+    // An outer filter does not reach inside: it applies to the rows DISTINCT ON kept.
+    CHECK_EQ(flatten(db.exec("SELECT * FROM (SELECT DISTINCT ON (city) city, temp FROM w ORDER BY city, temp) s "
+                             "WHERE temp > 5")),
+             "a|10;c|7");
+    // Over an index walk the rows arrive in order and are not sorted again.
+    db.exec("CREATE TABLE e (id SERIAL PRIMARY KEY, dept TEXT NOT NULL, pay INT NOT NULL)");
+    db.exec("CREATE INDEX ON e (dept, pay)");
+    db.exec("INSERT INTO e (dept, pay) VALUES ('x', 5), ('x', 9), ('y', 3), ('y', 1), ('z', 4)");
+    CHECK_EQ(flatten(db.exec("SELECT DISTINCT ON (dept) dept, pay FROM e WHERE dept > 'a' ORDER BY dept, pay")),
+             "x|5;y|1;z|4");
+    CHECK_EQ(flatten(db.exec("SELECT DISTINCT ON (dept) dept, pay FROM e ORDER BY dept DESC, pay DESC")),
+             "z|4;y|3;x|9");
+}
+
+TEST(alterColumnChangesTypeDefaultAndNullability)
+{
+    tst::Scratch scratch("pg-alter-column");
+    Database db = scratch.open();
+    db.exec("CREATE TABLE t (id SERIAL PRIMARY KEY, code TEXT UNIQUE, qty TEXT, price NUMERIC(10, 2) DEFAULT 1.5, "
+            "note VARCHAR(20))");
+    db.exec("CREATE INDEX ON t (qty)");
+    db.exec("CREATE TABLE audit (n INT)");
+    db.exec("CREATE TRIGGER tr AFTER UPDATE ON t BEGIN INSERT INTO audit VALUES (1); END");
+    db.exec("INSERT INTO t (code, qty, note) VALUES ('a', '10', 'hello'), ('b', ' 7', 'world!!'), ('c', NULL, NULL)");
+    // Text to integer needs USING, as in PostgreSQL.
+    CHECK_THROWS(db.exec("ALTER TABLE t ALTER COLUMN qty TYPE integer"), ErrorCode::TypeMismatch);
+    db.exec("ALTER TABLE t ALTER COLUMN qty TYPE integer USING trim(qty)::integer");
+    CHECK_EQ(flatten(db.exec("SELECT qty, typeof(qty) FROM t ORDER BY id")), "10|integer;7|integer;NULL|null");
+    CHECK_EQ(only(db.exec("SELECT code FROM t WHERE qty = 7")), "b");  // through the rewritten index
+    CHECK_EQ(only(db.exec("SELECT count(*) FROM audit")), "0");       // no trigger fires
+    CHECK_THROWS(db.exec("ALTER TABLE t ALTER note TYPE varchar(5)"), ErrorCode::InvalidArgument);
+    db.exec("ALTER TABLE t ALTER note TYPE varchar(7)");
+    db.exec("ALTER TABLE t ALTER COLUMN price SET DATA TYPE numeric(10, 0)");
+    CHECK_EQ(only(db.exec("SELECT price FROM t WHERE code = 'a'")), "2");
+    // NOT NULL: checked against the rows, then kept.
+    CHECK_THROWS(db.exec("ALTER TABLE t ALTER COLUMN qty SET NOT NULL"), ErrorCode::ConstraintViolation);
+    db.exec("ALTER TABLE t ALTER COLUMN code SET NOT NULL");
+    CHECK_THROWS(db.exec("INSERT INTO t (code) VALUES (NULL)"), ErrorCode::ConstraintViolation);
+    db.exec("ALTER TABLE t ALTER COLUMN code DROP NOT NULL, ALTER COLUMN price SET DEFAULT 2 + 3");
+    CHECK_EQ(only(db.exec("INSERT INTO t (code) VALUES (NULL) RETURNING price")), "5");
+    db.exec("ALTER TABLE t ALTER COLUMN price DROP DEFAULT");
+    CHECK_EQ(flatten(db.exec("INSERT INTO t (code) VALUES ('z') RETURNING price")), "NULL");
+    CHECK_THROWS(db.exec("ALTER TABLE t ALTER COLUMN id DROP NOT NULL"), ErrorCode::InvalidArgument);
+    db.exec("ALTER TABLE t ALTER COLUMN id TYPE bigint");  // the integer key: already 64 bits
+    db.exec("ALTER TABLE t ALTER COLUMN code SET STATISTICS 100");
+    CHECK_EQ(only(db.exec("SELECT sql FROM sqlite_master WHERE name = 't'")),
+             "CREATE TABLE t (id SERIAL PRIMARY KEY, code TEXT UNIQUE, qty integer, price numeric(10, 0), note varchar(7))");
+    // A column added later: its rows keep the DEFAULT they had when it changes.
+    db.exec("CREATE TABLE p (id INT PRIMARY KEY, v TEXT)");
+    db.exec("INSERT INTO p VALUES (1, 'a'), (2, 'b')");
+    db.exec("ALTER TABLE p ADD COLUMN flag INT DEFAULT 7");
+    db.exec("ALTER TABLE p ALTER COLUMN flag SET DEFAULT 9");
+    db.exec("INSERT INTO p (id, v) VALUES (3, 'c')");
+    CHECK_EQ(flatten(db.exec("SELECT flag FROM p ORDER BY id")), "7;7;9");
+    // A key column: the rows move to their new keys; a duplicate stops the change and keeps the table as it was.
+    db.exec("ALTER TABLE p ALTER COLUMN id TYPE text");
+    CHECK_EQ(flatten(db.exec("SELECT typeof(id) FROM p ORDER BY id")), "text;text;text");
+    db.exec("CREATE TABLE q (k TEXT UNIQUE)");
+    db.exec("INSERT INTO q VALUES ('1'), ('01')");
+    CHECK_THROWS(db.exec("ALTER TABLE q ALTER k TYPE int USING k::int"), ErrorCode::ConstraintViolation);
+    CHECK_EQ(flatten(db.exec("SELECT k FROM q ORDER BY k")), "01;1");
+    CHECK_EQ(only(db.exec("PRAGMA integrity_check")), "ok");
+    // The stored definition reads again.
+    db = Database();
+    db = scratch.open();
+    CHECK_EQ(flatten(db.exec("SELECT qty FROM t WHERE qty IS NOT NULL ORDER BY qty")), "7;10");
+    CHECK_EQ(only(db.exec("SELECT typeof(id) FROM p WHERE v = 'a'")), "text");
+}
+
 int main()
 {
     return tst::runAll("postgres");

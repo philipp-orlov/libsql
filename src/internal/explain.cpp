@@ -125,6 +125,8 @@ public:
             add(parent, "USE TEMP B-TREE FOR GROUP BY");
         if (c.distinct)
             add(parent, "USE TEMP B-TREE FOR DISTINCT");
+        if (c.distinctOn)
+            add(parent, "DISTINCT ON: FIRST ROW OF EACH KEY");
     }
 
     void select(const SelectPlan& sp, int parent)

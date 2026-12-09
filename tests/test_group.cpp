@@ -131,9 +131,15 @@ TEST(ordersAndPagesGroups)
     CHECK_EQ(tst::flatten(db.exec("SELECT dept, SUM(pay) FROM staff WHERE dept IS NOT NULL"
                                   " GROUP BY dept ORDER BY dept DESC")),
              std::string("ops|220;eng|220"));
+#ifndef SQL_DIALECT_POSTGRESQL  // PostgreSQL sorts NULL as larger than any value
     CHECK_EQ(tst::flatten(db.exec("SELECT dept FROM staff GROUP BY dept"
                                   " ORDER BY dept LIMIT 1 OFFSET 1")),
              std::string("eng"));
+#else
+    CHECK_EQ(tst::flatten(db.exec("SELECT dept FROM staff GROUP BY dept"
+                                  " ORDER BY dept LIMIT 1 OFFSET 1")),
+             std::string("ops"));
+#endif
 }
 
 TEST(ordersByResultAliasAndPosition)

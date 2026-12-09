@@ -30,6 +30,8 @@ PostgreSQL, and what is left.
 | PostgreSQL | Notes |
 |---|---|
 | `x::type`, `CAST(x AS type)`, `type 'literal'` | See the types. |
+| `SELECT DISTINCT ON (a, ...) ... ORDER BY a, ...` | The first row of each group, in ORDER BY order. As in PostgreSQL the terms must match the first ORDER BY terms ("SELECT DISTINCT ON expressions must match initial ORDER BY expressions"); without ORDER BY the rows come out in key order. A term may be a position or an alias. Over an index that gives the order, the rows are not sorted again, and only one key is held. |
+| `ORDER BY` | NULL sorts as larger than any value: last when ascending, first when descending, as in PostgreSQL. `NULLS FIRST` and `NULLS LAST` change it. This holds in window and aggregate `ORDER BY` too. |
 | `LIMIT ALL`, `OFFSET n ROWS`, `FETCH FIRST n ROWS ONLY` | `FOR UPDATE` and `FOR SHARE` are read, with no effect: a writer has the database to itself. |
 | `ILIKE`, `SIMILAR TO`, `~`, `~*`, `!~`, `!~*` | The regular expressions use the ECMAScript syntax of `std::regex`. |
 | `x = ANY (array or subquery)`, `x <> ALL (...)`, `x > ANY (...)` | |
@@ -91,8 +93,19 @@ The engine stores integers, floating-point numbers, texts and blobs. Each Postgr
 - `CREATE [UNIQUE] INDEX [CONCURRENTLY] [IF NOT EXISTS] [name] ON [ONLY] t [USING btree | hash] (...)`
   with `INCLUDE`, `WITH`, `TABLESPACE` and `WHERE`. An index with no name is named as PostgreSQL names it
   (`t_col_idx`, `t_col_key`).
-- `ALTER TABLE ... ADD COLUMN [IF NOT EXISTS]`, `DROP COLUMN [IF EXISTS]`, `RENAME COLUMN`, `RENAME TO`, and
-  more than one action in one statement. `OWNER TO` is read, with no effect.
+- `ALTER TABLE ... ADD COLUMN [IF NOT EXISTS]`, `DROP COLUMN [IF EXISTS]`, `RENAME COLUMN`, `RENAME TO`,
+  `ALTER COLUMN`, and more than one action in one statement. `OWNER TO` is read, with no effect.
+- `ALTER [COLUMN] c [SET DATA] TYPE type [COLLATE c] [USING expression]` converts every row, and the indexes and
+  constraints follow: a value that breaks a UNIQUE or CHECK stops the change and leaves the table as it was. No
+  trigger fires. Without `USING` only the conversions PostgreSQL makes on assignment are allowed (between numbers,
+  to text, between dates and times); text to a number needs `USING` (`column "c" cannot be cast automatically to
+  type integer`). A text longer than a new `varchar(n)` stops the change (`value too long`). A key column takes
+  its rows to their new keys. The integer key of a table (`SERIAL`, `INTEGER PRIMARY KEY`) is 64 bits whatever its
+  type: `TYPE bigint` on it changes nothing, and another type is refused.
+- `ALTER [COLUMN] c SET DEFAULT expression | DROP DEFAULT`: rows that took the old default when the column was
+  added keep it. `SET NOT NULL` checks the rows first (`column "c" of relation "t" contains null values`).
+  `DROP NOT NULL` is refused on a primary key column. `SET STATISTICS`, `SET STORAGE` and `SET (...)` are read,
+  with no effect.
 - `CREATE OR REPLACE VIEW`, `DROP TABLE | VIEW | INDEX | FUNCTION | PROCEDURE [IF EXISTS] a, b [CASCADE]`.
 - `TRUNCATE a, b [RESTART IDENTITY | CONTINUE IDENTITY] [CASCADE]`.
 - Read, with no effect: `CREATE EXTENSION`, `CREATE SCHEMA`, `CREATE ROLE`, `COMMENT ON`, `GRANT`, `REVOKE`,
@@ -167,8 +180,9 @@ CALL transfer(1, 2, 40);
 
 ## What is left
 
-- `DISTINCT ON`, `ALTER COLUMN`, `ADD CONSTRAINT`, `ALTER TYPE`, materialized views, `CREATE TYPE`, domains,
-  sequences as objects (`nextval`), `GENERATED ALWAYS AS (expr) STORED`.
+- `ADD CONSTRAINT`, `ALTER TYPE`, materialized views, `CREATE TYPE`, domains, sequences as objects (`nextval`),
+  `GENERATED ALWAYS AS (expr) STORED`, `DISTINCT ON` in a compound `SELECT`, `ALTER COLUMN ... TYPE` of a
+  generated column, `ADD`/`DROP IDENTITY`.
 - `INOUT`, `OUT` and `VARIADIC` parameters, overloaded functions, triggers written in PL/pgSQL, named arguments
   in a function call in a query, cursors with parameters, `MOVE`, `FOR r IN EXECUTE`.
 - `U&''` and `B''` literals, `regexp_match`, `regexp_matches`, a set-returning function in the select list.

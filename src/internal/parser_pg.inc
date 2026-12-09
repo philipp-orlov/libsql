@@ -1279,8 +1279,71 @@
         acceptKeyword("CASCADE") || acceptKeyword("RESTRICT");
     }
 
+    /// ALTER [COLUMN] c (after ALTER TABLE t ALTER): [SET DATA] TYPE type [COLLATE c] [USING expr], SET DEFAULT expr,
+    /// DROP DEFAULT, SET NOT NULL, DROP NOT NULL. False for a change of no effect here (SET STATISTICS, SET STORAGE,
+    /// SET/RESET (options)); the caller skips it.
+    bool pgAlterColumn(AlterTableStmt& s)
+    {
+        acceptKeyword("COLUMN");
+        s.action = AlterTableStmt::Action::AlterColumn;
+        s.column = name();
+        if (cur().isKeyword("SET") && peek().isKeyword("DATA") && peek(2).isKeyword("TYPE"))
+            at_ += 2;
+        if (acceptKeyword("TYPE")) {
+            s.change = AlterTableStmt::ColumnChange::Type;
+            s.typeBegin = cur().offset;
+            const PgType t = pgType();
+            if (t.base.empty())
+                fail();
+            if (acceptKeyword("COLLATE"))
+                (void)name();
+            s.typeEnd = prevEnd();
+            if (acceptKeyword("USING")) {
+                s.usingBegin = cur().offset;
+                (void)expr();
+                s.usingEnd = prevEnd();
+            }
+            return true;
+        }
+        if (acceptKeyword("SET")) {
+            if (acceptKeyword("DEFAULT")) {
+                s.change = AlterTableStmt::ColumnChange::SetDefault;
+                s.exprBegin = cur().offset;
+                (void)expr();
+                s.exprEnd = prevEnd();
+                return true;
+            }
+            if (cur().isKeyword("NOT") && peek().isKeyword("NULL")) {
+                at_ += 2;
+                s.change = AlterTableStmt::ColumnChange::SetNotNull;
+                return true;
+            }
+            if (cur().isKeyword("STATISTICS") || cur().isKeyword("STORAGE") || cur().isKeyword("COMPRESSION") ||
+                cur().isPunct("("))
+                return false;
+            throw Error(ErrorCode::Unsupported, "ALTER TABLE ... ALTER COLUMN ... SET " + pgUpper(cur().text) +
+                                                    " is not supported");
+        }
+        if (acceptKeyword("DROP")) {
+            if (acceptKeyword("DEFAULT")) {
+                s.change = AlterTableStmt::ColumnChange::DropDefault;
+                return true;
+            }
+            if (cur().isKeyword("NOT") && peek().isKeyword("NULL")) {
+                at_ += 2;
+                s.change = AlterTableStmt::ColumnChange::DropNotNull;
+                return true;
+            }
+            throw Error(ErrorCode::Unsupported, "ALTER TABLE ... ALTER COLUMN ... DROP " + pgUpper(cur().text) +
+                                                    " is not supported");
+        }
+        if (cur().isKeyword("RESET") && peek().isPunct("("))
+            return false;
+        throw Error(ErrorCode::Unsupported, "ALTER TABLE ... ALTER COLUMN ... " + pgUpper(cur().text) + " is not supported");
+    }
+
     /// ALTER TABLE [IF EXISTS] [ONLY] name action [, action]: ADD [COLUMN] [IF NOT EXISTS], DROP [COLUMN] [IF EXISTS],
-    /// RENAME [COLUMN] a TO b, RENAME TO. OWNER TO and the other ALTERs of no effect here are read.
+    /// RENAME [COLUMN] a TO b, RENAME TO, ALTER [COLUMN]. OWNER TO and the other ALTERs of no effect here are read.
     void pgAlter(std::vector<StatementNode>& out)
     {
         const std::uint32_t begin = cur().offset;
@@ -1335,6 +1398,14 @@
                 s.action = AlterTableStmt::Action::DropColumn;
                 s.column = name();
                 acceptKeyword("CASCADE") || acceptKeyword("RESTRICT");
+            } else if (acceptKeyword("ALTER")) {
+                if (!pgAlterColumn(s)) {
+                    // SET STATISTICS, SET STORAGE, SET (options), RESET (options): how PostgreSQL stores the column.
+                    while (cur().kind != Tok::End && !cur().isPunct(";") && !cur().isPunct(","))
+                        ++at_;
+                    emitStep(out, ScriptStep::Kind::Nop);
+                    continue;
+                }
             } else if (cur().isKeyword("OWNER") || cur().isKeyword("SET") || cur().isKeyword("ENABLE") ||
                        cur().isKeyword("DISABLE") || cur().isKeyword("REPLICA") || cur().isKeyword("CLUSTER")) {
                 if (cur().isKeyword("SET") && (peek().isKeyword("DATA") || peek().isKeyword("NOT") || peek().isKeyword("DEFAULT")))

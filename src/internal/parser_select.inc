@@ -172,6 +172,9 @@
                     term.nulls = 2;
                 else
                     fail();
+            } else if (kPostgresql) {
+                // PostgreSQL sorts NULL as larger than any value: last when ascending, first when descending.
+                term.nulls = term.desc ? 1 : 2;
             }
             out.push_back(std::move(term));
         } while (acceptPunct(","));
@@ -197,9 +200,14 @@
         }
         if (!(kPostgresql && plpgsql_ && selectNest_ == 1 && acceptKeyword("PERFORM")))
             expectKeyword("SELECT");
-        if (kPostgresql && cur().isKeyword("DISTINCT") && peek().isKeyword("ON"))
-            throw Error(ErrorCode::Unsupported, "SELECT DISTINCT ON is not supported");
-        if (acceptKeyword("DISTINCT"))
+        if (kPostgresql && cur().isKeyword("DISTINCT") && peek().isKeyword("ON")) {
+            at_ += 2;
+            expectPunct("(");
+            do
+                core.distinctOn.push_back(expr());
+            while (acceptPunct(","));
+            expectPunct(")");
+        } else if (acceptKeyword("DISTINCT"))
             core.distinct = true;
         else
             acceptKeyword("ALL");

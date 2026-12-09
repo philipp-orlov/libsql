@@ -1550,6 +1550,7 @@ void elideOrder(SelectPlan& sp)
     if (p.aggregate || !p.windows.empty() || p.distinct || !p.values.empty())
         return;
     SourceNode* s = windowedSource(p);
+    // DISTINCT ON keeps its key in sp.distinctOn, so the sort can go when the walk gives the order.
     if (!s)
         return;
     const std::vector<WalkedPart> parts = walkedParts(*s);
@@ -1567,8 +1568,13 @@ void elideOrder(SelectPlan& sp)
             continue;
         if (next >= parts.size() || parts[next].column != col || !parts[next].plain)
             return;
-        // NULLs come first in key order: the default for ASC, last for DESC.
-        if (k.nulls != 0 && k.nulls != (k.desc ? 2 : 1))
+        // NULLs come first in key order: the default for ASC, last for DESC. Where they go does not matter for
+        // a column that holds none (PostgreSQL puts them the other way by default). A column holds none when it
+        // is the rowid, is NOT NULL, or is the part the walk's range bounds (a comparison with NULL is never true).
+        const bool ranged = (s->access.low || s->access.high) && pinned < parts.size() && parts[pinned].column == col;
+        const bool noNulls =
+            ranged || col == int(s->table->columns.size()) || s->table->columns[std::size_t(col)].notNull;
+        if (!noNulls && k.nulls != 0 && k.nulls != (k.desc ? 2 : 1))
             return;
         if (desc >= 0 && desc != int(k.desc))
             return;
@@ -1654,8 +1660,8 @@ CorePlan* plainSubquery(const SourceNode& s)
     if (isp.cores.size() != 1 || !isp.order.empty() || isp.limit || isp.offset || isp.forJson)
         return nullptr;
     CorePlan& inner = isp.cores[0];
-    if (inner.aggregate || !inner.windows.empty() || inner.distinct || !inner.values.empty() || inner.hasRightJoin ||
-        inner.sources.empty())
+    if (inner.aggregate || !inner.windows.empty() || inner.distinct || inner.distinctOn || !inner.values.empty() ||
+        inner.hasRightJoin || inner.sources.empty())
         return nullptr;
     return &inner;
 }
@@ -2034,6 +2040,76 @@ void Planner::expandStar(const ResultColumn& rc, CorePlan& plan, SelectPlan& sp,
     }
 }
 
+/// SELECT DISTINCT ON (d, ...): each term names a result column as an ORDER BY term does (position, alias or
+/// expression). As in PostgreSQL the terms must match the leading ORDER BY terms, in any order; terms that ORDER BY
+/// does not name are sorted after them, ascending. The key is the leading terms of the sort.
+void Planner::planDistinctOn(SelectCore& core, CorePlan& plan, Scope& scope, SelectPlan& sp, bool compound)
+{
+    if (compound)
+        error("SELECT DISTINCT ON in a compound SELECT is not supported");
+    plan.distinctOn = true;
+    std::vector<std::size_t> keys;
+    for (ExprPtr& d : core.distinctOn) {
+        int out = -1;
+        const Expr* e = d.get();
+        if (e->kind == ExprKind::Literal && e->literal.type() == Type::Integer) {
+            const std::int64_t k = e->literal.integer();
+            if (k < 1 || std::size_t(k) > plan.visible)
+                error("DISTINCT ON position " + std::to_string(k) + " is not in select list");
+            out = int(k - 1);
+        } else if (e->kind == ExprKind::Column && e->table.empty()) {
+            for (std::size_t k = 0; k < core.columns.size() && k < plan.visible && out < 0; ++k)
+                if (!core.columns[k].alias.empty() && equalsNoCase(core.columns[k].alias, e->name))
+                    out = int(k);
+        }
+        if (out < 0) {
+            resolve(d, scope, kAllowAggregate | kAllowWindow);
+            // Any output, hidden ORDER BY terms included: the same term on both sides is one key.
+            for (std::size_t k = 0; k < plan.outputs.size() && out < 0; ++k)
+                if (sameExpr(*plan.outputs[k], *d))
+                    out = int(k);
+            if (out < 0) {
+                out = int(plan.outputs.size());
+                plan.outputs.push_back(d.get());
+            }
+        }
+        if (std::find(keys.begin(), keys.end(), std::size_t(out)) == keys.end())
+            keys.push_back(std::size_t(out));
+    }
+    const auto isKey = [&](std::size_t col) { return std::find(keys.begin(), keys.end(), col) != keys.end(); };
+    const char* const mismatch = "SELECT DISTINCT ON expressions must match initial ORDER BY expressions";
+    std::vector<SelectPlan::SortKey> lead, rest;
+    bool skipped = false;
+    for (const SelectPlan::SortKey& k : sp.order) {
+        if (isKey(k.column)) {
+            if (skipped)
+                error(mismatch);
+            lead.push_back(k);
+        } else {
+            skipped = true;
+            rest.push_back(k);
+        }
+    }
+    for (const std::size_t col : keys) {
+        bool there = false;
+        for (const SelectPlan::SortKey& k : lead)
+            there = there || k.column == col;
+        if (there)
+            continue;
+        if (skipped)
+            error(mismatch);
+        SelectPlan::SortKey k;
+        k.column = col;
+        k.nulls = kPostgresql ? 2 : 0;
+        const Expr* o = plan.outputs[col];
+        k.collation = o->collationStrength ? o->collation : kDefaultCollation;
+        lead.push_back(k);
+    }
+    sp.distinctOn = lead;
+    sp.order = std::move(lead);
+    sp.order.insert(sp.order.end(), rest.begin(), rest.end());
+}
+
 void Planner::planCore(SelectCore& core, CorePlan& plan, Scope& scope, SelectPlan& sp, bool first,
                        std::vector<OrderTerm>* order, bool compound)
 {
@@ -2211,6 +2287,9 @@ void Planner::planCore(SelectCore& core, CorePlan& plan, Scope& scope, SelectPla
             sp.order.push_back(key);
         }
     }
+
+    if (!core.distinctOn.empty())
+        planDistinctOn(core, plan, scope, sp, compound);
 
     plan.aggregate = !plan.aggs.empty() || !plan.groupBy.empty();
     if (core.having && !plan.aggregate)

@@ -3608,6 +3608,12 @@ std::string pgSqlState(const Error& e)
         return "22003";
     if (m.rfind("invalid input syntax", 0) == 0 || m.rfind("malformed array literal", 0) == 0)
         return "22P02";
+    if (m.rfind("value too long for type", 0) == 0)
+        return "22001";
+    if (m.find("is in a primary key") != std::string_view::npos)
+        return "42P16";
+    if (m.find("is a generated column") != std::string_view::npos || m.find("is an identity column") != std::string_view::npos)
+        return "42809";
     if (m.rfind("no such function", 0) == 0 || m.find("does not exist") != std::string_view::npos)
         return "42883";
     if (m.rfind("query returned no rows", 0) == 0)
