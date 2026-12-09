@@ -114,7 +114,11 @@ The engine stores integers, floating-point numbers, texts and blobs. Each Postgr
   the rows to a table keyed by it, with the indexes, triggers and sequences of the old one.
 - `DROP CONSTRAINT [IF EXISTS] name` and `RENAME CONSTRAINT a TO b`, for the constraints of `CREATE TABLE` and
   those added later. A constraint with no name has the name PostgreSQL gives it: `t_pkey`, `t_a_key`,
-  `t_a_check`, `t_a_fkey`. A primary key or `UNIQUE` that a foreign key needs is not dropped (`cannot drop
+  `t_a_check`, `t_a_fkey`. A write that breaks a constraint says which one, in PostgreSQL's words: `duplicate key
+  value violates unique constraint "t_pkey"`, `null value in column "c" of relation "t" violates not-null
+  constraint`, `new row for relation "t" violates check constraint "t_a_check"`, `insert or update on table "t"
+  violates foreign key constraint "t_a_fkey"` and `update or delete on table "p" violates foreign key constraint
+  "t_a_fkey" on table "t"`, also for a deferred key at `COMMIT`. A primary key or `UNIQUE` that a foreign key needs is not dropped (`cannot drop
   constraint ... because other objects depend on it`). `ALTER CONSTRAINT` is read, with no effect.
 - `CREATE [TEMP] SEQUENCE [IF NOT EXISTS] s [AS smallint | integer | bigint] [INCREMENT [BY] n] [MINVALUE n | NO
   MINVALUE] [MAXVALUE n | NO MAXVALUE] [START [WITH] n] [CACHE n] [[NO] CYCLE] [OWNED BY t.c | NONE]`,

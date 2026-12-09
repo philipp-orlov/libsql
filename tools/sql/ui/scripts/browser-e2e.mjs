@@ -39,7 +39,7 @@ await new Promise((resolve, reject) => {
   server.on('exit', code => reject(new Error(`the server exited with ${code}`)));
 });
 const debugPort = await freePort();
-const browser = spawn(chrome, [`--remote-debugging-port=${debugPort}`, '--no-sandbox', '--disable-gpu', `--user-data-dir=${dir}/profile`, 'about:blank'], { stdio: 'ignore' });
+const browser = spawn(chrome, [`--remote-debugging-port=${debugPort}`, '--headless=new', '--no-sandbox', '--disable-gpu', `--user-data-dir=${dir}/profile`, 'about:blank'], { stdio: 'ignore' });
 const finish = async code => {
   const closed = new Promise(resolve => browser.once('exit', resolve));
   browser.kill('SIGKILL');

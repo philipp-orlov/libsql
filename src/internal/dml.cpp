@@ -68,6 +68,8 @@ const char* strictName(StrictType t)
 
 std::string uniqueMessage(const Table& t, const std::vector<int>& cols)
 {
+    if (kPostgresql)
+        return "duplicate key value violates unique constraint \"" + pgUniqueName(t, nullptr) + "\"";
     std::string m = "UNIQUE constraint failed: ";
     for (std::size_t i = 0; i < cols.size(); ++i) {
         if (i)
@@ -81,6 +83,8 @@ std::string uniqueMessage(const Table& t, const std::vector<int>& cols)
 
 std::string indexMessage(const Table& t, const Index& ix)
 {
+    if (kPostgresql)
+        return "duplicate key value violates unique constraint \"" + pgUniqueName(t, &ix) + "\"";
     std::vector<int> cols;
     bool expr = false;
     for (const IndexPart& p : ix.parts) {
@@ -404,7 +408,9 @@ bool Writer::checkConstraints(TablePlan& tp, Ctx& c, Conflict mode)
                 continue;
         }
         conflictError(m == Conflict::Replace ? Conflict::Abort : m, Constraint::NotNull,
-                      "NOT NULL constraint failed: " + t.name + "." + col.name);
+                      kPostgresql ? "null value in column \"" + col.name + "\" of relation \"" + t.name +
+                                        "\" violates not-null constraint"
+                                  : "NOT NULL constraint failed: " + t.name + "." + col.name);
     }
     if (!(c.session && c.session->conn && c.session->conn->ignoreCheckConstraints)) {
         for (std::size_t k = 0; k < tp.checks.size(); ++k) {
@@ -415,7 +421,9 @@ bool Writer::checkConstraints(TablePlan& tp, Ctx& c, Conflict mode)
             if (m == Conflict::Ignore)
                 return false;
             conflictError(m == Conflict::Replace ? Conflict::Abort : m, Constraint::Check,
-                          "CHECK constraint failed: " + tp.checkNames[k]);
+                          kPostgresql ? "new row for relation \"" + t.name + "\" violates check constraint \"" +
+                                            pgConstraintName(t, 'c', k) + "\""
+                                      : "CHECK constraint failed: " + tp.checkNames[k]);
         }
     }
     return true;
@@ -861,6 +869,37 @@ std::int64_t& fkCounter(Ctx& c, const ForeignKey& fk)
     return c.session->immediateFkViolations;
 }
 
+/// The position of `fk` among the foreign keys of `child`, for its PostgreSQL name.
+std::size_t fkPosition(const Table& child, const ForeignKey& fk)
+{
+    for (std::size_t i = 0; i < child.foreignKeys.size(); ++i)
+        if (&child.foreignKeys[i] == &fk)
+            return i;
+    return 0;
+}
+
+/// PostgreSQL: the row of `child` that has no parent, or the row of `parent` that children still need.
+std::string fkMessage(const Table& child, const ForeignKey& fk, const Table* parent)
+{
+    const std::string name = pgConstraintName(child, 'f', fkPosition(child, fk));
+    if (parent)
+        return "update or delete on table \"" + parent->name + "\" violates foreign key constraint \"" + name +
+               "\" on table \"" + child.name + "\"";
+    return "insert or update on table \"" + child.name + "\" violates foreign key constraint \"" + name + "\"";
+}
+
+/// Adds `n` violations of `fk`; the one that makes the counter positive keeps its message (PostgreSQL), which
+/// names the constraint. A message is made only then, so a bulk load with violations makes one.
+void addFkViolations(Ctx& c, const Table& child, const ForeignKey& fk, const Table* parent, std::int64_t n)
+{
+    std::int64_t& counter = fkCounter(c, fk);
+    if (kPostgresql && n > 0 && counter <= 0) {
+        const bool deferred = &counter == &c.session->deferredFkViolations;
+        (deferred ? c.session->deferredFkMessage : c.session->immediateFkMessage) = fkMessage(child, fk, parent);
+    }
+    counter += n;
+}
+
 }  // namespace
 
 /// For the child row in slots[base...]: does its parent exist? Adjusts the
@@ -931,8 +970,7 @@ void Writer::fkChildCheck(TablePlan& tp, Ctx& c, std::size_t base, int delta, co
             // Immediate constraints are counted and checked when the
             // statement ends, as SQLite does.
         }
-        fkCounter(c, fk) += delta;
-        (void)t;
+        addFkViolations(c, t, fk, nullptr, delta);
     }
 }
 
@@ -1033,11 +1071,11 @@ void Writer::fkParentActions(TablePlan& tp, Ctx& c, bool isDelete, const std::ve
             continue;
         switch (action) {
             case FkAction::NoAction:
-                fkCounter(c, fk) += std::int64_t(keys.size());
+                addFkViolations(c, *fc.child, fk, tp.table, std::int64_t(keys.size()));
                 break;
             case FkAction::Restrict:
                 throw Error(ErrorCode::ConstraintViolation, Constraint::ForeignKey,
-                            "FOREIGN KEY constraint failed");
+                            kPostgresql ? fkMessage(*fc.child, fk, tp.table) : std::string("FOREIGN KEY constraint failed"));
             case FkAction::Cascade:
                 for (const std::string& key : keys) {
                     if (!loadStored(cp, c, key, cp.oldBase))

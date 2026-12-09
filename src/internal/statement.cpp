@@ -176,7 +176,7 @@ void checkImmediateFks(Ctx& c)
 {
     if (c.session->immediateFkViolations > 0) {
         c.session->immediateFkViolations = 0;
-        throw Error(ErrorCode::ConstraintViolation, Constraint::ForeignKey, "FOREIGN KEY constraint failed");
+        throw Error(ErrorCode::ConstraintViolation, Constraint::ForeignKey, c.session->takeFkMessage(false));
     }
 }
 

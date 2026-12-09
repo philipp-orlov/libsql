@@ -108,7 +108,7 @@ if(SQL_TOOL_WEB)
             if(SQL_CHROME)
                 add_test(NAME web_ui_browser COMMAND ${SQL_NODE} scripts/browser-e2e.mjs $<TARGET_FILE:sql_cli> ${SQL_CHROME}
                          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/ui)
-                set_tests_properties(web_ui_browser PROPERTIES TIMEOUT 120)
+                set_tests_properties(web_ui_browser PROPERTIES TIMEOUT 120 RESOURCE_LOCK sql_browser)
             endif()
             # The report engine (layout, PDF, fonts, expressions, CSV) needs no browser and no server.
             add_test(NAME ui_reports_unit COMMAND ${SQL_NODE} scripts/unit.mjs WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/ui)
@@ -120,7 +120,7 @@ if(SQL_TOOL_WEB)
                 # Running, viewing, exporting and designing reports in the page, and the demo's reports.
                 add_test(NAME web_ui_reports COMMAND ${SQL_NODE} scripts/reports-e2e.mjs $<TARGET_FILE:sql_cli> ${SQL_CHROME}
                          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/ui)
-                set_tests_properties(web_ui_reports PROPERTIES TIMEOUT 180)
+                set_tests_properties(web_ui_reports PROPERTIES TIMEOUT 180 RESOURCE_LOCK sql_browser)
                 # The demo database of the build's dialect: sales_demo, sales_demo_mssql (the same data in Transact-SQL)
                 # or sales_demo_postgresql.
                 if(SQL_DIALECT STREQUAL "mssql")
@@ -132,11 +132,11 @@ if(SQL_TOOL_WEB)
                 endif()
                 add_test(NAME web_ui_demo COMMAND ${SQL_NODE} scripts/demo-e2e.mjs $<TARGET_FILE:sql_cli> ${SQL_CHROME}
                          ${CMAKE_CURRENT_SOURCE_DIR}/../../demo ${SQL_DEMO_DATABASE} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/ui)
-                set_tests_properties(web_ui_demo PROPERTIES TIMEOUT 180)
+                set_tests_properties(web_ui_demo PROPERTIES TIMEOUT 180 RESOURCE_LOCK sql_browser)
                 # The mouse on the charts and tables, and the designer's click, drag and undo.
                 add_test(NAME web_ui_interactive COMMAND ${SQL_NODE} scripts/interactive-e2e.mjs $<TARGET_FILE:sql_cli> ${SQL_CHROME}
                          ${CMAKE_CURRENT_SOURCE_DIR}/../../demo ${SQL_DEMO_DATABASE} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/ui)
-                set_tests_properties(web_ui_interactive PROPERTIES TIMEOUT 240)
+                set_tests_properties(web_ui_interactive PROPERTIES TIMEOUT 240 RESOURCE_LOCK sql_browser)
             endif()
             # The TypeScript generated from remote.bufs and the vendored librpc runtime match their sources.
             add_test(NAME ui_wire_up_to_date COMMAND ${SQL_NODE} scripts/vendor-librpc.mjs $<TARGET_FILE:rpcc> --check

@@ -212,6 +212,27 @@ std::vector<Index> implicitIndexes(const Table& t, const CreateTableStmt& s);
 /// Builds an Index from CREATE INDEX against `t`.
 Index buildIndex(const CreateIndexStmt& s, const Table& t, std::string sql);
 
+/// A constraint of a CREATE TABLE text, by the name PostgreSQL gives it: its own (CONSTRAINT name), or t_pkey,
+/// t_a_key, t_a_check, t_a_fkey, with a number after a name taken. `kind` is 'p', 'u', 'c' or 'f'. In the order of
+/// the text: each column's clauses, then the table constraints, which is also the order of Table::checks and
+/// Table::foreignKeys for each kind.
+struct PgConstraint
+{
+    char kind = 0;
+    std::string name;
+    bool named = false;  ///< written with CONSTRAINT name
+    bool tableLevel = false;
+    std::uint32_t begin = 0, end = 0;  ///< span in the text, with the CONSTRAINT name
+    std::vector<std::string> columns;
+};
+std::vector<PgConstraint> pgConstraints(const CreateTableStmt& ct, std::string_view sql, std::string_view table);
+std::vector<PgConstraint> pgConstraints(const std::string& sql, std::string_view table);
+/// PostgreSQL's name of the `nth` CHECK ('c') or FOREIGN KEY ('f') of `t`, as Table::checks and Table::foreignKeys
+/// hold them.
+std::string pgConstraintName(const Table& t, char kind, std::size_t nth);
+/// PostgreSQL's name of the key a duplicate breaks: the primary key (`ix` null) or the UNIQUE constraint or index.
+std::string pgUniqueName(const Table& t, const Index* ix);
+
 /// "CREATE TABLE name..." text from a statement and its source.
 std::string normalizedCreateSql(std::string_view source, const StatementNode& node,
                                 std::uint32_t nameBegin, const char* prefix);

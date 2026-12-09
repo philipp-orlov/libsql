@@ -662,8 +662,7 @@ struct DropPlan final : ExecPlan
                         runSql(s, c, "DELETE FROM " + std::string(s.stores[std::size_t(i)].name) + "." + quoteIdentifier(t->name));
                         if (s.immediateFkViolations > 0) {
                             s.immediateFkViolations = 0;
-                            throw Error(ErrorCode::ConstraintViolation, Constraint::ForeignKey,
-                                        "FOREIGN KEY constraint failed");
+                            throw Error(ErrorCode::ConstraintViolation, Constraint::ForeignKey, s.takeFkMessage(false));
                         }
                     }
                 }
@@ -999,16 +998,7 @@ struct AlterPlan final : ExecPlan
         sc.writer->plan(*cat.findTable(tableName), std::size_t(store));
     }
 
-    /// A constraint of a table's definition, by the name PostgreSQL gives it.
-    struct NamedConstraint
-    {
-        char kind = 0;  ///< 'p', 'u', 'c', 'f'
-        std::string name;
-        bool named = false;  ///< written with CONSTRAINT name
-        bool tableLevel = false;
-        std::uint32_t begin = 0, end = 0;
-        std::vector<std::string> columns;
-    };
+    using NamedConstraint = PgConstraint;
 
     /// The text inside the first parentheses of `text`: a CHECK's expression, a UNIQUE's columns.
     static std::string inParens(const std::string& text)
@@ -1026,73 +1016,9 @@ struct AlterPlan final : ExecPlan
         error("malformed constraint");
     }
 
-    /// The constraints of `sql`, named as PostgreSQL names those without a name: t_pkey, t_a_key, t_a_check,
-    /// t_a_fkey, with a number after a name taken.
     static std::vector<NamedConstraint> constraintsOf(const std::string& sql, const std::string& table)
     {
-        const StatementNode node = parseOne(sql);
-        const auto& ct = std::get<CreateTableStmt>(node.body);
-        std::vector<NamedConstraint> out;
-        for (const ColumnDef& col : ct.columns) {
-            for (const ColumnDef::Clause& cl : col.clauses)
-                out.push_back(NamedConstraint{cl.kind, cl.name, !cl.name.empty(), false, cl.begin, cl.end, {col.name}});
-        }
-        for (const TableConstraint& tc : ct.constraints) {
-            NamedConstraint nc;
-            nc.name = tc.name;
-            nc.named = !tc.name.empty();
-            nc.tableLevel = true;
-            nc.begin = tc.begin;
-            nc.end = tc.end;
-            switch (tc.kind) {
-                case TableConstraint::Kind::PrimaryKey: nc.kind = 'p'; break;
-                case TableConstraint::Kind::Unique: nc.kind = 'u'; break;
-                case TableConstraint::Kind::Check: nc.kind = 'c'; break;
-                case TableConstraint::Kind::ForeignKey: nc.kind = 'f'; break;
-            }
-            if (nc.kind == 'f') {
-                nc.columns = tc.fk.columns;
-            } else if (nc.kind == 'c') {
-                // The first column the expression names.
-                for (const Token& tk : tokenize(sql.substr(tc.begin, tc.end - tc.begin))) {
-                    if (tk.kind != Tok::Identifier)
-                        continue;
-                    for (const ColumnDef& col : ct.columns) {
-                        if (equalsNoCase(col.name, tk.text) && nc.columns.empty())
-                            nc.columns.push_back(col.name);
-                    }
-                }
-            } else {
-                for (const IndexedColumn& ic : tc.columns) {
-                    if (ic.expr && ic.expr->kind == ExprKind::Column)
-                        nc.columns.push_back(ic.expr->name);
-                }
-            }
-            out.push_back(std::move(nc));
-        }
-        std::vector<std::string> taken;
-        for (const NamedConstraint& nc : out) {
-            if (nc.named)
-                taken.push_back(toLower(nc.name));
-        }
-        for (NamedConstraint& nc : out) {
-            if (nc.named)
-                continue;
-            std::string base = table;
-            if (nc.kind == 'p') {
-                base += "_pkey";
-            } else {
-                for (const std::string& col : nc.columns)
-                    base += "_" + col;
-                base += nc.kind == 'u' ? "_key" : nc.kind == 'c' ? "_check" : "_fkey";
-            }
-            std::string name = base;
-            for (int k = 1; std::find(taken.begin(), taken.end(), toLower(name)) != taken.end(); ++k)
-                name = base + std::to_string(k);
-            taken.push_back(toLower(name));
-            nc.name = std::move(name);
-        }
-        return out;
+        return pgConstraints(sql, table);
     }
 
     /// Removes a constraint's text from a definition: a column's clause, or a table constraint with its comma.
@@ -1718,9 +1644,25 @@ struct AlterPlan final : ExecPlan
                         }
                     } sink;
                     runSelect(*probe.select, pc, sink);
-                    if (sink.hit)
-                        throw Error(ErrorCode::ConstraintViolation, Constraint::Check,
-                                    d.checks.empty() ? "NOT NULL constraint failed" : "CHECK constraint failed");
+                    if (sink.hit) {
+                        std::string why = d.checks.empty() ? "NOT NULL constraint failed" : "CHECK constraint failed";
+                        if (kPostgresql && d.checks.empty()) {
+                            why = "column \"" + d.name + "\" of relation \"" + tableName + "\" contains null values";
+                        } else if (kPostgresql) {
+                            // The new column's first CHECK, by its PostgreSQL name.
+                            std::string name = tableName + "_" + d.name + "_check";
+                            for (const PgConstraint& con : pgConstraints(cat.findTable(tableName)->sql, tableName)) {
+                                if (con.kind == 'c' && !con.tableLevel && !con.columns.empty() &&
+                                    equalsNoCase(con.columns[0], d.name)) {
+                                    name = con.name;
+                                    break;
+                                }
+                            }
+                            why = "check constraint \"" + name + "\" of relation \"" + tableName +
+                                  "\" is violated by some row";
+                        }
+                        throw Error(ErrorCode::ConstraintViolation, Constraint::Check, why);
+                    }
                 }
                 return 0;
             }
