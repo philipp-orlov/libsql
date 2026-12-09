@@ -92,7 +92,7 @@ TEST(function_replaces_and_goes)
 {
     tst::Scratch s("extend");
     Database db = s.open();
-#ifndef SQL_DIALECT_MSSQL  // a Transact-SQL build looks for a function of the database when the statement runs
+#if !defined(SQL_DIALECT_MSSQL) && !defined(SQL_DIALECT_POSTGRESQL)  // these builds look for a function of the database when the statement runs
     CHECK_THROWS(db.prepare("SELECT f(1)"), ErrorCode::Unsupported);
 #endif
     db.createFunction("f", 1, [](const Value* const*, int, Value& out) { out = Value(std::int64_t(1)); });

@@ -6,13 +6,13 @@ libsql reads one SQL dialect in a build. The CMake value `SQL_DIALECT` selects i
 |---|---|
 | `sqlite` (default) | The language of SQLite. |
 | `mssql` | Transact-SQL, the language of Microsoft SQL Server, with stored procedures and functions. |
-| `postgresql` | Reserved. The build stops with a message: the parser for it is not written. |
+| `postgresql` | PostgreSQL and PL/pgSQL. See [postgresql.md](postgresql.md). |
 
 1. Configure the build: `cmake -S . -B build-mssql -DSQL_DIALECT=mssql`.
 2. Build it: `cmake --build build-mssql`.
 3. Run the tests: `ctest --test-dir build-mssql`.
 
-The storage, the planner, the executor and the C++ interface are the same in the two builds.
+The storage, the planner, the executor and the C++ interface are the same in all builds.
 
 WARNING: A database file belongs to the dialect that made it. A build for another dialect refuses the file with
 an error, because the dialect decides how a text column compares, and thus the keys of its indexes.
@@ -365,7 +365,8 @@ Measured on one fast core, release build, 2026-12-05:
 
 ## Adding a dialect
 
-The dialect is a value of the build, and the code asks for its properties. To add a dialect such as PostgreSQL:
+The dialect is a value of the build, and the code asks for its properties. The PostgreSQL dialect was added this
+way (`parser_pg.inc`, `func_pg.cpp`, `test_postgres.cpp`). To add another dialect:
 
 1. Add the name to `SQL_DIALECTS` in `CMakeLists.txt`. The build then defines `SQL_DIALECT_<NAME>`.
 2. Give the dialect its value in `enum class Dialect` (`src/internal/dialect.hpp`). `Postgresql` has one. Do not

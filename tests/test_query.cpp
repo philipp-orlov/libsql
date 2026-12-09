@@ -44,7 +44,9 @@ TEST(namesResultColumns)
     CHECK_EQ(r[0]["doubled"].integer(), std::int64_t(200));
 
     r = db.exec("SELECT pay + 1 FROM staff WHERE id = 1");
+#ifndef SQL_DIALECT_POSTGRESQL  // PostgreSQL names an expression column ?column?
     CHECK_EQ(r.columns()[0], std::string("pay + 1"));
+#endif
 }
 
 TEST(givesTheDeclaredTypesOfTheColumns)
@@ -125,7 +127,7 @@ TEST(evaluatesArithmeticAndConcatenation)
     CHECK_EQ(tst::only(db.exec("SELECT -pay FROM staff WHERE id = 1")), std::string("-100"));
     CHECK_EQ(tst::only(db.exec("SELECT name || '@' || dept FROM staff WHERE id = 1")),
              std::string("ada@eng"));
-#ifndef SQL_DIALECT_MSSQL  // an error in Transact-SQL
+#if !defined(SQL_DIALECT_MSSQL) && !defined(SQL_DIALECT_POSTGRESQL)  // an error in Transact-SQL and PostgreSQL
     CHECK(db.exec("SELECT 1 / 0 FROM staff WHERE id = 1")[0][0].isNull());
 #endif
 }

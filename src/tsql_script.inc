@@ -75,7 +75,7 @@ void scriptTransaction(ScriptEnv& env, const TransactionStmt& st)
     if (!ts.triggers.empty() && (st.kind == TransactionStmt::Kind::Rollback || st.kind == TransactionStmt::Kind::RollbackTo)) {
         // The statement of the trigger is still running: the transaction ends when the error gets out.
         static_cast<TxnImpl*>(ts.txn)->doomed = true;
-        ts.thrown = {3609, 16, 1, "The transaction ended in the trigger. The batch has been aborted."};
+        ts.thrown = {3609, 16, 1, "The transaction ended in the trigger. The batch has been aborted.", {}};
         ts.thrownSet = true;
         throw Error(ErrorCode::Runtime, ts.thrown.message);
     }
@@ -92,6 +92,16 @@ void scriptTransaction(ScriptEnv& env, const TransactionStmt& st)
         park(std::move(db.sqlTxn));
         ts.tranCount = 0;
     };
+    if (kPostgresql) {
+        // BEGIN in a transaction, and COMMIT or ROLLBACK with none, only warn in PostgreSQL; transactions do not nest.
+        if (st.kind == TransactionStmt::Kind::Begin && db.sqlTxn)
+            return;
+        if ((st.kind == TransactionStmt::Kind::Commit || st.kind == TransactionStmt::Kind::Rollback) && !db.sqlTxn)
+            return;
+        if (st.kind == TransactionStmt::Kind::RollbackTo && !db.sqlTxn)
+            throw Error(ErrorCode::Runtime, "ROLLBACK TO SAVEPOINT can only be used in transaction blocks");
+        ts.tranCount = db.sqlTxn ? 1 : 0;
+    }
     switch (st.kind) {
         case TransactionStmt::Kind::Begin: {
             if (db.sqlTxn) {
@@ -228,7 +238,7 @@ std::shared_ptr<CompiledRoutine> compiledRoutine(ScriptEnv& env, Session& s, std
     c->id = r->id;
     c->name = r->name;
     c->def = parseRoutine(r->sql);
-    c->body = r->sql.substr(c->def.bodyBegin, c->def.bodyEnd - c->def.bodyBegin);
+    c->body = c->def.pg ? c->def.bodyText : r->sql.substr(c->def.bodyBegin, c->def.bodyEnd - c->def.bodyBegin);
     auto first = std::make_unique<Batch>(c->body, db.options.arenaBlock, &c->def.body);
     c->mayWrite = first->mayWrite || first->calls;
     for (const RoutineParam& p : c->def.params) {
@@ -303,7 +313,8 @@ void execProcedure(ScriptEnv& env, const ScriptStep& step, const Row* args, std:
     DatabaseImpl& db = *env.dbp;
     std::shared_ptr<CompiledRoutine> r = compiledRoutine(env, scriptSession(env), step.name, false);
     if (!r)
-        throw Error(ErrorCode::Runtime, "Could not find stored procedure '" + step.name + "'.");
+        throw Error(ErrorCode::Runtime, kPostgresql ? "procedure " + step.name + " does not exist"
+                                                    : "Could not find stored procedure '" + step.name + "'.");
     const std::vector<RoutineParam>& params = r->def.params;
     std::vector<int> argOf(params.size(), -1), paramOf(step.names.size(), -1);
     std::size_t positional = 0;
@@ -335,6 +346,8 @@ void execProcedure(ScriptEnv& env, const ScriptStep& step, const Row* args, std:
             v = args->at(std::size_t(argOf[p]));
         else if (params[p].hasDefault)
             v = r->defaults[p];
+        else if (kPostgresql)
+            throw Error(ErrorCode::Runtime, "procedure " + r->name + " is called with too few arguments");
         else
             throw Error(ErrorCode::Runtime, "Procedure or function '" + r->name + "' expects parameter '" + params[p].name +
                                                 "', which was not supplied.");
@@ -429,6 +442,8 @@ ConnectionState::TsqlError scriptError(ConnectionState::Tsql& ts, const Error& e
         case ErrorCode::TypeMismatch: info.number = 245; break;
         default: info.number = info.message.rfind("Divide by zero", 0) == 0 ? 8134 : 50000; break;
     }
+    if (kPostgresql)
+        info.sqlstate = pgSqlState(e);
     return info;
 }
 
@@ -494,6 +509,112 @@ void insertRows(ScriptEnv& env, const std::string& head, const Result& rows)
 
 void runFrame(ScriptEnv& env, Batch& b, std::vector<Value>& vars, ScriptReturn& ret, ScriptFrame& frame);
 void runScript(ScriptEnv& env, Batch& b, std::vector<Value>& vars, ScriptReturn& ret);
+
+[[noreturn]] void pgRaise(ConnectionState::Tsql& ts, std::string message, const char* sqlstate)
+{
+    ConnectionState::TsqlError info;
+    info.number = 50000;
+    info.severity = 16;
+    info.state = 1;
+    info.message = std::move(message);
+    info.sqlstate = sqlstate;
+    scriptThrow(ts, std::move(info));
+}
+
+/// PostgreSQL: row `k` of `rows` goes to the targets of the step: by name (a record), or by position.
+void pgTake(const ScriptStep& step, const Result& rows, std::size_t k, std::vector<Value>& vars)
+{
+    const Row& row = rows.at(k);
+    const std::size_t columns = rows.columns().size();
+    if (!step.names.empty()) {
+        for (std::size_t i = 0; i < step.names.size() && i < step.slots.size(); ++i) {
+            if (step.names[i] == "\x01")
+                continue;
+            std::size_t c = 0;
+            while (c < columns && !equalsNoCase(rows.columns()[c], step.names[i]))
+                ++c;
+            if (c == columns)
+                throw Error(ErrorCode::Runtime, "record has no field \"" + step.names[i] + "\"");
+            vars[step.slots[i]] = row.at(c);
+            vars[step.slots[i]].own();
+        }
+        return;
+    }
+    for (std::size_t i = 0; i < step.slots.size(); ++i) {
+        vars[step.slots[i]] = i < columns ? row.at(i) : Value();
+        vars[step.slots[i]].own();
+    }
+}
+
+/// PostgreSQL's assignment: `end` 0 is `:=` (the value of the one row); 1 is SELECT INTO (the first row, or NULL
+/// with none); 2 is SELECT INTO STRICT (exactly one row).
+void pgAssign(ConnectionState::Tsql& ts, const ScriptStep& step, const Result& r, std::vector<Value>& vars)
+{
+    if (step.end == 0) {
+        if (r.size() > 1)
+            pgRaise(ts, "query returned more than one row", "21000");
+        if (r.empty()) {
+            for (const std::uint32_t slot : step.slots)
+                vars[slot] = Value();
+            return;
+        }
+        pgTake(step, r, 0, vars);
+        return;
+    }
+    if (step.end == 2 && r.empty())
+        pgRaise(ts, "query returned no rows", "P0002");
+    if (step.end == 2 && r.size() > 1)
+        pgRaise(ts, "query returned more than one row", "P0003");
+    ts.rowCount = std::int64_t(r.columns().empty() ? r.changes() : r.size());
+    if (r.empty()) {
+        for (const std::uint32_t slot : step.slots)
+            vars[slot] = Value();
+        return;
+    }
+    pgTake(step, r, 0, vars);
+}
+
+/// EXECUTE text [INTO targets] [USING values]: the result sets are not the batch's; the first row of the last one
+/// goes to the targets.
+void pgExecute(ScriptEnv& env, const ScriptStep& step, const Row* args, std::vector<Value>& vars)
+{
+    ConnectionState::Tsql& ts = env.dbp->conn.tsql;
+    if (!args || args->at(0).isNull())
+        throw Error(ErrorCode::Runtime, "query string argument of EXECUTE is null");
+    std::vector<Result> sets;
+    {
+        struct Capture
+        {
+            ScriptEnv& env;
+            std::vector<Result>* collect;
+            Result written;
+            ~Capture()
+            {
+                env.collect = collect;
+                env.written = std::move(written);
+            }
+        } capture{env, env.collect, std::move(env.written)};
+        env.collect = &sets;
+        env.written = Result();
+        execText(env, step, args, vars);
+        ts.rowCount = sets.empty() ? std::int64_t(env.written.changes()) : std::int64_t(sets.back().size());
+    }
+    if (step.into.empty())
+        return;
+    ScriptStep take;
+    take.slots = step.into;
+    static const Result kNone;
+    const Result& last = sets.empty() ? kNone : sets.back();
+    if (step.end == 2 && last.size() != 1)
+        pgRaise(ts, last.empty() ? "query returned no rows" : "query returned more than one row",
+                last.empty() ? "P0002" : "P0003");
+    if (last.empty()) {
+        for (const std::uint32_t slot : step.into)
+            vars[slot] = Value();
+        return;
+    }
+    pgTake(take, last, 0, vars);
+}
 
 /// Runs the Transact-SQL triggers of the tables that the statement changed. The rows are in the temporary tables
 /// inserted#name and deleted#name of each trigger.
@@ -682,8 +803,15 @@ void runFrame(ScriptEnv& env, Batch& b, std::vector<Value>& vars, ScriptReturn& 
             const Row* row = r.empty() ? nullptr : &r.at(r.size() - 1);
             const std::size_t columns = r.columns().size();
             switch (step->kind) {
-                case ScriptStep::Kind::Nop: break;
+                case ScriptStep::Kind::Nop:
+                    if (kPostgresql && step->query)
+                        ts.rowCount = std::int64_t(r.columns().empty() ? r.changes() : r.size());
+                    break;
                 case ScriptStep::Kind::Assign:
+                    if (kPostgresql) {
+                        pgAssign(ts, *step, r, vars);
+                        break;
+                    }
                     // With no row, the variables keep their values.
                     if (row)
                         for (std::size_t i = 0; i < step->slots.size(); ++i)
@@ -715,6 +843,8 @@ void runFrame(ScriptEnv& env, Batch& b, std::vector<Value>& vars, ScriptReturn& 
                     info.message = row->at(1).isNull() ? std::string() : row->at(1).toText();
                     info.state = int(row->at(2).isNull() ? 1 : row->at(2).toInteger());
                     info.severity = 16;
+                    if (columns > 3 && !row->at(3).isNull())
+                        info.sqlstate = row->at(3).toText();
                     scriptThrow(ts, std::move(info));
                 }
                 case ScriptStep::Kind::Raiserror: {
@@ -741,6 +871,10 @@ void runFrame(ScriptEnv& env, Batch& b, std::vector<Value>& vars, ScriptReturn& 
                 case ScriptStep::Kind::Exec:
                 case ScriptStep::Kind::ExecSql: {
                     const bool text = step->kind == ScriptStep::Kind::ExecSql;
+                    if (kPostgresql && text && step->end) {
+                        pgExecute(env, *step, row, vars);
+                        break;
+                    }
                     if (step->text.empty()) {
                         text ? execText(env, *step, row, vars) : execProcedure(env, *step, row, vars);
                         break;
@@ -809,6 +943,19 @@ void runFrame(ScriptEnv& env, Batch& b, std::vector<Value>& vars, ScriptReturn& 
                     if (to < 0 || to >= count) {
                         c.at = to < 0 ? -1 : count;
                         ts.fetchStatus = -1;
+                        if (kPostgresql) {
+                            // No row: the targets are NULL, and FOUND is false.
+                            for (const std::uint32_t slot : step->slots)
+                                vars[slot] = Value();
+                            ts.rowCount = 0;
+                        }
+                        break;
+                    }
+                    if (kPostgresql && !step->slots.empty()) {
+                        c.at = to;
+                        pgTake(*step, c.rows, std::size_t(to), vars);
+                        ts.fetchStatus = 0;
+                        ts.rowCount = 1;
                         break;
                     }
                     if (step->slots.empty()) {
@@ -907,6 +1054,25 @@ void runFrame(ScriptEnv& env, Batch& b, std::vector<Value>& vars, ScriptReturn& 
                     if (ts.handling.size() > handling.base)
                         ts.handling.pop_back();
                     break;
+                case ScriptStep::Kind::BlockBegin:
+                case ScriptStep::Kind::BlockEnd:
+                case ScriptStep::Kind::BlockUndo: {
+                    // The savepoint of a PL/pgSQL block with EXCEPTION. A function runs in the statement that calls it,
+                    // and changes nothing, so it has none.
+                    if (env.function)
+                        break;
+                    TransactionStmt st;
+                    st.name = step->name;
+                    st.kind = step->kind == ScriptStep::Kind::BlockBegin ? TransactionStmt::Kind::Savepoint
+                              : step->kind == ScriptStep::Kind::BlockEnd ? TransactionStmt::Kind::Release
+                                                                          : TransactionStmt::Kind::RollbackTo;
+                    scriptTransaction(env, st);
+                    if (step->kind == ScriptStep::Kind::BlockUndo) {
+                        st.kind = TransactionStmt::Kind::Release;
+                        scriptTransaction(env, st);
+                    }
+                    break;
+                }
             }
         } catch (const Error& e) {
             // The TRY blocks that a jump left are over.
@@ -1013,14 +1179,17 @@ void callRoutineFunction(DatabaseImpl& db, const std::string& name, Args argv, i
     if (!r)
         throw Error(ErrorCode::Unsupported, "no such function: " + name);
     const std::vector<RoutineParam>& params = r->def.params;
-    if (std::size_t(argc) != params.size())
-        throw Error(ErrorCode::Runtime, "wrong number of arguments to function " + r->name + "()");
+    if (std::size_t(argc) != params.size() &&
+        !(kPostgresql && std::size_t(argc) < params.size() && params[std::size_t(argc)].hasDefault))
+        throw Error(ErrorCode::Runtime, kPostgresql ? "function " + r->name + " is called with the wrong number of arguments"
+                                                    : "wrong number of arguments to function " + r->name + "()");
     BodyLease lease(r, db.options.arenaBlock);
     std::vector<Value> local(lease.body->parameters);
     for (std::size_t p = 0; p < params.size(); ++p) {
         if (r->slots[p] < 0)
             continue;
-        Value v = *argv[p];
+        // PostgreSQL: a parameter after the arguments takes its default.
+        Value v = p < std::size_t(argc) ? *argv[p] : r->defaults[p];
         v.own();
         bindAs(v, params[p].type);
         local[std::size_t(r->slots[p])] = std::move(v);
@@ -1155,6 +1324,8 @@ const TableFunctionDef* routineTableFunction(Session& s, std::string_view name)
     }
     def->hiddenStart = int(def->columns.size());
     def->minArgs = def->maxArgs = int(c->def.params.size());
+    while (kPostgresql && def->minArgs > 0 && c->def.params[std::size_t(def->minArgs - 1)].hasDefault)
+        --def->minArgs;
     def->makeFn = [db, key] { return std::unique_ptr<TableFunctionCursor>(new RoutineCursor(*db, key)); };
     slot = {r->id, def.get()};
     db->tableDefs.push_back(std::move(def));
@@ -1172,8 +1343,10 @@ const FunctionDef* routineFunction(Session& s, std::string_view name, int argc)
     const RoutineDef def = parseRoutine(r->sql);
     if (def.table)
         throw Error(ErrorCode::Runtime, "the table-valued function " + r->name + " is used as a scalar function");
-    if (int(def.params.size()) != argc)
-        throw Error(ErrorCode::Runtime, "wrong number of arguments to function " + r->name + "()");
+    if (int(def.params.size()) != argc &&
+        !(kPostgresql && argc < int(def.params.size()) && def.params[std::size_t(argc)].hasDefault))
+        throw Error(ErrorCode::Runtime, kPostgresql ? "function " + r->name + " is called with the wrong number of arguments"
+                                                    : "wrong number of arguments to function " + r->name + "()");
     auto fn = std::make_shared<UserFunction>();
     fn->scalar = [db, key = toLower(name)](Args argv, int count, Value& out) { callRoutineFunction(*db, key, argv, count, out); };
     addUserFunction(conn, name, argc, std::move(fn), 0);

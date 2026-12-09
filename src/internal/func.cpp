@@ -89,6 +89,8 @@ const FunctionRegistry& FunctionRegistry::builtins()
         registerPrintfFunctions(r);
         if (kMssql)
             registerTsqlFunctions(r);
+        if (kPostgresql)
+            registerPgFunctions(r);
         return r;
     }();
     return registry;

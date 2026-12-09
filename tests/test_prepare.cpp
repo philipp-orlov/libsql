@@ -133,7 +133,7 @@ TEST(reportsBadStatementsAtPrepareTime)
     Database db = seeded(s);
     CHECK_THROWS(db.prepare("SELCT 1"), ErrorCode::SyntaxError);
     CHECK_THROWS(db.prepare("SELECT * FROM t WHERE"), ErrorCode::SyntaxError);
-#ifndef SQL_DIALECT_MSSQL  // a Transact-SQL build looks for a function of the database when the statement runs
+#if !defined(SQL_DIALECT_MSSQL) && !defined(SQL_DIALECT_POSTGRESQL)  // these builds look for a function of the database when the statement runs
     CHECK_THROWS(db.prepare("SELECT no_such_function(name) FROM t"), ErrorCode::Unsupported);
 #endif
     // A missing table is a planning matter, so it surfaces on the run instead.

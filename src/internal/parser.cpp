@@ -12,8 +12,10 @@
 #include "internal/parser.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -233,6 +235,8 @@ public:
     {
         if (kMssql)
             return tsqlAll();
+        if (kPostgresql)
+            return pgAll();
         ParsedBatch out;
         for (;;) {
             while (acceptPunct(";")) {
@@ -261,7 +265,13 @@ public:
         return s;
     }
 
-    RoutineDef routineDefinition() { return routine(); }
+    RoutineDef routineDefinition()
+    {
+        if constexpr (kPostgresql)
+            return pgRoutine();
+        else
+            return routine();
+    }
 
     ExprPtr standaloneExpression()
     {
@@ -386,6 +396,11 @@ private:
         // dbo is the one schema of a database.
         if (kMssql && equalsNoCase(schema, "dbo"))
             schema.clear();
+        // public is the one schema of a database; pg_temp is the schema of temporary tables.
+        if (kPostgresql && (equalsNoCase(schema, "public") || equalsNoCase(schema, "pg_catalog")))
+            schema.clear();
+        else if (kPostgresql && equalsNoCase(schema, "pg_temp"))
+            schema = "temp";
         // In the body of a trigger, inserted and deleted are temporary tables of the trigger.
         if (kMssql && !body_.trigger.empty() && schema.empty() && (equalsNoCase(nm, "inserted") || equalsNoCase(nm, "deleted"))) {
             schema = "temp";
@@ -434,12 +449,20 @@ private:
         node.begin = cur().offset;
         node.body = statementBody();
         node.end = prevEnd();
+        if (kPostgresql && pgStoredEnd_) {
+            node.end = pgStoredEnd_;
+            pgStoredEnd_ = 0;
+        }
         return node;
     }
 
     StatementBody statementBody()
     {
         const Token& t = cur();
+        if (kPostgresql) {
+            if (std::optional<StatementBody> b = pgStatementBody())
+                return std::move(*b);
+        }
         if (t.isKeyword("EXPLAIN")) {
             ++at_;
             ExplainStmt e;
@@ -469,7 +492,8 @@ private:
                 // SELECT ... INTO name: a new table with the rows.
                 into_ = false;
                 CreateTableStmt c;
-                c.temp = intoName_[0] == '#';
+                c.temp = intoName_[0] == '#' || intoTemp_;
+                intoTemp_ = false;
                 c.schema = std::move(intoSchema_);
                 c.name = std::move(intoName_);
                 c.asSelect = std::make_unique<SelectStmt>(std::move(sel));
@@ -702,6 +726,7 @@ private:
 #include "internal/parser_dml.inc"
 #include "internal/parser_ddl.inc"
 #include "internal/parser_tsql.inc"
+#include "internal/parser_pg.inc"
 
     std::string_view text_;
     std::vector<Token> toks_;
@@ -727,6 +752,8 @@ private:
     std::vector<std::pair<std::size_t, std::string>> gotos_;
     int selectNest_ = 0;
     bool into_ = false;
+    bool intoTemp_ = false;
+    std::uint32_t pgStoredEnd_ = 0;  ///< PostgreSQL: where the text of CREATE TABLE that the catalog keeps ends
     std::string intoSchema_, intoName_;
     std::unordered_map<std::string, std::string> tableVars_;  ///< @name, in lower case: the temporary table
     std::unordered_map<std::string, std::size_t> cursors_;    ///< name, in lower case: the statement of its SELECT

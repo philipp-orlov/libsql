@@ -17,7 +17,7 @@ enum class Dialect : std::uint8_t
 {
     Sqlite = 0,
     Mssql = 1,       // Transact-SQL
-    Postgresql = 2,  // reserved: no parser yet
+    Postgresql = 2,  // PostgreSQL, with PL/pgSQL
 };
 
 #if defined(SQL_DIALECT_MSSQL)
@@ -50,5 +50,16 @@ inline constexpr bool kDivideByZeroFails = kDialect != Dialect::Sqlite;
 inline constexpr bool kPlusJoinsText = kMssql;
 /// The name of a function is looked for in the database when the statement runs.
 inline constexpr bool kStoredFunctions = kScripts;
+/// LIKE compares with regard to case unless PRAGMA case_sensitive_like = OFF; ILIKE ignores case.
+inline constexpr bool kLikeHonorsCase = kPostgresql;
+/// A name that is not quoted is folded to lower case: CREATE TABLE People (Name ...) makes the table people with the
+/// column name, and a result column has the name in lower case.
+inline constexpr bool kFoldNamesToLower = kPostgresql;
+/// A result column that is an expression with no alias is named after its function (count, sum, ...) or after the
+/// column a cast reads, else ?column?: the names that PostgreSQL gives.
+inline constexpr bool kExpressionColumnNames = kPostgresql;
+/// $1, $2 ... are parameters by number, as ?1, ?2; a text between $$ (or $tag$) is a string; E'...' reads backslash
+/// escapes.
+inline constexpr bool kDollarQuotes = kPostgresql;
 
 }  // namespace sql::internal

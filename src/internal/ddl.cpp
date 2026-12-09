@@ -872,8 +872,11 @@ struct AlterPlan final : ExecPlan
             }
             case AlterTableStmt::Action::AddColumn: {
                 const ColumnDef& d = st.def;
-                if (t.find(d.name) >= 0 && t.find(d.name) < int(t.columns.size()))
+                if (t.find(d.name) >= 0 && t.find(d.name) < int(t.columns.size())) {
+                    if (st.ifExists)
+                        return 0;  // ADD COLUMN IF NOT EXISTS
                     error("duplicate column name: " + d.name);
+                }
                 if (d.primaryKey)
                     error("Cannot add a PRIMARY KEY column");
                 if (d.unique)
@@ -942,8 +945,11 @@ struct AlterPlan final : ExecPlan
             }
             case AlterTableStmt::Action::DropColumn: {
                 const int col = t.find(st.column);
-                if (col < 0 || col >= int(t.columns.size()))
+                if (col < 0 || col >= int(t.columns.size())) {
+                    if (st.ifExists)
+                        return 0;  // DROP COLUMN IF EXISTS
                     error("no such column: \"" + st.column + "\"");
+                }
                 const std::string cn = t.columns[std::size_t(col)].name;
                 const std::string why = "cannot drop column \"" + cn + "\": ";
                 if (t.columns.size() == 1)

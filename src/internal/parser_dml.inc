@@ -36,9 +36,14 @@
                     rc.alias = alias();
                 else if (atAlias())
                     rc.alias = alias();
+                else if (kExpressionColumnNames && rc.expr->kind != ExprKind::Column)
+                    rc.alias = pgAlias(*rc.expr);
             }
             out.push_back(std::move(rc));
         } while (acceptPunct(","));
+        // RETURNING ... INTO targets, in a PL/pgSQL body.
+        if (kPostgresql && plpgsql_ && cur().isKeyword("INTO"))
+            plIntoClause();
         return out;
     }
 
@@ -252,9 +257,25 @@
         std::vector<FromItem> from;
         if (kMssql && acceptKeyword("FROM"))
             from = fromClause();
+        const bool usingList = kPostgresql && acceptKeyword("USING");
+        if (usingList)
+            from = fromClause();
         if (acceptKeyword("WHERE"))
             s.where = expr();
-        if (!from.empty()) {
+        if (usingList) {
+            // DELETE FROM t USING u WHERE ...: the rows of t for which a row of u meets the condition.
+            ExprPtr e = makeExpr(ExprKind::Exists);
+            e->begin = begin;
+            e->end = prevEnd();
+            auto sel = std::make_unique<SelectStmt>();
+            SelectCore core;
+            core.columns.push_back(column(literal(Value(std::int64_t(1)), begin)));
+            core.from = std::move(from);
+            core.where = std::move(s.where);
+            sel->cores.push_back(std::move(core));
+            e->select = std::move(sel);
+            s.where = std::move(e);
+        } else if (!from.empty()) {
             // DELETE a FROM t AS a JOIN u ON ...: the rows of the target that the join gives.
             takeTarget(from, s.schema, s.table, s.alias, s.where);
             if (!from.empty()) {

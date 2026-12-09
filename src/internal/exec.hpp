@@ -755,7 +755,7 @@ struct ConnectionState
 
     bool foreignKeys = false;
     bool recursiveTriggers = false;
-    bool caseSensitiveLike = false;
+    bool caseSensitiveLike = kLikeHonorsCase;
     bool deferForeignKeys = false;
     bool ignoreCheckConstraints = false;
     bool queryOnly = false;
@@ -804,6 +804,7 @@ struct ConnectionState
         int severity = 0;
         int state = 0;
         std::string message;
+        std::string sqlstate;  ///< PostgreSQL's five-character code (SQLSTATE); empty: derived from the error
     };
     struct Tsql
     {
@@ -825,6 +826,8 @@ struct ConnectionState
         int tryDepth = 0;  ///< the TRY blocks that run now
         /// PRINT, and RAISERROR below severity 11.
         std::function<void(std::string_view)> onMessage;
+        /// PostgreSQL: SET name = value, which SHOW and current_setting() read.
+        std::map<std::string, std::string> settings;
         /// The session of the statement that runs now, and its transaction (a TxnImpl).
         Session* session = nullptr;
         void* txn = nullptr;

@@ -1,0 +1,191 @@
+# The PostgreSQL dialect
+
+A build with `-DSQL_DIALECT=postgresql` reads the SQL of PostgreSQL 16 and PL/pgSQL. `postgres` and `pg` are
+other names for the same value.
+
+1. Configure the build: `cmake -S . -B build-pg -DSQL_DIALECT=postgresql`.
+2. Build it: `cmake --build build-pg`.
+3. Run the tests: `ctest --test-dir build-pg`. `tests/test_postgres.cpp` holds the tests of the dialect.
+
+The storage, the planner, the executor and the C++ interface are the same as in the other builds.
+
+WARNING: A database file belongs to the dialect that made it. A build for another dialect refuses the file.
+
+The build reads PostgreSQL in addition to the SQLite forms that do not conflict with it. Thus `PRAGMA`,
+`ATTACH`, `VACUUM` and the SQLite triggers stay. This document lists what the build reads, where it differs from
+PostgreSQL, and what is left.
+
+## Names and text
+
+- An unquoted name folds to lower case: `CREATE TABLE T (A INT)` makes `t` with a column `a`. A quoted name
+  (`"A"`) keeps its case.
+- `LIKE` respects case and `ILIKE` ignores it, as in PostgreSQL. `=` on text respects case.
+- `'it''s'`, `E'tab\t'`, `$$text$$` and `$tag$text$tag$` are strings. `X'1F'` is a blob.
+- A result column with no alias has the name that PostgreSQL gives it: `count`, `now`, `?column?` for an operator,
+  `int4` for `1::int`, `case` for `CASE`.
+- The schemas `public` and `pg_catalog` are the main database: `public.t` is `t`. `pg_temp` is `temp`.
+
+## Queries and data
+
+| PostgreSQL | Notes |
+|---|---|
+| `x::type`, `CAST(x AS type)`, `type 'literal'` | See the types. |
+| `LIMIT ALL`, `OFFSET n ROWS`, `FETCH FIRST n ROWS ONLY` | `FOR UPDATE` and `FOR SHARE` are read, with no effect: a writer has the database to itself. |
+| `ILIKE`, `SIMILAR TO`, `~`, `~*`, `!~`, `!~*` | The regular expressions use the ECMAScript syntax of `std::regex`. |
+| `x = ANY (array or subquery)`, `x <> ALL (...)`, `x > ANY (...)` | |
+| `ARRAY[1, 2]`, `'{1,2}'::int[]`, `a[i]`, `@>`, `<@`, `&&` | An array is stored as a JSON array. |
+| `+`, `-`, `*` and `/` with `DATE`, `TIMESTAMP` and `INTERVAL` | `date + integer` adds days, `date - date` gives days, `interval * 2` scales. |
+| `EXTRACT(field FROM x)`, `POSITION(a IN b)`, `SUBSTRING(s FROM n FOR m)`, `SUBSTRING(s FROM pattern)`, `TRIM(BOTH x FROM s)`, `OVERLAY(...)` | |
+| `->`, `->>` on `json` and `jsonb` | |
+| `f(x) AS t`, `f(x) AS t(a)` in `FROM` | For `generate_series` and `unnest` the name of the table is also the name of the column. |
+| `INSERT ... ON CONFLICT ... DO UPDATE / DO NOTHING`, `RETURNING` | `excluded` is the row that was not inserted. |
+| `DELETE ... USING` | |
+| `SELECT ... INTO [TEMP] table` | Makes the table. In PL/pgSQL it sets variables. |
+| `TABLE t`, `SHOW name`, `EXPLAIN` | `EXPLAIN` gives the plan of libsql. |
+| `string_agg(x, ',' ORDER BY y)`, `array_agg`, `bool_and`, `bool_or`, `every`, `stddev`, `variance` | |
+| `WITH RECURSIVE`, window functions, `FILTER (WHERE ...)` | As in the SQLite build. |
+
+### Functions
+
+In addition to the functions of the SQLite build:
+
+- Strings: `substr`, `substring`, `position`, `strpos`, `split_part`, `lpad`, `rpad`, `btrim`, `initcap`,
+  `repeat`, `reverse`, `left`, `right`, `chr`, `ascii`, `md5`, `to_hex`, `encode`, `decode`, `quote_ident`,
+  `quote_literal`, `quote_nullable`, `format`, `concat`, `concat_ws`, `starts_with`, `translate`, `bit_length`,
+  `octet_length`, `regexp_replace`, `greatest`, `least`.
+- Numbers: `div`, `mod`, `trunc`, `cbrt`, `factorial`, `gcd`, `lcm`, `random`, `power`.
+- Dates: `now`, `current_date`, `current_timestamp`, `localtimestamp`, `clock_timestamp`, `date_trunc`,
+  `date_part`, `extract`, `age`, `to_char`, `to_date`, `to_timestamp`, `make_date`, `make_timestamp`,
+  `make_interval`.
+- Arrays and JSON: `array_length`, `cardinality`, `array_append`, `array_prepend`, `array_cat`, `array_position`,
+  `array_remove`, `array_to_string`, `string_to_array`, `json_build_object`, `json_build_array`, `to_json`,
+  `jsonb_extract_path_text`, and the `jsonb_` forms of them.
+- Table functions, in `FROM`: `generate_series` (integers, numbers, timestamps with an interval step) and
+  `unnest`.
+- The session: `gen_random_uuid`, `version`, `current_setting`, `set_config`, `pg_typeof`, `pg_sleep`,
+  `current_user`, `current_database`.
+
+### Types
+
+The engine stores integers, floating-point numbers, texts and blobs. Each PostgreSQL type maps to one of them:
+
+| Type | Stored as | What a conversion does |
+|---|---|---|
+| `smallint`, `integer`, `bigint`, `serial`, `bigserial` | Integer | Rounds a fraction, and checks the range. |
+| `boolean` | Integer 1 or 0 | Reads `true`, `yes`, `on`, `1`, `t` and the opposites. |
+| `numeric(p, s)`, `decimal(p, s)` | Number | Rounds to `s` digits. |
+| `real`, `double precision`, `float` | Floating-point number | |
+| `text`, `varchar(n)`, `char(n)`, `uuid`, `citext` | Text (UTF-8) | `varchar(n)` cuts to `n` characters. |
+| `date` | Text `YYYY-MM-DD` | |
+| `timestamp`, `timestamptz` | Text `YYYY-MM-DD HH:MM:SS[.ffffff]` | A time zone is read and the time is kept in UTC. |
+| `time`, `interval` | Text | `interval` prints as PostgreSQL does: `1 year 2 mons 3 days 04:05:06`. |
+| `json`, `jsonb` | Text | |
+| `type[]` | Text: a JSON array | `'{1,2}'` reads as an array. |
+| `bytea` | Blob | |
+
+## DDL
+
+- `CREATE TABLE` with `SERIAL`, `BIGSERIAL`, `GENERATED ALWAYS | BY DEFAULT AS IDENTITY`, `DEFAULT now()`,
+  `REFERENCES schema.t`, columns after the table constraints, `IF NOT EXISTS`, `TEMP`, `UNLOGGED`,
+  `ON COMMIT PRESERVE ROWS`, `WITH (...)` and `TABLESPACE`. The storage options have no effect.
+- `CREATE [UNIQUE] INDEX [CONCURRENTLY] [IF NOT EXISTS] [name] ON [ONLY] t [USING btree | hash] (...)`
+  with `INCLUDE`, `WITH`, `TABLESPACE` and `WHERE`. An index with no name is named as PostgreSQL names it
+  (`t_col_idx`, `t_col_key`).
+- `ALTER TABLE ... ADD COLUMN [IF NOT EXISTS]`, `DROP COLUMN [IF EXISTS]`, `RENAME COLUMN`, `RENAME TO`, and
+  more than one action in one statement. `OWNER TO` is read, with no effect.
+- `CREATE OR REPLACE VIEW`, `DROP TABLE | VIEW | INDEX | FUNCTION | PROCEDURE [IF EXISTS] a, b [CASCADE]`.
+- `TRUNCATE a, b [RESTART IDENTITY | CONTINUE IDENTITY] [CASCADE]`.
+- Read, with no effect: `CREATE EXTENSION`, `CREATE SCHEMA`, `CREATE ROLE`, `COMMENT ON`, `GRANT`, `REVOKE`,
+  `LOCK`, `ANALYZE`, `CLUSTER`, `CHECKPOINT`, `DISCARD`, `LISTEN`, `NOTIFY`, `SET ROLE`, `SET TRANSACTION`.
+
+## Transactions and settings
+
+- `BEGIN`, `START TRANSACTION [ISOLATION LEVEL ...]`, `COMMIT`, `END`, `ROLLBACK`, `ABORT`, `SAVEPOINT`,
+  `RELEASE [SAVEPOINT]`, `ROLLBACK TO [SAVEPOINT]`. As in PostgreSQL, a `BEGIN` in a transaction and a `COMMIT`
+  outside one are only warnings, and every transaction is serializable.
+- `SET name = value`, `SET name TO value`, `SET LOCAL`, `RESET name`, `SHOW name`, `current_setting` and
+  `set_config`. The settings belong to the connection. `search_path`, `TIME ZONE` and the like are kept and
+  shown, but change nothing.
+
+## PL/pgSQL
+
+`DO $$ ... $$`, `CREATE [OR REPLACE] FUNCTION` and `CREATE [OR REPLACE] PROCEDURE` with `LANGUAGE plpgsql` or
+`LANGUAGE sql`, and `CALL`:
+
+```sql
+CREATE PROCEDURE transfer(src INT, dst INT, amount NUMERIC) LANGUAGE plpgsql AS $$
+DECLARE
+    left_over NUMERIC;
+BEGIN
+    UPDATE accounts SET balance = balance - amount WHERE id = src RETURNING balance INTO left_over;
+    IF left_over < 0 THEN
+        RAISE EXCEPTION 'not enough money in account %', src USING ERRCODE = 'check_violation';
+    END IF;
+    UPDATE accounts SET balance = balance + amount WHERE id = dst;
+END
+$$;
+
+CALL transfer(1, 2, 40);
+```
+
+- Blocks: `DECLARE` with `CONSTANT`, `NOT NULL`, `:=`, `=` and `DEFAULT`; `%TYPE`, `RECORD` and `%ROWTYPE`
+  variables; labels; nested blocks.
+- Control: `IF ... ELSIF ... ELSE`, `CASE` (both forms), `LOOP`, `WHILE`, `FOR i IN [REVERSE] a..b [BY n]`,
+  `FOR r IN query`, `FOREACH x IN ARRAY a`, `EXIT [label] [WHEN]`,
+  `CONTINUE [label] [WHEN]`, `RETURN`, `RETURN NEXT`, `RETURN QUERY`, `NULL`.
+- Data: `SELECT ... INTO [STRICT]`, `INSERT | UPDATE | DELETE ... RETURNING ... INTO`, `PERFORM`, `FOUND`,
+  `GET DIAGNOSTICS n = ROW_COUNT`.
+- Dynamic SQL: `EXECUTE text [INTO ...] [USING ...]` with `$1` parameters, usually with `format('%I', ...)`.
+- Cursors: `c CURSOR FOR query`, `refcursor`, `OPEN`, `OPEN ... FOR query`, `FETCH [NEXT FROM] ... INTO`,
+  `CLOSE`.
+- Errors: `RAISE [DEBUG | LOG | INFO | NOTICE | WARNING | EXCEPTION] 'format %', args [USING ERRCODE = ...,
+  MESSAGE = ..., DETAIL = ..., HINT = ...]`, `RAISE` again in a handler, `ASSERT`.
+  `BEGIN ... EXCEPTION WHEN unique_violation OR SQLSTATE '23505' OR others THEN ... END` undoes the work of the
+  block, as a savepoint does. In a handler `SQLSTATE`, `SQLERRM` and `GET STACKED DIAGNOSTICS` give the error.
+  The engine's errors carry their SQLSTATE: `23505`, `23502`, `23503`, `23514`, `22012`, `42P01`, `42703`, and
+  more.
+- Messages below `EXCEPTION` go to `Database::setMessageHook`.
+- Functions: `RETURNS type`, `RETURNS TABLE (...)`, `RETURNS SETOF type`, `RETURNS void`, parameters with names,
+  with only types (`$1`), and with `DEFAULT`; named arguments in `CALL` (`a => 1`, `a := 1`); `RETURN expression`
+  as the whole body (SQL standard). A function that returns rows goes in `FROM`.
+- The words `IMMUTABLE`, `STABLE`, `VOLATILE`, `STRICT`, `SECURITY DEFINER`, `PARALLEL SAFE`, `COST` and `ROWS`
+  are read, with no effect.
+
+## Differences from PostgreSQL
+
+- `numeric` is not exact: it is a number with SQLite's affinity, so `12.00` prints as `12`. Use integers of cents
+  for money.
+- A boolean is 1 or 0, and an array prints as JSON (`[1,2]`, not `{1,2}`).
+- Dates and times are texts. A comparison of two timestamps compares their texts, which sort in time order when
+  both have the same form.
+- A function that a query calls reads the database but does not write it. A procedure, a `DO` block and a
+  function in `FROM` can write.
+- A `SERIAL` or `IDENTITY` column must be the primary key of its table.
+- Regular expressions use the ECMAScript syntax: `\m`, `\M`, `[[:<:]]` and the other PostgreSQL extensions are
+  missing.
+- Text compares by bytes (the `C` collation).
+
+## What is left
+
+- `DISTINCT ON`, `ALTER COLUMN`, `ADD CONSTRAINT`, `ALTER TYPE`, materialized views, `CREATE TYPE`, domains,
+  sequences as objects (`nextval`), `GENERATED ALWAYS AS (expr) STORED`.
+- `INOUT`, `OUT` and `VARIADIC` parameters, overloaded functions, triggers written in PL/pgSQL, named arguments
+  in a function call in a query, cursors with parameters, `MOVE`, `FOR r IN EXECUTE`.
+- `U&''` and `B''` literals, `regexp_match`, `regexp_matches`, a set-returning function in the select list.
+- `PREPARE` and `EXECUTE` as SQL statements (use `Statement`), `COPY`, `LISTEN` that delivers.
+- `information_schema` and `pg_catalog` views (use `sqlite_master`).
+- The PostgreSQL wire protocol: a program uses the C++ interface, the C interface or the remote client.
+
+## How it works
+
+The build defines `SQL_DIALECT_POSTGRESQL`. The properties of the dialect are in `src/internal/dialect.hpp`
+(`kLikeHonorsCase`, `kFoldNamesToLower`, `kExpressionColumnNames`, `kDollarQuotes`, `kStoredFunctions`,
+`kScripts`). The lexer reads dollar quotes, `E''` strings, `::`, `$1` and the operators. The parser reads the
+PostgreSQL forms in `src/internal/parser_pg.inc` and turns each one into the tree of the engine: `ILIKE` becomes
+`lower(a) LIKE lower(b)`, `= ANY (array)` becomes `IN (SELECT value FROM unnest(...))`, a date operation becomes a
+call of a function in `src/internal/func_pg.cpp`.
+
+PL/pgSQL turns into the flat list of steps that the script runner of the Transact-SQL build runs
+(`src/tsql_script.inc`): variables are parameters of the statements, loops are jumps, and an `EXCEPTION` block is a
+savepoint that the handler rolls back to. The catalog keeps the text of each `CREATE FUNCTION` and reads it again
+when the database opens.

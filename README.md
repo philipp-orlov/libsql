@@ -11,6 +11,7 @@ more than one SQL dialect. You select the dialect when you build it:
 |---|---|
 | SQLite (default) | The SQL language of SQLite 3.45, with the same results to the value, and SQLite's C interface. Programs written for SQLite move over without a change. |
 | Transact-SQL (`-DSQL_DIALECT=mssql`) | Stored procedures, functions, triggers, cursors, `MERGE`, `TRY ... CATCH`, and a server that is compatible with SQL Server clients: .NET, ODBC, sqlcmd and python-tds connect to it as they connect to SQL Server. |
+| PostgreSQL (`-DSQL_DIALECT=postgresql`) | The SQL of PostgreSQL 16 and PL/pgSQL: `::` casts, `SERIAL`, `ILIKE`, arrays, intervals, `ON CONFLICT`, `RETURNING`, `DO` blocks, functions and procedures with `EXCEPTION` blocks, cursors and dynamic SQL. |
 
 The storage, the planner and the C++ interface are the same for each dialect, so every dialect gets
 the speed and the safety below. libsql keeps a database in one file. It is a library that you link
@@ -32,6 +33,8 @@ into your program, and the `sql` tool also serves a database to other programs o
 - **Transact-SQL in one file.** A `mssql` build runs batches, stored procedures and functions of
   Transact-SQL in your program. `sql app.sqldb --tds 1433` serves the same file to SQL Server
   clients, with TLS, logins, prepared statements and transactions. Your program needs no database server.
+- **PostgreSQL in one file.** A `postgresql` build runs PostgreSQL's SQL, `DO` blocks, PL/pgSQL functions and
+  procedures in your program, with PostgreSQL's names, messages and SQLSTATE codes.
 - **SQLite files in and out.** `sql app.db --import old.sqlite` loads an SQLite 3 database file, and
   `--export` writes one that SQLite opens. The tool reads and writes the file format itself.
 - **The same memory after a month as after a minute.** At a fixed data size, live bytes, live heap
@@ -1357,6 +1360,40 @@ A database file belongs to the dialect that made it: a build for another dialect
 [docs/mssql.md](docs/mssql.md) lists what the build reads, where it differs from SQL Server (types, dates,
 transactions), what is left (exact decimals, `PIVOT`, bulk load), and how to add a dialect.
 
+## The PostgreSQL dialect
+
+A build with `-DSQL_DIALECT=postgresql` reads the SQL of PostgreSQL 16 and PL/pgSQL in place of the language of
+SQLite: `x::type`, `SERIAL` and `IDENTITY`, `ILIKE`, `SIMILAR TO` and `~`, `= ANY (array)`, arrays, dates with
+intervals, `ON CONFLICT`, `RETURNING`, `DELETE ... USING`, `FETCH FIRST`, dollar-quoted strings, and the functions
+of PostgreSQL (`to_char`, `date_trunc`, `age`, `split_part`, `format`, `generate_series`, `unnest`, `string_agg`,
+...). Names fold to lower case and result columns have PostgreSQL's names (`count`, `?column?`).
+
+```sql
+CREATE TABLE accounts (id SERIAL PRIMARY KEY, owner TEXT NOT NULL, balance NUMERIC(18, 2) NOT NULL DEFAULT 0);
+
+CREATE PROCEDURE transfer(src INT, dst INT, amount NUMERIC) LANGUAGE plpgsql AS $$
+DECLARE
+    left_over NUMERIC;
+BEGIN
+    UPDATE accounts SET balance = balance - amount WHERE id = src RETURNING balance INTO left_over;
+    IF left_over < 0 THEN
+        RAISE EXCEPTION 'not enough money in account %', src USING ERRCODE = 'check_violation';
+    END IF;
+    UPDATE accounts SET balance = balance + amount WHERE id = dst;
+END
+$$;
+```
+
+`db.exec("CALL transfer(1, 2, 40)")` runs it; the exception rolls back the statement. `DO $$ ... $$` runs a block
+at once. PL/pgSQL has variables, `IF`, `CASE`, the loops, `FOR r IN query`, `RETURN NEXT` and `RETURN QUERY`,
+`EXECUTE ... INTO ... USING`, cursors, `GET DIAGNOSTICS`, and `BEGIN ... EXCEPTION WHEN unique_violation THEN ...`,
+which undoes the work of the block. `RAISE NOTICE` goes to `Database::setMessageHook`. Errors carry their
+SQLSTATE. `SET`, `SHOW` and `current_setting` keep the settings of the connection.
+
+A database file belongs to the dialect that made it. [docs/postgresql.md](docs/postgresql.md) lists what the
+build reads, the types and how they are stored (`numeric` is not exact, arrays are JSON, dates are text), where
+it differs from PostgreSQL, and what is left (`DISTINCT ON`, `ALTER COLUMN`, the wire protocol).
+
 ## Building
 
 libnosql, libbufs, libhttp, librpc and libcore are git submodules in `deps/`. Run
@@ -1370,7 +1407,7 @@ cmake --build build --parallel 4
 ctest --test-dir build --output-on-failure
 ```
 
-Options: `SQL_DIALECT` (`sqlite` or `mssql`; see [The Transact-SQL dialect](#the-transact-sql-dialect)), `SQL_WITH_REPORTS` (the `sql` tool's report designer, runner and PDF, Excel, Word and CSV export; on, and needs `SQL_WITH_REMOTE`; see
+Options: `SQL_DIALECT` (`sqlite`, `mssql` or `postgresql`; see [The Transact-SQL dialect](#the-transact-sql-dialect) and [The PostgreSQL dialect](#the-postgresql-dialect)), `SQL_WITH_REPORTS` (the `sql` tool's report designer, runner and PDF, Excel, Word and CSV export; on, and needs `SQL_WITH_REMOTE`; see
 [docs/reports.md](docs/reports.md)), `SQL_BUILD_TESTS`, `SQL_BUILD_EXAMPLES`, `SQL_BUILD_TOOLS`,
 `SQL_BUILD_BENCHMARKS`, `SQL_BUILD_PYTHON`, `SQL_BUILD_SQLITE3_API` (`libsqlite3`: libsql behind the C interface of
 SQLite, see [In place of SQLite](#in-place-of-sqlite)), `SQL_BUILD_CONFORMANCE` (the

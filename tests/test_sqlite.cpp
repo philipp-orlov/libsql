@@ -71,9 +71,11 @@ TEST(sqlTransactionsSpanCalls)
 
     db.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES (3); COMMIT");
     CHECK_EQ(tst::only(db.exec("SELECT count(*) FROM t")), std::string("1"));
+#ifndef SQL_DIALECT_POSTGRESQL  // PostgreSQL only warns of a COMMIT with no transaction
     CHECK_THROWS(db.exec("COMMIT"), ErrorCode::Runtime);
+#endif
     db.exec("BEGIN");
-#ifndef SQL_DIALECT_MSSQL  // in Transact-SQL a second BEGIN counts: the transaction ends at the second COMMIT
+#if !defined(SQL_DIALECT_MSSQL) && !defined(SQL_DIALECT_POSTGRESQL)  // a second BEGIN counts in Transact-SQL and only warns in PostgreSQL
     CHECK_THROWS(db.exec("BEGIN"), ErrorCode::Runtime);
 #endif
     CHECK_THROWS(db.begin(), ErrorCode::BadTransaction);
@@ -662,9 +664,13 @@ TEST(substrOfAnEmptyBlobIsNull)
 {
     tst::Scratch s("sqlite");
     Database db = s.open();
+#ifndef SQL_DIALECT_POSTGRESQL  // substr and typeof follow PostgreSQL there
     CHECK_EQ(tst::only(db.exec("SELECT typeof(substr(x'', 1, 2))")), std::string("null"));
     CHECK_EQ(tst::only(db.exec("SELECT typeof(substr(x'00', 5, 2))")), std::string("blob"));
     CHECK_EQ(tst::only(db.exec("SELECT typeof(substr('', 1, 2))")), std::string("text"));
+#else
+    CHECK_EQ(tst::only(db.exec("SELECT substr('', 1, 2) IS NULL")), std::string("0"));
+#endif
 }
 
 TEST(memoryProfilesAndCacheSizesAllWork)

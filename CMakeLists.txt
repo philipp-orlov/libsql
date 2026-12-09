@@ -11,13 +11,14 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
 endif()
 
 # The language the library reads. One build reads one dialect.
-set(SQL_DIALECT "sqlite" CACHE STRING "The SQL dialect: sqlite, or mssql (Transact-SQL, with stored procedures and functions)")
-set_property(CACHE SQL_DIALECT PROPERTY STRINGS sqlite mssql)
+set(SQL_DIALECT "sqlite" CACHE STRING "The SQL dialect: sqlite, mssql (Transact-SQL, with stored procedures and functions) or postgresql (PostgreSQL, with PL/pgSQL)")
+set_property(CACHE SQL_DIALECT PROPERTY STRINGS sqlite mssql postgresql)
 # A new dialect: add its name here, its value in src/internal/dialect.hpp, and its definition below.
-set(SQL_DIALECTS sqlite mssql)
-if(SQL_DIALECT STREQUAL "postgresql")
-    message(FATAL_ERROR "SQL_DIALECT=postgresql is reserved: the parser for it is not written")
-elseif(NOT SQL_DIALECT IN_LIST SQL_DIALECTS)
+set(SQL_DIALECTS sqlite mssql postgresql)
+if(SQL_DIALECT STREQUAL "postgres" OR SQL_DIALECT STREQUAL "pg")
+    set(SQL_DIALECT "postgresql" CACHE STRING "" FORCE)
+endif()
+if(NOT SQL_DIALECT IN_LIST SQL_DIALECTS)
     message(FATAL_ERROR "SQL_DIALECT must be one of: ${SQL_DIALECTS}")
 endif()
 
@@ -209,6 +210,7 @@ add_library(sql
     src/internal/func_json.cpp
     src/internal/func_printf.cpp
     src/internal/func_tsql.cpp
+    src/internal/func_pg.cpp
     src/internal/func_user.cpp
     src/internal/lexer.cpp
     src/internal/parser.cpp

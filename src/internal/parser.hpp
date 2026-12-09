@@ -4,6 +4,7 @@
 // Text to statement trees, for the SQLite grammar plus FOR JSON.
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -40,6 +41,13 @@ struct BodyKind
     std::vector<std::string> returnColumns;  ///< the columns of that table
     std::string trigger;                     ///< the body of a trigger: its name, in lower case
     bool function = false;                   ///< the body of a function: a table variable is in memory
+    /// PostgreSQL: 0 none, 1 the body is PL/pgSQL, 2 the body is SQL statements.
+    std::uint8_t pgLanguage = 0;
+    /// PostgreSQL: the names of the parameters by position, in lower case ("$n" for one with no name), and their types.
+    std::vector<std::string> pgParams, pgParamTypes;
+    std::string pgReturnType;               ///< PostgreSQL: the type of a scalar function, VOID, or empty
+    std::vector<std::string> returnTypes;   ///< PostgreSQL: the types of returnColumns
+    bool pgProcedure = false;               ///< PostgreSQL: a procedure, which can COMMIT and ROLLBACK
 };
 
 /// The head of a CREATE PROCEDURE or CREATE FUNCTION text, and where its body is.
@@ -54,9 +62,12 @@ struct RoutineDef
     std::vector<RoutineParam> params;
     std::string returnType;  ///< functions
     std::uint32_t bodyBegin = 0, bodyEnd = 0;
+    /// PostgreSQL: the body as the string gives it (AS $$...$$ or AS '...'): its value, not its text.
+    bool pg = false;
+    std::string bodyText;
 };
 
-/// Reads the head of a stored CREATE PROCEDURE or CREATE FUNCTION text (Transact-SQL).
+/// Reads the head of a stored CREATE PROCEDURE or CREATE FUNCTION text (Transact-SQL or PostgreSQL).
 RoutineDef parseRoutine(std::string_view text);
 
 /// Parses every `;`-separated statement in `text`. Throws SyntaxError.
