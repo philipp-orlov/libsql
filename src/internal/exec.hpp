@@ -892,6 +892,16 @@ struct Session
     bool writable = false;
     std::int64_t deferredFkViolations = 0;
     std::int64_t immediateFkViolations = 0;
+    /// PostgreSQL: the message of the violation that made each counter positive, which names the constraint.
+    std::string immediateFkMessage, deferredFkMessage;
+    /// The error for violations of the counter: its message, or SQLite's "FOREIGN KEY constraint failed".
+    std::string takeFkMessage(bool deferred)
+    {
+        std::string& m = deferred ? deferredFkMessage : immediateFkMessage;
+        std::string out = m.empty() ? std::string("FOREIGN KEY constraint failed") : std::move(m);
+        m.clear();
+        return out;
+    }
     /// Looks up a schema by name ("main", "temp", attached); -1 if unknown.
     int storeIndex(std::string_view name) const;
     Catalog& catalog(std::size_t i) { return *stores[i].catalog; }

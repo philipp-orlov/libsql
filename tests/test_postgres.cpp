@@ -599,6 +599,51 @@ TEST(scriptsSplitOutsideDollarQuotes)
     CHECK_EQ(flatten(db.exec("SELECT v FROM t ORDER BY v")), "a;;b");
 }
 
+/// The message of the error `sql` raises; empty when it raises none.
+static std::string errorOf(Database& db, const char* sql)
+{
+    try {
+        db.exec(sql);
+    } catch (const Error& e) {
+        return e.what();
+    }
+    return std::string();
+}
+
+TEST(constraintErrorsNameTheConstraint)
+{
+    tst::Scratch scratch("pg-constraint-errors");
+    Database db = scratch.open();
+    db.exec("CREATE TABLE p (id INT PRIMARY KEY, code TEXT UNIQUE, n INT CHECK (n > 0), CONSTRAINT small CHECK (n < 100))");
+    db.exec("INSERT INTO p VALUES (1, 'a', 5)");
+    CHECK_EQ(errorOf(db, "INSERT INTO p VALUES (1, 'b', 5)"), "duplicate key value violates unique constraint \"p_pkey\"");
+    CHECK_EQ(errorOf(db, "INSERT INTO p VALUES (2, 'a', 5)"), "duplicate key value violates unique constraint \"p_code_key\"");
+    CHECK_EQ(errorOf(db, "INSERT INTO p VALUES (2, 'b', 0)"), "new row for relation \"p\" violates check constraint \"p_n_check\"");
+    CHECK_EQ(errorOf(db, "INSERT INTO p VALUES (2, 'b', 500)"), "new row for relation \"p\" violates check constraint \"small\"");
+    db.exec("CREATE TABLE c (id SERIAL PRIMARY KEY, pid INT REFERENCES p (id), x INT NOT NULL)");
+    CHECK_EQ(errorOf(db, "INSERT INTO c (pid, x) VALUES (9, 1)"),
+             "insert or update on table \"c\" violates foreign key constraint \"c_pid_fkey\"");
+    CHECK_EQ(errorOf(db, "INSERT INTO c (pid, x) VALUES (1, NULL)"),
+             "null value in column \"x\" of relation \"c\" violates not-null constraint");
+    db.exec("INSERT INTO c (pid, x) VALUES (1, 1)");
+    CHECK_EQ(errorOf(db, "DELETE FROM p"),
+             "update or delete on table \"p\" violates foreign key constraint \"c_pid_fkey\" on table \"c\"");
+    db.exec("CREATE UNIQUE INDEX c_x ON c (x)");
+    CHECK_EQ(errorOf(db, "INSERT INTO c (pid, x) VALUES (1, 1)"), "duplicate key value violates unique constraint \"c_x\"");
+    CHECK_EQ(errorOf(db, "ALTER TABLE p ADD COLUMN q INT DEFAULT 0 CHECK (q > 0)"),
+             "check constraint \"p_q_check\" of relation \"p\" is violated by some row");
+    // A deferred violation names its constraint at COMMIT.
+    db.exec("BEGIN");
+    db.exec("PRAGMA defer_foreign_keys = 1");
+    db.exec("INSERT INTO c (pid, x) VALUES (77, 5)");
+    CHECK_EQ(errorOf(db, "COMMIT"), "insert or update on table \"c\" violates foreign key constraint \"c_pid_fkey\"");
+    db.exec("ROLLBACK");
+    // The SQLSTATE follows the kind of constraint.
+    CHECK_EQ(only(db.exec("DO $$ BEGIN INSERT INTO p VALUES (1, 'z', 1); EXCEPTION WHEN unique_violation THEN "
+                          "RAISE NOTICE 'dup'; END $$; SELECT 'ok'")),
+             "ok");
+}
+
 int main()
 {
     return tst::runAll("postgres");

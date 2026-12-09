@@ -687,7 +687,7 @@ void upgrade(TxnImpl& t)
 void commit(TxnImpl& t)
 {
     if (t.session.deferredFkViolations > 0)
-        throw Error(ErrorCode::ConstraintViolation, Constraint::ForeignKey, "FOREIGN KEY constraint failed");
+        throw Error(ErrorCode::ConstraintViolation, Constraint::ForeignKey, t.session.takeFkMessage(true));
     while (!t.levels.empty())
         popLevel(t, true);
     if (!t.started)
@@ -921,6 +921,8 @@ std::shared_ptr<TxnImpl> newTxn(const std::shared_ptr<DatabaseImpl>& db, bool re
     t->doomed = false;
     t->session.deferredFkViolations = 0;
     t->session.immediateFkViolations = 0;
+    t->session.immediateFkMessage.clear();
+    t->session.deferredFkMessage.clear();
     return t;
 }
 

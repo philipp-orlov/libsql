@@ -1284,7 +1284,8 @@ databases, `Connection`, `Protocol` and `PermissionDenied`. A
 `ConstraintViolation` also says which kind through `Error::constraint()`
 (`PrimaryKey`, `Unique`, `NotNull`, `Check`, `ForeignKey`, `Trigger`, ...).
 Messages are SQLite's where SQLite has one ("UNIQUE constraint failed: t.a",
-"no such column: x"). Planning errors are `InvalidArgument`, errors while
+"no such column: x"); the PostgreSQL build words constraint errors as
+PostgreSQL does (see docs/postgresql.md). Planning errors are `InvalidArgument`, errors while
 running are `Runtime`, an unknown function is `Unsupported`. Storage-level
 failures keep arriving as `nosql::Error`.
 

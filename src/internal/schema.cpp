@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 
+#include "internal/lexer.hpp"
 #include "internal/parser.hpp"
 #include "internal/util.hpp"
 
@@ -172,6 +173,123 @@ void Schema::settle()
             }
         }
     }
+}
+
+/// The constraints of `sql`, named as PostgreSQL names those without a name: t_pkey, t_a_key, t_a_check,
+/// t_a_fkey, with a number after a name taken.
+std::vector<PgConstraint> pgConstraints(const CreateTableStmt& ct, std::string_view sql, std::string_view table)
+{
+    std::vector<PgConstraint> out;
+    for (const ColumnDef& col : ct.columns) {
+        for (const ColumnDef::Clause& cl : col.clauses)
+            out.push_back(PgConstraint{cl.kind, cl.name, !cl.name.empty(), false, cl.begin, cl.end, {col.name}});
+    }
+    for (const TableConstraint& tc : ct.constraints) {
+        PgConstraint nc;
+        nc.name = tc.name;
+        nc.named = !tc.name.empty();
+        nc.tableLevel = true;
+        nc.begin = tc.begin;
+        nc.end = tc.end;
+        switch (tc.kind) {
+            case TableConstraint::Kind::PrimaryKey: nc.kind = 'p'; break;
+            case TableConstraint::Kind::Unique: nc.kind = 'u'; break;
+            case TableConstraint::Kind::Check: nc.kind = 'c'; break;
+            case TableConstraint::Kind::ForeignKey: nc.kind = 'f'; break;
+        }
+        if (nc.kind == 'f') {
+            nc.columns = tc.fk.columns;
+        } else if (nc.kind == 'c') {
+            // The first column the expression names.
+            for (const Token& tk : tokenize(sql.substr(tc.begin, tc.end - tc.begin))) {
+                if (tk.kind != Tok::Identifier)
+                    continue;
+                for (const ColumnDef& col : ct.columns) {
+                    if (equalsNoCase(col.name, tk.text) && nc.columns.empty())
+                        nc.columns.push_back(col.name);
+                }
+            }
+        } else {
+            for (const IndexedColumn& ic : tc.columns) {
+                if (ic.expr && ic.expr->kind == ExprKind::Column)
+                    nc.columns.push_back(ic.expr->name);
+            }
+        }
+        out.push_back(std::move(nc));
+    }
+    std::vector<std::string> taken;
+    for (const PgConstraint& nc : out) {
+        if (nc.named)
+            taken.push_back(toLower(nc.name));
+    }
+    for (PgConstraint& nc : out) {
+        if (nc.named)
+            continue;
+        std::string base(table);
+        if (nc.kind == 'p') {
+            base += "_pkey";
+        } else {
+            for (const std::string& col : nc.columns)
+                base += "_" + col;
+            base += nc.kind == 'u' ? "_key" : nc.kind == 'c' ? "_check" : "_fkey";
+        }
+        std::string name = base;
+        for (int k = 1; std::find(taken.begin(), taken.end(), toLower(name)) != taken.end(); ++k)
+            name = base + std::to_string(k);
+        taken.push_back(toLower(name));
+        nc.name = std::move(name);
+    }
+    return out;
+}
+
+
+std::vector<PgConstraint> pgConstraints(const std::string& sql, std::string_view table)
+{
+    const StatementNode node = parseOne(sql);
+    return pgConstraints(std::get<CreateTableStmt>(node.body), sql, table);
+}
+
+std::string pgConstraintName(const Table& t, char kind, std::size_t nth)
+{
+    try {
+        std::size_t k = 0;
+        for (const PgConstraint& pc : pgConstraints(t.sql, t.name)) {
+            if (pc.kind == kind && k++ == nth)
+                return pc.name;
+        }
+    } catch (const Error&) {
+        // a table without a CREATE TABLE text of its own: the default name
+    }
+    return t.name + (kind == 'c' ? "_check" : "_fkey");
+}
+
+std::string pgUniqueName(const Table& t, const Index* ix)
+{
+    if (ix && !ix->sql.empty())
+        return ix->name;  // CREATE UNIQUE INDEX, and UNIQUE added by ALTER TABLE
+    const bool primary = !ix || ix->origin == 2;
+    std::vector<std::string> cols;
+    if (ix) {
+        for (const IndexPart& part : ix->parts)
+            if (part.column >= 0 && std::size_t(part.column) < t.columns.size())
+                cols.push_back(t.columns[std::size_t(part.column)].name);
+    } else {
+        for (const int k : t.primaryKey)
+            cols.push_back(t.columns[std::size_t(k)].name);
+    }
+    try {
+        for (const PgConstraint& pc : pgConstraints(t.sql, t.name)) {
+            if (pc.kind != (primary ? 'p' : 'u') || pc.columns.size() != cols.size())
+                continue;
+            bool same = true;
+            for (std::size_t i = 0; same && i < cols.size(); ++i)
+                same = equalsNoCase(pc.columns[i], cols[i]);
+            if (same)
+                return pc.name;
+        }
+    } catch (const Error&) {
+    }
+    return primary ? t.name + "_pkey" : ix->name;
 }
 
 std::string normalizedCreateSql(std::string_view source, const StatementNode& node,
