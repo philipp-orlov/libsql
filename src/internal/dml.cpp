@@ -13,6 +13,7 @@
 #include <cmath>
 
 #include "internal/encoding.hpp"
+#include "internal/func.hpp"
 #include "internal/parser.hpp"
 #include "internal/stmt.hpp"
 #include "internal/util.hpp"
@@ -368,6 +369,11 @@ bool Writer::applyColumnRules(TablePlan& tp, Ctx& c, Conflict mode)
         if (col.generated)
             continue;
         Value& v = row[i];
+        if constexpr (kPostgresql) {
+            // An assignment cast to the column's type; the integer key of the row keeps its 64 bits.
+            if (col.pgStore.kind != PgStoreType::None && !t.strict && int(i) != t.rowidAlias && !v.isNull())
+                pgStoreConvert(col.pgStore, v, *c.fctx);
+        }
         if (v.type() == Type::Real && std::isnan(v.real()))
             v.setNull();
         if (t.strict) {

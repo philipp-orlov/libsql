@@ -192,6 +192,7 @@ struct Expr
     Affinity affinity = Affinity::Blob;     ///< expression affinity (column's, cast's)
     bool hasAffinity = false;               ///< a column or CAST: affinity applies in comparisons
     bool strictDatetime = false;            ///< a DATETIME column: legacy-style comparison
+    std::uint8_t pgJson = 0;                ///< PostgreSQL: a json, jsonb or array column
     Collation collation = Collation::Binary;
     std::uint8_t collationStrength = 0;     ///< 0 none, 1 from a column, 2 explicit COLLATE
     std::uint32_t escapeChar = 0;           ///< LIKE: constant ESCAPE character, resolved
@@ -270,6 +271,12 @@ struct FromItem
     std::vector<std::string> usingColumns;
     std::string indexedBy;
     bool notIndexed = false;
+    /// PostgreSQL: LATERAL (a sub-query that reads the items to its left), WITH ORDINALITY, and AS t(a, b): the names
+    /// of the columns. A function of one column that is only aliased takes the alias as the column's name.
+    bool lateral = false;
+    bool ordinality = false;
+    bool aliasNamesColumn = false;
+    std::vector<std::string> columnNames;
 };
 
 struct NamedWindow

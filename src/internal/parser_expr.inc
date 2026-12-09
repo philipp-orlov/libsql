@@ -185,9 +185,39 @@
                 x->negated = negated;
                 x->begin = begin;
                 x->lhs = std::move(e);
+                // PostgreSQL: BETWEEN SYMMETRIC a AND b is BETWEEN least(a, b) AND greatest(a, b).
+                bool symmetric = false;
+                if constexpr (kPostgresql) {
+                    symmetric = acceptKeyword("SYMMETRIC");
+                    if (!symmetric)
+                        acceptKeyword("ASYMMETRIC");
+                }
                 x->list.push_back(relational());
                 expectKeyword("AND");
                 x->list.push_back(relational());
+                if (symmetric) {
+                    // pg_between_symmetric(x, a, b): the bounds in either order.
+                    ExprPtr call = makeExpr(ExprKind::Function);
+                    call->name = "pg_between_symmetric";
+                    call->begin = begin;
+                    call->end = prevEnd();
+                    call->list.push_back(std::move(x->lhs));
+                    call->list.push_back(std::move(x->list[0]));
+                    call->list.push_back(std::move(x->list[1]));
+                    settle(*call);
+                    pgNames_[call.get()] = "?column?";
+                    if (negated) {
+                        ExprPtr n = makeExpr(ExprKind::Unary);
+                        n->op = std::uint8_t(UnaryOp::Not);
+                        n->begin = begin;
+                        n->end = prevEnd();
+                        n->lhs = std::move(call);
+                        settle(*n);
+                        call = std::move(n);
+                    }
+                    e = std::move(call);
+                    continue;
+                }
                 x->end = prevEnd();
                 settle(*x);
                 e = std::move(x);
@@ -250,6 +280,27 @@
             }
             expectPunct(")");
             x->end = prevEnd();
+            if (kPostgresql && x->lhs->kind == ExprKind::RowValue && !x->list.empty()) {
+                // (a, b) IN ((1, 2), (3, 4)): (a, b) IN (VALUES (1, 2), (3, 4)).
+                bool rows = true;
+                for (const ExprPtr& item : x->list)
+                    rows = rows && item->kind == ExprKind::RowValue && item->list.size() == x->lhs->list.size();
+                if (rows) {
+                    auto select = std::make_unique<SelectStmt>();
+                    SelectCore core;
+                    for (ExprPtr& item : x->list)
+                        core.values.push_back(std::move(item->list));
+                    select->cores.push_back(std::move(core));
+                    ExprPtr in = makeExpr(ExprKind::InSelect);
+                    in->negated = negated;
+                    in->begin = begin;
+                    in->end = x->end;
+                    in->lhs = std::move(x->lhs);
+                    in->select = std::move(select);
+                    settle(*in);
+                    return in;
+                }
+            }
             settle(*x);
             return x;
         }
@@ -385,6 +436,16 @@
                 const std::uint32_t begin = e->begin;
                 ExprPtr r = collate();
                 e = pgNamed(pgCallOf("power", begin, std::move(e), std::move(r)), "?column?");
+                continue;
+            }
+            if (kPostgresql && (cur().isPunct("#>") || cur().isPunct("#>>") || cur().isPunct("#-"))) {
+                const std::string op = take().text;
+                const std::uint32_t begin = e->begin;
+                ExprPtr r = collate();
+                e = pgNamed(pgCallOf(op == "#>" ? "pg_json_path_array" : op == "#>>" ? "pg_json_path_array_text"
+                                                                               : "pg_jsonb_delete_path",
+                                     begin, std::move(e), std::move(r)),
+                            "?column?");
                 continue;
             }
             if (cur().isPunct("->") || cur().isPunct("->>")) {
@@ -775,6 +836,29 @@
             }
         }
         expectPunct(")");
+        if (kPostgresql && cur().isKeyword("WITHIN") && peek().isKeyword("GROUP")) {
+            // percentile_cont(f) WITHIN GROUP (ORDER BY x [DESC]): pg_percentile_cont(x, f, desc); mode() likewise.
+            at_ += 2;
+            expectPunct("(");
+            expectKeyword("ORDER");
+            expectKeyword("BY");
+            std::vector<OrderTerm> terms = orderTerms();
+            expectPunct(")");
+            const std::string lname = toLower(fname);
+            if (terms.size() != 1 || !(lname == "percentile_cont" || lname == "percentile_disc" || lname == "mode"))
+                throw Error(ErrorCode::Unsupported, "WITHIN GROUP is supported for percentile_cont, percentile_disc and mode");
+            if ((lname == "mode") != e->list.empty())
+                failWith("function " + lname + " takes " + (lname == "mode" ? "no argument" : "one argument") +
+                         " before WITHIN GROUP");
+            std::vector<ExprPtr> args;
+            args.push_back(std::move(terms[0].expr));
+            for (ExprPtr& a : e->list)
+                args.push_back(std::move(a));
+            args.push_back(literal(Value(std::int64_t(terms[0].desc ? 1 : 0)), begin));
+            e->list = std::move(args);
+            e->name = "pg_" + lname;
+            pgNames_[e.get()] = lname;
+        }
         if (kMssql && cur().isKeyword("WITHIN") && peek().isKeyword("GROUP")) {
             at_ += 2;
             expectPunct("(");

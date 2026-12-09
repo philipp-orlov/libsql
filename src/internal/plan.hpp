@@ -157,6 +157,11 @@ private:
     void setSourceFromSelect(SourceNode& src, SelectPlan& sp);
     void expandStar(const ResultColumn& rc, CorePlan& plan, SelectPlan& sp, bool first);
     void computeExprMeta(Expr& e);
+    /// PostgreSQL: || - and @> of jsonb and arrays become their functions.
+    void pgRetype(ExprPtr& ep);
+    /// PostgreSQL: row_to_json(t) and to_jsonb(t) of a FROM item t: a JSON object of its columns.
+    bool pgExpandRow(Expr& e, Scope& scope);
+    void nameColumns(SourceNode& src, const FromItem& item);
     SubqueryPlan* planView(const View& v, std::size_t store);
     SubqueryPlan* planSchemaTable(std::string_view schema, std::string_view name);
     SubqueryPlan* planPragmaFunction(std::string_view pragma, std::vector<ExprPtr>& args,

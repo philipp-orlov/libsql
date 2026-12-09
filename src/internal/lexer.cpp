@@ -204,8 +204,10 @@ std::uint16_t punctOps(std::string_view p) noexcept
         return kOpConcat;
     if (kPostgresql && (p == "~" || p == "~*" || p == "!~" || p == "!~*" || p == "@>" || p == "<@" || p == "&&"))
         return kOpEquality;
-    if (kPostgresql && p == "^")
+    if (kPostgresql && (p == "^" || p == "#>" || p == "#>>" || p == "#-"))
         return kOpConcat;
+    if (kPostgresql && (p == "?|" || p == "?&"))
+        return kOpEquality;
     return 0;
 }
 
@@ -554,6 +556,17 @@ void tokenizeInto(std::string_view text, std::vector<Token>& out)
                     t.minInt = !fractional && digits == "9223372036854775808";
                 }
             }
+        } else if (kPostgresql && c == '?' && i + 1 < text.size() && (text[i + 1] == '|' || text[i + 1] == '&')) {
+            // ?| and ?&: jsonb has any of the keys, has all of them.
+            t.kind = Tok::Punct;
+            t.text.assign(text.data() + i, 2);
+            i += 2;
+        } else if (kPostgresql && c == '#' && i + 1 < text.size() && (text[i + 1] == '>' || text[i + 1] == '-')) {
+            // #> and #>>: the value at a path of jsonb; #-: jsonb without it.
+            t.kind = Tok::Punct;
+            const std::size_t len = text[i + 1] == '>' && i + 2 < text.size() && text[i + 2] == '>' ? 3 : 2;
+            t.text.assign(text.data() + i, len);
+            i += len;
         } else if (c == '?') {
             ++i;
             while (i < text.size() && isDigit(text[i]))
@@ -645,6 +658,8 @@ void tokenizeInto(std::string_view text, std::vector<Token>& out)
         t.length = std::uint32_t(i - start);
         if (t.kind == Tok::Punct)
             t.ops = punctOps(t.text);
+        else if (kPostgresql && t.kind == Tok::Parameter && t.text == "?")
+            t.ops = kOpEquality;  // after an expression, jsonb ? key
         else if (t.kind == Tok::Identifier) {
             t.fold = Token::foldWord(t.text.data(), t.text.size());
             if (const WordInfo* info = words().find(t.text, t.fold)) {

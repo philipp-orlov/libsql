@@ -145,7 +145,7 @@ TEST(bufs_int_u16_u32_i64)
 {
     tst::Scratch s("bufs");
     Database db = fresh(s);
-    db.exec("CREATE TABLE t(a INTEGER, b INTEGER, c INTEGER)");
+    db.exec("CREATE TABLE t(a INTEGER, b INTEGER, c BIGINT)");
     db.exec("INSERT INTO t VALUES (0, 0, -9223372036854775807 - 1), (300, 70000, 9223372036854775807)");
     Stream st = encode(db, "SELECT a, b, c FROM t");
     CHECK(st.col(0).width() == w::Width::U16);

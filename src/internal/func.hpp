@@ -205,6 +205,11 @@ void registerDateFunctions(FunctionRegistry& r);       // func_date.cpp
 void registerPrintfFunctions(FunctionRegistry& r);     // func_printf.cpp
 void registerTsqlFunctions(FunctionRegistry& r);       // func_tsql.cpp (SQL_DIALECT=mssql)
 void registerPgFunctions(FunctionRegistry& r);         // func_pg.cpp (SQL_DIALECT=postgresql)
+struct PgStoreType;
+/// PostgreSQL: the conversion of a column declared with `declType`.
+PgStoreType pgStoreTypeOf(std::string_view declType);
+/// PostgreSQL: converts `v` to the type of its column as INSERT and UPDATE do, or raises PostgreSQL's error.
+void pgStoreConvert(const PgStoreType& t, Value& v, FuncContext& ctx);
 /// PostgreSQL: the SQLSTATE of an error of the engine.
 std::string pgSqlState(const Error& e);
 

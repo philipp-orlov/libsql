@@ -644,6 +644,114 @@ TEST(constraintErrorsNameTheConstraint)
              "ok");
 }
 
+TEST(writesConvertToTheColumnType)
+{
+    tst::Scratch scratch("pg-assign");
+    Database db = scratch.open();
+    db.exec("CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(3), b BOOLEAN, n NUMERIC(5,1), d DATE, ts TIMESTAMP, "
+            "a TEXT[], j JSONB, i SMALLINT)");
+    db.exec("INSERT INTO t VALUES (1, 'ab  ', 'yes', 1.26, '2024-1-5', '2024/01/05 1:2:3', '{x,\"y z\"}', "
+            "'{\"a\": 1}', '12')");
+    CHECK_EQ(flatten(db.exec("SELECT v, b, n, d, ts, a, j, i, typeof(i) FROM t")),
+             "ab |1|1.3|2024-01-05|2024-01-05 01:02:03|[\"x\",\"y z\"]|{\"a\":1}|12|integer");
+    CHECK_EQ(errorOf(db, "INSERT INTO t (id, v) VALUES (2, 'abcd')"), "value too long for type character varying(3)");
+    CHECK_EQ(errorOf(db, "INSERT INTO t (id, n) VALUES (2, 12345.6)"), "numeric field overflow");
+    CHECK_EQ(errorOf(db, "INSERT INTO t (id, i) VALUES (2, 70000)"), "smallint out of range");
+    CHECK_EQ(errorOf(db, "INSERT INTO t (id, i) VALUES (2, 'x')"), "invalid input syntax for type smallint: \"x\"");
+    CHECK_EQ(errorOf(db, "INSERT INTO t (id, b) VALUES (2, 'maybe')"), "invalid input syntax for type boolean: \"maybe\"");
+    CHECK_EQ(errorOf(db, "INSERT INTO t (id, j) VALUES (2, '{bad')"), "invalid input syntax for type json");
+    CHECK_EQ(errorOf(db, "UPDATE t SET d = 'soon'"), "invalid input syntax for type date: \"soon\"");
+    CHECK_EQ(flatten(db.exec("UPDATE t SET v = 42, d = '2024-02-29 13:00' RETURNING v, d")), "42|2024-02-29");
+}
+
+TEST(jsonbAndArrayOperators)
+{
+    tst::Scratch scratch("pg-jsonb");
+    Database db = scratch.open();
+    db.exec("CREATE TABLE t (id INT PRIMARY KEY, tags TEXT[], meta JSONB)");
+    db.exec("INSERT INTO t VALUES (1, ARRAY['x','y'], '{\"a\":1,\"n\":{\"m\":3},\"arr\":[1,2]}'), (2, '{z}', '{\"c\":3}')");
+    CHECK_EQ(flatten(db.exec("SELECT tags || 'w', tags || ARRAY['q'], ARRAY[1] || ARRAY[2], 0 || ARRAY[1] FROM t WHERE id = 1")),
+             "[\"x\",\"y\",\"w\"]|[\"x\",\"y\",\"q\"]|[1,2]|[0,1]");
+    CHECK_EQ(flatten(db.exec("SELECT meta || '{\"b\":2}', meta - 'a', meta #> '{n,m}', meta #>> '{arr,1}', meta #- '{n}' "
+                             "FROM t WHERE id = 1")),
+             "{\"a\":1,\"n\":{\"m\":3},\"arr\":[1,2],\"b\":2}|{\"n\":{\"m\":3},\"arr\":[1,2]}|3|2|{\"a\":1,\"arr\":[1,2]}");
+    CHECK_EQ(flatten(db.exec("SELECT id FROM t WHERE meta ? 'a'")), "1");
+    CHECK_EQ(flatten(db.exec("SELECT id FROM t WHERE meta ?| ARRAY['c','zz']")), "2");
+    CHECK_EQ(flatten(db.exec("SELECT id FROM t WHERE meta ?& '{a,n}'")), "1");
+    CHECK_EQ(flatten(db.exec("SELECT id FROM t WHERE meta @> '{\"n\":{\"m\":3}}'")), "1");
+    CHECK_EQ(flatten(db.exec("SELECT id FROM t WHERE '{\"c\":3}'::jsonb <@ meta")), "2");
+    CHECK_EQ(flatten(db.exec("SELECT id FROM t WHERE tags @> ARRAY['x']")), "1");
+    CHECK_EQ(flatten(db.exec("SELECT 'a' || 'b', '{\"a\":1}'::jsonb || '{\"b\":2}'::jsonb, '{\"a\":1,\"b\":2}'::jsonb - 'a'")),
+             "ab|{\"a\":1,\"b\":2}|{\"b\":2}");
+    CHECK_EQ(flatten(db.exec("SELECT jsonb_pretty('{\"a\":[1]}'), jsonb_strip_nulls('{\"a\":null,\"b\":[null,{\"c\":null}]}')")),
+             "{\n    \"a\": [\n        1\n    ]\n}|{\"b\":[null,{}]}");
+    CHECK_EQ(flatten(db.exec("SELECT * FROM jsonb_each('{\"a\":1,\"b\":\"x\"}')")), "a|1;b|\"x\"");
+    CHECK_EQ(flatten(db.exec("SELECT * FROM jsonb_each_text('{\"a\":1,\"b\":\"x\",\"c\":true}')")), "a|1;b|x;c|true");
+    CHECK_EQ(flatten(db.exec("SELECT value FROM jsonb_array_elements_text('[1,\"a\"]')")), "1;a");
+    CHECK_EQ(flatten(db.exec("SELECT * FROM jsonb_object_keys('{\"a\":1,\"b\":2}')")), "a;b");
+    CHECK_EQ(flatten(db.exec("SELECT row_to_json(t) FROM t WHERE id = 2")), "{\"id\":2,\"tags\":[\"z\"],\"meta\":{\"c\":3}}");
+    CHECK_EQ(errorOf(db, "SELECT * FROM jsonb_each('[1]')"), "cannot call jsonb_each on a non-object");
+}
+
+TEST(lateralAndSetReturningFunctions)
+{
+    tst::Scratch scratch("pg-lateral");
+    Database db = scratch.open();
+    db.exec("CREATE TABLE t (id INT PRIMARY KEY, a INT, tags TEXT[])");
+    db.exec("INSERT INTO t VALUES (1, 2, ARRAY['x','y']), (2, 1, '{z}'), (3, 0, '{}')");
+    CHECK_EQ(flatten(db.exec("SELECT t.id, u FROM t, unnest(t.tags) u")), "1|x;1|y;2|z");
+    CHECK_EQ(flatten(db.exec("SELECT t.id, u.* FROM t JOIN unnest(t.tags) WITH ORDINALITY AS u(v, n) ON true")),
+             "1|x|1;1|y|2;2|z|1");
+    CHECK_EQ(flatten(db.exec("SELECT t.id, v FROM t LEFT JOIN LATERAL unnest(t.tags) AS v ON true ORDER BY 1, 2")),
+             "1|x;1|y;2|z;3|NULL");
+    CHECK_EQ(flatten(db.exec("SELECT t.id, d.x FROM t, LATERAL (SELECT t.a * 10 AS x) d ORDER BY 1")), "1|20;2|10;3|0");
+    CHECK_EQ(flatten(db.exec("SELECT t.id, top.g FROM t CROSS JOIN LATERAL (SELECT g FROM generate_series(1, t.a) g "
+                             "ORDER BY g DESC LIMIT 1) top ORDER BY 1")),
+             "1|2;2|1");
+    CHECK_EQ(flatten(db.exec("SELECT g.n FROM generate_series(1, 3) AS g(n)")), "1;2;3");
+    CHECK_EQ(flatten(db.exec("SELECT x.p, x.q FROM t AS x(p, q) WHERE x.p = 1")), "1|2");
+    CHECK_EQ(flatten(db.exec("SELECT generate_series(1, 3)")), "1;2;3");
+    CHECK_EQ(flatten(db.exec("SELECT id, unnest(tags) AS tag FROM t ORDER BY 1, 2")), "1|x;1|y;2|z");
+    const Result named = db.exec("SELECT unnest(ARRAY[1])");
+    CHECK_EQ(named.columns()[0], std::string("unnest"));
+    CHECK_EQ(errorOf(db, "SELECT count(*), unnest(ARRAY[1])"),
+             "a set-returning function in the select list of an aggregate query is not supported");
+    CHECK_EQ(errorOf(db, "SELECT * FROM t AS x(a, b, c, d)"), "table \"x\" has 3 columns available but 4 columns specified");
+}
+
+TEST(regexpGroupingSetsAndOrderedSets)
+{
+    tst::Scratch scratch("pg-more");
+    Database db = scratch.open();
+    CHECK_EQ(flatten(db.exec("SELECT regexp_match('abc123', '([a-z]+)([0-9]+)'), regexp_count('a1b2c3', '[0-9]'), "
+                             "regexp_split_to_array('a, b,c', ',\\s*'), regexp_split_to_array('abc', '')")),
+             "[\"abc\",\"123\"]|3|[\"a\",\"b\",\"c\"]|[\"a\",\"b\",\"c\"]");
+    CHECK_EQ(flatten(db.exec("SELECT regexp_matches('k=v; x=y', '(\\w+)=(\\w+)', 'g')")), "[\"k\",\"v\"];[\"x\",\"y\"]");
+    CHECK_EQ(flatten(db.exec("SELECT * FROM regexp_split_to_table('a b  c', '\\s+')")), "a;b;c");
+    db.exec("CREATE TABLE s (region TEXT, product TEXT, amount INT)");
+    db.exec("INSERT INTO s VALUES ('e','a',1), ('e','b',2), ('w','a',3)");
+    CHECK_EQ(flatten(db.exec("SELECT region, product, sum(amount) FROM s GROUP BY ROLLUP (region, product) "
+                             "ORDER BY region NULLS LAST, product NULLS LAST")),
+             "e|a|1;e|b|2;e|NULL|3;w|a|3;w|NULL|3;NULL|NULL|6");
+    CHECK_EQ(flatten(db.exec("SELECT grouping(region, product) AS g, sum(amount) FROM s GROUP BY CUBE (region, product) "
+                             "ORDER BY g, 2")),
+             "0|1;0|2;0|3;1|3;1|3;2|2;2|4;3|6");
+    CHECK_EQ(flatten(db.exec("SELECT region, sum(amount) FROM s GROUP BY GROUPING SETS ((region), ()) ORDER BY 1")),
+             "e|3;w|3;NULL|6");
+    CHECK_EQ(flatten(db.exec("SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY amount), percentile_disc(0.5) WITHIN GROUP "
+                             "(ORDER BY amount), mode() WITHIN GROUP (ORDER BY region) FROM s")),
+             "2|2|e");
+    CHECK_EQ(flatten(db.exec("SELECT string_agg(DISTINCT region, ',' ORDER BY region) FROM s")), "e,w");
+    CHECK_EQ(flatten(db.exec("SELECT ARRAY(SELECT amount FROM s ORDER BY amount DESC), ARRAY(SELECT 1 WHERE false)")),
+             "[3,2,1]|[]");
+    CHECK_EQ(flatten(db.exec("SELECT 5 BETWEEN SYMMETRIC 10 AND 1, (1, 2) IN ((1, 2), (3, 4)), "
+                             "length(CURRENT_TIMESTAMP(0)::text)")),
+             "1|1|22");
+    CHECK_EQ(flatten(db.exec("SELECT justify_hours(interval '27 hours'), justify_days(interval '35 days'), "
+                             "to_char(1234.5, 'FM9,999.00')")),
+             "1 day 03:00:00|1 mon 5 days|1,234.50");
+}
+
 int main()
 {
     return tst::runAll("postgres");

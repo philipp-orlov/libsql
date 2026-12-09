@@ -388,6 +388,7 @@ struct SourceNode
     SubqueryPlan* rows = nullptr;
     // Function
     const TableFunctionDef* function = nullptr;
+    bool ordinality = false;  ///< WITH ORDINALITY: the last column is the row's number
     std::vector<Expr*> args;
     std::unique_ptr<TableFunctionCursor> fnCursor;
     // Recursive

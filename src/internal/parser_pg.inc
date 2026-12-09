@@ -540,6 +540,15 @@
             pgNames_[e.get()] = "?column?";
             return true;
         }
+        if (!negated && ((cur().kind == Tok::Parameter && cur().text == "?") || cur().isPunct("?|") || cur().isPunct("?&"))) {
+            // jsonb ? key, ?| keys (any), ?& keys (all).
+            const std::string op = take().text;
+            ExprPtr rhs = relational();
+            e = pgCallOf(op == "?" ? "pg_jsonb_exists" : op == "?|" ? "pg_jsonb_exists_any" : "pg_jsonb_exists_all", begin,
+                         std::move(e), std::move(rhs));
+            pgNames_[e.get()] = "?column?";
+            return true;
+        }
         if (!negated && (cur().isPunct("~") || cur().isPunct("~*") || cur().isPunct("!~") || cur().isPunct("!~*"))) {
             const std::string op = take().text;
             const bool icase = op.back() == '*';
@@ -609,6 +618,60 @@
             return nullptr;
         const std::uint32_t begin = t.offset;
         const bool call = peek().isPunct("(");
+        if (call && peek(2).kind == Tok::Number && peek(3).isPunct(")") &&
+            (t.isKeyword("CURRENT_TIMESTAMP") || t.isKeyword("LOCALTIMESTAMP") || t.isKeyword("CURRENT_TIME") ||
+             t.isKeyword("LOCALTIME"))) {
+            // CURRENT_TIMESTAMP(p): p digits of the seconds' fraction; 0 cuts the fraction off.
+            const std::string word = toLower(t.text);
+            const std::int64_t precision = peek(2).value.toInteger();
+            at_ += 4;
+            const char* fn = word == "current_timestamp" ? "pg_now"
+                             : word == "localtimestamp"  ? "pg_localtimestamp"
+                             : word == "current_time"    ? "pg_current_time"
+                                                         : "pg_localtime";
+            ExprPtr now = pgCall(fn, begin, {});
+            if (precision == 0 && (word == "current_timestamp" || word == "localtimestamp")) {
+                std::vector<ExprPtr> args;
+                args.push_back(literal(Value("second"), begin));
+                args.push_back(std::move(now));
+                now = pgCall("date_trunc", begin, std::move(args));
+            }
+            return pgNamed(std::move(now), word);
+        }
+        if (call && t.isKeyword("ARRAY") && (peek(2).isKeyword("SELECT") || peek(2).isKeyword("WITH") ||
+                                            peek(2).isKeyword("VALUES"))) {
+            // ARRAY(SELECT x ...): (SELECT json_group_array(a) FROM (SELECT x AS a ...)), in the order of the rows.
+            at_ += 2;
+            enter();
+            auto inner = std::make_unique<SelectStmt>(selectStatement());
+            leave();
+            expectPunct(")");
+            if (inner->cores.empty() || !inner->cores[0].values.empty() || inner->cores[0].columns.size() != 1 ||
+                inner->cores[0].columns[0].star)
+                failWith("subquery must return only one column");
+            inner->cores[0].columns[0].alias = "?a";
+            auto outer = std::make_unique<SelectStmt>();
+            SelectCore core;
+            ExprPtr column = makeExpr(ExprKind::Column);
+            column->name = "?a";
+            column->begin = begin;
+            column->end = prevEnd();
+            std::vector<ExprPtr> args;
+            args.push_back(std::move(column));
+            core.columns.push_back(this->column(pgCall("json_group_array", begin, std::move(args))));
+            FromItem from;
+            from.kind = FromItem::Kind::Subquery;
+            from.subquery = std::move(inner);
+            from.alias = "?arr";
+            core.from.push_back(std::move(from));
+            outer->cores.push_back(std::move(core));
+            ExprPtr sub = makeExpr(ExprKind::Subquery);
+            sub->select = std::move(outer);
+            sub->begin = begin;
+            sub->end = prevEnd();
+            settle(*sub);
+            return pgNamed(std::move(sub), "array");
+        }
         if (!call && !peek().isPunct(".") && !peek().isPunct("::")) {
             static const char* const kWords[][2] = {
                 {"CURRENT_TIMESTAMP", "pg_now"},   {"LOCALTIMESTAMP", "pg_localtimestamp"}, {"CURRENT_TIME", "pg_current_time"},
@@ -786,6 +849,309 @@
         return peek(k).kind == Tok::String;
     }
 
+    // ------------------------------------------------------ grouping sets ---
+
+    /// What GROUP BY ROLLUP, CUBE or GROUPING SETS read: how many grouping sets, and for the one being read, the
+    /// expressions it groups and those it leaves out (by their text).
+    struct PgGrouping
+    {
+        std::size_t sets = 0;
+        std::vector<std::string> grouped, ungrouped;
+    };
+
+    std::string pgSpanKey(const Expr& e) const
+    {
+        std::string out;
+        if (e.end <= e.begin || e.end > text_.size())
+            return out;
+        for (const char c : text_.substr(e.begin, e.end - e.begin)) {
+            if (std::isspace(static_cast<unsigned char>(c)))
+                continue;
+            out += char(std::tolower(static_cast<unsigned char>(c)));
+        }
+        // (a) is a.
+        while (out.size() >= 2 && out.front() == '(' && out.back() == ')') {
+            int depth = 0;
+            bool whole = true;
+            for (std::size_t i = 0; i < out.size() && whole; ++i) {
+                depth += out[i] == '(' ? 1 : out[i] == ')' ? -1 : 0;
+                whole = depth > 0 || i + 1 == out.size();
+            }
+            if (!whole)
+                break;
+            out = out.substr(1, out.size() - 2);
+        }
+        return out;
+    }
+
+    using PgSets = std::vector<std::vector<std::size_t>>;  ///< grouping sets, as indexes into the expressions
+
+    /// An item of ROLLUP or CUBE: an expression, (a, b) or ().
+    std::vector<std::size_t> pgGroupingItem(std::vector<ExprPtr>& all)
+    {
+        std::vector<std::size_t> out;
+        if (cur().isPunct("(") && peek().isPunct(")")) {
+            at_ += 2;
+            return out;
+        }
+        ExprPtr e = expr();
+        if (e->kind == ExprKind::RowValue) {
+            for (ExprPtr& x : e->list) {
+                out.push_back(all.size());
+                all.push_back(std::move(x));
+            }
+        } else {
+            out.push_back(all.size());
+            all.push_back(std::move(e));
+        }
+        return out;
+    }
+
+    /// An element of GROUP BY or GROUPING SETS: its grouping sets. `special` tells whether it was ROLLUP, CUBE,
+    /// GROUPING SETS or ().
+    PgSets pgGroupingElement(std::vector<ExprPtr>& all, bool& special)
+    {
+        PgSets sets;
+        if ((cur().isKeyword("ROLLUP") || cur().isKeyword("CUBE")) && peek().isPunct("(")) {
+            special = true;
+            const bool cube = cur().isKeyword("CUBE");
+            at_ += 2;
+            std::vector<std::vector<std::size_t>> items;
+            do
+                items.push_back(pgGroupingItem(all));
+            while (acceptPunct(","));
+            expectPunct(")");
+            if (cube) {
+                if (items.size() > 12)
+                    failWith("CUBE is limited to 12 elements");
+                for (std::size_t mask = (std::size_t(1) << items.size()); mask-- > 0;) {
+                    std::vector<std::size_t> set;
+                    for (std::size_t i = 0; i < items.size(); ++i)
+                        if (mask & (std::size_t(1) << (items.size() - 1 - i)))
+                            set.insert(set.end(), items[i].begin(), items[i].end());
+                    sets.push_back(std::move(set));
+                }
+            } else {
+                for (std::size_t n = items.size() + 1; n-- > 0;) {
+                    std::vector<std::size_t> set;
+                    for (std::size_t i = 0; i < n; ++i)
+                        set.insert(set.end(), items[i].begin(), items[i].end());
+                    sets.push_back(std::move(set));
+                }
+            }
+            return sets;
+        }
+        if (cur().isKeyword("GROUPING") && peek().isKeyword("SETS")) {
+            special = true;
+            at_ += 2;
+            expectPunct("(");
+            do {
+                bool inner = false;
+                for (auto& set : pgGroupingElement(all, inner))
+                    sets.push_back(std::move(set));
+            } while (acceptPunct(","));
+            expectPunct(")");
+            return sets;
+        }
+        if (cur().isPunct("(") && peek().isPunct(")")) {
+            at_ += 2;
+            special = true;
+            sets.emplace_back();
+            return sets;
+        }
+        sets.push_back(pgGroupingItem(all));
+        return sets;
+    }
+
+    /// GROUP BY of PostgreSQL. Plain expressions group as ever; with ROLLUP, CUBE or GROUPING SETS the grouping sets
+    /// are the product of the elements, and the read for set `pass` groups by that set.
+    void pgGroupBy(SelectCore& core, int pass, PgGrouping& g)
+    {
+        std::vector<ExprPtr> all;
+        PgSets sets(1);
+        bool special = false;
+        do {
+            PgSets element = pgGroupingElement(all, special);
+            PgSets product;
+            for (const auto& a : sets) {
+                for (const auto& b : element) {
+                    std::vector<std::size_t> set = a;
+                    set.insert(set.end(), b.begin(), b.end());
+                    product.push_back(std::move(set));
+                }
+            }
+            sets = std::move(product);
+            if (sets.size() > 4096)
+                failWith("too many grouping sets");
+        } while (acceptPunct(","));
+        if (!special) {
+            core.groupBy = std::move(all);
+            return;
+        }
+        g.sets = sets.size();
+        if (pass < 0 || std::size_t(pass) >= sets.size())
+            return;
+        std::vector<bool> in(all.size(), false);
+        for (const std::size_t i : sets[std::size_t(pass)])
+            in[i] = true;
+        for (std::size_t i = 0; i < all.size(); ++i)
+            if (in[i])
+                g.grouped.push_back(pgSpanKey(*all[i]));
+        for (std::size_t i = 0; i < all.size(); ++i) {
+            const std::string key = pgSpanKey(*all[i]);
+            if (!in[i] && std::find(g.grouped.begin(), g.grouped.end(), key) == g.grouped.end())
+                g.ungrouped.push_back(key);
+        }
+        std::vector<std::string> taken;
+        for (std::size_t i = 0; i < all.size(); ++i) {
+            const std::string key = pgSpanKey(*all[i]);
+            if (in[i] && std::find(taken.begin(), taken.end(), key) == taken.end()) {
+                taken.push_back(key);
+                core.groupBy.push_back(std::move(all[i]));
+            }
+        }
+    }
+
+    /// The core of one grouping set: an expression it does not group is NULL outside aggregates, and GROUPING(a, b)
+    /// is the bits of the arguments that it does not group.
+    void pgApplyGroupingSet(SelectCore& core, const PgGrouping& g)
+    {
+        std::function<void(ExprPtr&)> walk = [&](ExprPtr& e) {
+            if (!e)
+                return;
+            if (e->kind == ExprKind::Function && equalsNoCase(e->name, "grouping")) {
+                std::int64_t mask = 0;
+                for (const ExprPtr& a : e->list) {
+                    const std::string key = pgSpanKey(*a);
+                    mask = (mask << 1) | (std::find(g.grouped.begin(), g.grouped.end(), key) == g.grouped.end() ? 1 : 0);
+                }
+                const std::uint32_t b = e->begin, en = e->end;
+                e = literal(Value(mask), b);
+                e->end = en;
+                return;
+            }
+            if (!g.ungrouped.empty() && std::find(g.ungrouped.begin(), g.ungrouped.end(), pgSpanKey(*e)) != g.ungrouped.end()) {
+                const std::uint32_t b = e->begin, en = e->end;
+                e = makeExpr(ExprKind::Literal);
+                e->begin = b;
+                e->end = en;
+                return;
+            }
+            if (e->kind == ExprKind::Window || e->kind == ExprKind::Subquery || e->kind == ExprKind::Exists ||
+                e->kind == ExprKind::InSelect || pgAggregateCall(*e))
+                return;
+            walk(e->lhs);
+            walk(e->rhs);
+            walk(e->extra);
+            for (ExprPtr& x : e->list)
+                walk(x);
+        };
+        for (ResultColumn& rc : core.columns) {
+            if (rc.star || !rc.expr)
+                continue;
+            if (rc.alias.empty()) {
+                std::string visible = pgFigureName(*rc.expr);
+                if (visible.empty() && rc.expr->kind == ExprKind::Column)
+                    visible = rc.expr->name;
+                rc.alias = visible;
+            }
+            walk(rc.expr);
+        }
+        walk(core.having);
+    }
+
+    /// A call of an aggregate, as far as the parser can tell.
+    static bool pgAggregateCall(const Expr& e)
+    {
+        if (e.kind != ExprKind::Function)
+            return false;
+        if (e.star || e.distinct || e.filter || !e.orderBy.empty())
+            return true;
+        static const char* const kNames[] = {"count", "sum", "avg", "total", "group_concat", "string_agg",
+                                             "json_group_array", "json_group_object", "stddev_samp", "stddev_pop",
+                                             "var_samp", "var_pop", "pg_percentile_cont", "pg_percentile_disc",
+                                             "pg_mode"};
+        for (const char* n : kNames)
+            if (equalsNoCase(e.name, n))
+                return true;
+        return (equalsNoCase(e.name, "min") || equalsNoCase(e.name, "max")) && e.list.size() == 1;
+    }
+
+    /// SELECT generate_series(1, 3), SELECT unnest(a) FROM t: a function that returns rows, in the select list,
+    /// gives a row for each of its rows. It becomes a function in FROM, after the items there (which its arguments
+    /// may read), and the column reads its value.
+    void pgSetReturningColumns(SelectCore& core)
+    {
+        static const char* const kSets[] = {"generate_series",          "unnest",
+                                            "regexp_matches",           "regexp_split_to_table",
+                                            "json_array_elements",      "jsonb_array_elements",
+                                            "json_array_elements_text", "jsonb_array_elements_text",
+                                            "json_object_keys",         "jsonb_object_keys"};
+        static const char* const kAggregates[] = {"count", "sum", "avg", "min", "max", "json_group_array",
+                                                  "json_group_object", "string_agg", "group_concat", "total"};
+        ResultColumn* found = nullptr;
+        for (ResultColumn& rc : core.columns) {
+            if (rc.star || !rc.expr || rc.expr->kind != ExprKind::Function)
+                continue;
+            bool set = false;
+            for (const char* n : kSets)
+                set = set || equalsNoCase(rc.expr->name, n);
+            if (!set)
+                continue;
+            if (found)
+                throw Error(ErrorCode::Unsupported, "more than one set-returning function in a select list is not supported");
+            found = &rc;
+        }
+        if (!found)
+            return;
+        // An aggregate anywhere in the select list: PostgreSQL expands the rows after it, which a join cannot do.
+        std::function<bool(const Expr*)> hasAggregate = [&](const Expr* x) {
+            if (!x)
+                return false;
+            if (x->kind == ExprKind::Window || x->kind == ExprKind::Subquery || x->kind == ExprKind::Exists)
+                return x->kind == ExprKind::Window;
+            if (x->kind == ExprKind::Function) {
+                if (x->star || x->distinct || !x->orderBy.empty() || x->filter)
+                    return true;
+                for (const char* n : kAggregates) {
+                    // min(a, b) and max(a, b) of several values are scalars.
+                    const bool scalarForm = (equalsNoCase(n, "min") || equalsNoCase(n, "max")) && x->list.size() != 1;
+                    if (equalsNoCase(x->name, n) && !scalarForm)
+                        return true;
+                }
+            }
+            if (hasAggregate(x->lhs.get()) || hasAggregate(x->rhs.get()) || hasAggregate(x->extra.get()))
+                return true;
+            for (const ExprPtr& a : x->list)
+                if (hasAggregate(a.get()))
+                    return true;
+            return false;
+        };
+        bool aggregate = !core.groupBy.empty() || core.having || !core.windows.empty();
+        for (const ResultColumn& rc : core.columns)
+            aggregate = aggregate || hasAggregate(rc.expr.get());
+        if (aggregate)
+            throw Error(ErrorCode::Unsupported, "a set-returning function in the select list of an aggregate query is not supported");
+        Expr& call = *found->expr;
+        const std::string alias = "?srf" + std::to_string(call.begin);
+        if (found->alias.empty())
+            found->alias = pgFigureName(call);
+        FromItem item;
+        item.kind = FromItem::Kind::Function;
+        item.name = toLower(call.name);
+        item.args = std::move(call.list);
+        item.alias = alias;
+        item.aliasNamesColumn = true;
+        item.join = JoinType::Inner;
+        ExprPtr column = makeExpr(ExprKind::Column);
+        column->table = alias;
+        column->name = alias;
+        column->begin = call.begin;
+        column->end = call.end;
+        found->expr = std::move(column);
+        core.from.push_back(std::move(item));
+    }
+
     /// The functions that PostgreSQL names otherwise, or that take their arguments otherwise.
     void pgAdjustCall(Expr& e)
     {
@@ -797,6 +1163,7 @@
             {"jsonb_build_array", "json_array"},    {"jsonb_array_length", "json_array_length"},
             {"json_typeof", "pg_json_typeof"},      {"jsonb_typeof", "pg_json_typeof"},
             {"to_json", "pg_to_json"},              {"to_jsonb", "pg_to_json"},
+            {"row_to_json", "pg_to_json"},
             {"jsonb_set", "pg_jsonb_set"},          {"json_extract_path", "pg_json_path"},
             {"jsonb_extract_path", "pg_json_path"}, {"json_extract_path_text", "pg_json_path_text"},
             {"jsonb_extract_path_text", "pg_json_path_text"}, {"random", "pg_random"},
@@ -3071,3 +3438,5 @@
     std::size_t plSeq_ = 0;
     /// The name PostgreSQL gives a result column, for the nodes whose kind does not tell it (a renamed function).
     std::unordered_map<const Expr*, std::string> pgNames_;
+    int pgGroupingPass_ = -1;                 ///< the grouping set the core being read is for, or -1
+    std::vector<SelectCore> pgPendingCores_;  ///< the cores of the other grouping sets, for selectAfterWith
