@@ -260,6 +260,7 @@
             const std::uint32_t itemBegin = cur().offset;  // with its CONSTRAINT name
             if (acceptKeyword("CONSTRAINT"))
                 cname = name();
+            const auto clause = [&](char kind) { c.clauses.push_back(ColumnDef::Clause{kind, cname, itemBegin, prevEnd()}); };
             if (cur().isKeyword("PRIMARY")) {
                 ++at_;
                 expectKeyword("KEY");
@@ -273,6 +274,7 @@
                 c.pkConflict = onConflict();
                 if (acceptKeyword("AUTOINCREMENT"))
                     c.autoincrement = true;
+                clause('p');
             } else if (cur().isKeyword("NOT") && peek().isKeyword("NULL")) {
                 at_ += 2;
                 c.notNull = true;
@@ -292,6 +294,7 @@
                 if (kMssql && !acceptKeyword("CLUSTERED"))
                     acceptKeyword("NONCLUSTERED");
                 c.uniqueConflict = onConflict();
+                clause('u');
             } else if (acceptKeyword("CHECK")) {
                 expectPunct("(");
                 CheckDef ck;
@@ -299,6 +302,7 @@
                 ck.expr = expr();
                 expectPunct(")");
                 c.checks.push_back(std::move(ck));
+                clause('c');
             } else if (cur().isKeyword("DEFAULT")) {
                 c.defaultBegin = itemBegin;
                 ++at_;
@@ -311,6 +315,7 @@
                 fk.columns.push_back(c.name);
                 foreignKeyClause(fk);
                 c.references.push_back(std::move(fk));
+                clause('f');
             } else if (kPostgresql && cur().isKeyword("GENERATED") &&
                        ((peek().isKeyword("ALWAYS") && peek(2).isKeyword("AS") && peek(3).isKeyword("IDENTITY")) ||
                         (peek().isKeyword("BY") && peek(2).isKeyword("DEFAULT")))) {
@@ -346,6 +351,52 @@
         return c;
     }
 
+    /// A table constraint of CREATE TABLE, or of ALTER TABLE ... ADD (PostgreSQL), with its span.
+    TableConstraint tableConstraint()
+    {
+        const std::uint32_t begin = cur().offset;
+        TableConstraint tc;
+        if (acceptKeyword("CONSTRAINT"))
+            tc.name = name();
+        if (cur().isKeyword("PRIMARY")) {
+            ++at_;
+            expectKeyword("KEY");
+            tc.kind = TableConstraint::Kind::PrimaryKey;
+            if (kMssql && !acceptKeyword("CLUSTERED"))
+                acceptKeyword("NONCLUSTERED");
+            tc.columns = indexedColumns();
+            if (acceptKeyword("AUTOINCREMENT"))
+                tc.autoincrement = true;
+            tc.conflict = onConflict();
+        } else if (acceptKeyword("UNIQUE")) {
+            tc.kind = TableConstraint::Kind::Unique;
+            if (kMssql && !acceptKeyword("CLUSTERED"))
+                acceptKeyword("NONCLUSTERED");
+            tc.columns = indexedColumns();
+            tc.conflict = onConflict();
+        } else if (acceptKeyword("CHECK")) {
+            tc.kind = TableConstraint::Kind::Check;
+            expectPunct("(");
+            tc.check = expr();
+            expectPunct(")");
+            (void)onConflict();
+        } else if (acceptKeyword("FOREIGN")) {
+            expectKeyword("KEY");
+            tc.kind = TableConstraint::Kind::ForeignKey;
+            expectPunct("(");
+            do
+                tc.fk.columns.push_back(name());
+            while (acceptPunct(","));
+            expectPunct(")");
+            foreignKeyClause(tc.fk);
+        } else {
+            fail();
+        }
+        tc.begin = begin;
+        tc.end = prevEnd();
+        return tc;
+    }
+
     CreateTableStmt createTable(bool temp)
     {
         CreateTableStmt s;
@@ -373,44 +424,7 @@
                                                   cur().isKeyword("FOREIGN")))) {
                 s.columns.push_back(columnDef());
             } else {
-                TableConstraint tc;
-                if (acceptKeyword("CONSTRAINT"))
-                    tc.name = name();
-                if (cur().isKeyword("PRIMARY")) {
-                    ++at_;
-                    expectKeyword("KEY");
-                    tc.kind = TableConstraint::Kind::PrimaryKey;
-                    if (kMssql && !acceptKeyword("CLUSTERED"))
-                        acceptKeyword("NONCLUSTERED");
-                    tc.columns = indexedColumns();
-                    if (acceptKeyword("AUTOINCREMENT"))
-                        tc.autoincrement = true;
-                    tc.conflict = onConflict();
-                } else if (acceptKeyword("UNIQUE")) {
-                    tc.kind = TableConstraint::Kind::Unique;
-                    if (kMssql && !acceptKeyword("CLUSTERED"))
-                        acceptKeyword("NONCLUSTERED");
-                    tc.columns = indexedColumns();
-                    tc.conflict = onConflict();
-                } else if (acceptKeyword("CHECK")) {
-                    tc.kind = TableConstraint::Kind::Check;
-                    expectPunct("(");
-                    tc.check = expr();
-                    expectPunct(")");
-                    (void)onConflict();
-                } else if (acceptKeyword("FOREIGN")) {
-                    expectKeyword("KEY");
-                    tc.kind = TableConstraint::Kind::ForeignKey;
-                    expectPunct("(");
-                    do
-                        tc.fk.columns.push_back(name());
-                    while (acceptPunct(","));
-                    expectPunct(")");
-                    foreignKeyClause(tc.fk);
-                } else {
-                    fail();
-                }
-                s.constraints.push_back(std::move(tc));
+                s.constraints.push_back(tableConstraint());
             }
             if (acceptPunct(","))
                 continue;

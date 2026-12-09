@@ -578,7 +578,11 @@ TEST(service_a_recycled_handle_carries_nothing_of_the_previous_session)
         Wire a(served.url());
         a.run("CREATE TEMP TABLE secret(x)");
         a.run("INSERT INTO secret VALUES ('session-1 private data')");
+#ifdef SQL_DIALECT_POSTGRESQL
+        a.run("PRAGMA foreign_keys=OFF");  // PostgreSQL's builds start with them on
+#else
         a.run("PRAGMA foreign_keys=ON");
+#endif
     }
     for (int i = 0; i < 100 && served.socket->stats().sessions != 0; ++i)
         std::this_thread::sleep_for(20ms);
@@ -590,7 +594,11 @@ TEST(service_a_recycled_handle_carries_nothing_of_the_previous_session)
         threw = true;
     }
     CHECK(threw);
+#ifdef SQL_DIALECT_POSTGRESQL
+    CHECK_EQ(b.run("PRAGMA foreign_keys").firstCell, std::string("1"));
+#else
     CHECK_EQ(b.run("PRAGMA foreign_keys").firstCell, std::string("0"));
+#endif
 }
 
 TEST(service_refuses_file_statements_by_default)

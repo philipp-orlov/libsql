@@ -91,6 +91,9 @@ struct TablePlan
     std::vector<FkParent> parents;
     std::vector<FkChild> children;
     bool fkPlanned = false;
+    /// Foreign keys make work for a write here: they are on, and this table has some or others name it. A table
+    /// without any needs no statement transaction and keeps no copy of its rows for them.
+    bool fkWork(bool enabled) const noexcept { return enabled && (!fkPlanned || !parents.empty() || !children.empty()); }
     // scratch
     std::string key, oldKey, payload, entry, probe;
     /// Per column: stored as NULL (the rowid alias, virtual generated columns).

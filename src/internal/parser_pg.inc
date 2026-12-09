@@ -1435,8 +1435,14 @@
                     s.action = AlterTableStmt::Action::RenameTable;
                     s.newName = name();
                 } else {
-                    if (cur().isKeyword("CONSTRAINT"))
-                        throw Error(ErrorCode::Unsupported, "ALTER TABLE ... RENAME CONSTRAINT is not supported");
+                    if (acceptKeyword("CONSTRAINT")) {
+                        s.action = AlterTableStmt::Action::RenameConstraint;
+                        s.column = name();
+                        expectKeyword("TO");
+                        s.newName = name();
+                        out.push_back(pgNode(std::move(s), begin));
+                        continue;
+                    }
                     acceptKeyword("COLUMN");
                     s.action = AlterTableStmt::Action::RenameColumn;
                     s.column = name();
@@ -1445,8 +1451,41 @@
                 }
             } else if (acceptKeyword("ADD")) {
                 if (cur().isKeyword("CONSTRAINT") || cur().isKeyword("PRIMARY") || cur().isKeyword("UNIQUE") ||
-                    cur().isKeyword("CHECK") || cur().isKeyword("FOREIGN") || cur().isKeyword("EXCLUDE"))
-                    throw Error(ErrorCode::Unsupported, "ALTER TABLE ... ADD CONSTRAINT is not supported");
+                    cur().isKeyword("CHECK") || cur().isKeyword("FOREIGN") || cur().isKeyword("EXCLUDE")) {
+                    {
+                        std::size_t k = cur().isKeyword("CONSTRAINT") ? 2 : 0;
+                        if (peek(k).isKeyword("EXCLUDE"))
+                            throw Error(ErrorCode::Unsupported, "EXCLUDE constraints are not supported");
+                        if ((peek(k).isKeyword("UNIQUE") && peek(k + 1).isKeyword("USING")) ||
+                            (peek(k).isKeyword("PRIMARY") && peek(k + 2).isKeyword("USING")))
+                            throw Error(ErrorCode::Unsupported, "ADD CONSTRAINT ... USING INDEX is not supported");
+                    }
+                    s.action = AlterTableStmt::Action::AddConstraint;
+                    s.defBegin = cur().offset;
+                    s.constraint = tableConstraint();
+                    s.defEnd = prevEnd();
+                    // What only changes how PostgreSQL checks it; NOT VALID leaves the rows there unchecked.
+                    for (;;) {
+                        if (cur().isKeyword("NOT") && peek().isKeyword("VALID")) {
+                            at_ += 2;
+                            s.notValid = true;
+                        } else if (cur().isKeyword("NO") && peek().isKeyword("INHERIT")) {
+                            at_ += 2;
+                        } else if (cur().isKeyword("NOT") && peek().isKeyword("DEFERRABLE")) {
+                            at_ += 2;
+                        } else if (acceptKeyword("DEFERRABLE")) {
+                        } else if (acceptKeyword("INITIALLY")) {
+                            acceptKeyword("DEFERRED") || acceptKeyword("IMMEDIATE");
+                        } else {
+                            break;
+                        }
+                    }
+                    if (s.notValid && s.constraint.kind != TableConstraint::Kind::Check &&
+                        s.constraint.kind != TableConstraint::Kind::ForeignKey)
+                        throw Error(ErrorCode::Unsupported, "only CHECK and FOREIGN KEY constraints can be NOT VALID");
+                    out.push_back(pgNode(std::move(s), begin));
+                    continue;
+                }
                 acceptKeyword("COLUMN");
                 s.ifExists = acceptIfNotExists();
                 s.action = AlterTableStmt::Action::AddColumn;
@@ -1454,14 +1493,31 @@
                 s.def = columnDef();
                 s.defEnd = prevEnd();
             } else if (acceptKeyword("DROP")) {
-                if (cur().isKeyword("CONSTRAINT"))
-                    throw Error(ErrorCode::Unsupported, "ALTER TABLE ... DROP CONSTRAINT is not supported");
+                if (acceptKeyword("CONSTRAINT")) {
+                    s.action = AlterTableStmt::Action::DropConstraint;
+                    s.ifExists = acceptIfExists();
+                    s.column = name();
+                    acceptKeyword("CASCADE") || acceptKeyword("RESTRICT");
+                    out.push_back(pgNode(std::move(s), begin));
+                    continue;
+                }
                 acceptKeyword("COLUMN");
                 s.ifExists = acceptIfExists();
                 s.action = AlterTableStmt::Action::DropColumn;
                 s.column = name();
                 acceptKeyword("CASCADE") || acceptKeyword("RESTRICT");
+            } else if (acceptKeyword("VALIDATE")) {
+                expectKeyword("CONSTRAINT");
+                s.action = AlterTableStmt::Action::ValidateConstraint;
+                s.column = name();
             } else if (acceptKeyword("ALTER")) {
+                if (cur().isKeyword("CONSTRAINT")) {
+                    // ALTER CONSTRAINT name [NOT] DEFERRABLE ...: every check here is immediate.
+                    while (cur().kind != Tok::End && !cur().isPunct(";") && !cur().isPunct(","))
+                        ++at_;
+                    emitStep(out, ScriptStep::Kind::Nop);
+                    continue;
+                }
                 if (!pgAlterColumn(s)) {
                     // SET STATISTICS, SET STORAGE, SET (options), RESET (options): how PostgreSQL stores the column.
                     while (cur().kind != Tok::End && !cur().isPunct(";") && !cur().isPunct(","))

@@ -517,6 +517,70 @@ TEST(sequencesGiveNumbers)
     CHECK_EQ(only(db.exec("PRAGMA integrity_check")), "ok");
 }
 
+TEST(constraintsAreAddedAndDropped)
+{
+    tst::Scratch scratch("pg-constraints");
+    Database db = scratch.open();
+    db.exec("CREATE TABLE parent (id INT, code TEXT)");
+    db.exec("INSERT INTO parent VALUES (1, 'a'), (2, 'b')");
+    db.exec("CREATE INDEX parent_code ON parent (code)");
+    db.exec("CREATE TABLE log (id INT)");
+    db.exec("CREATE TRIGGER parent_log AFTER INSERT ON parent BEGIN INSERT INTO log VALUES (new.id); END");
+    // A primary key: the rows move to a table keyed by it; indexes and triggers stay.
+    db.exec("ALTER TABLE parent ADD PRIMARY KEY (id)");
+    CHECK_EQ(only(db.exec("SELECT sql FROM sqlite_master WHERE name = 'parent'")),
+             "CREATE TABLE parent (id INT, code TEXT, PRIMARY KEY (id))");
+    CHECK_THROWS(db.exec("INSERT INTO parent VALUES (1, 'x')"), ErrorCode::ConstraintViolation);
+    db.exec("INSERT INTO parent VALUES (3, 'c')");
+    CHECK_EQ(only(db.exec("SELECT count(*) FROM log")), "1");
+    CHECK_EQ(only(db.exec("SELECT count(*) FROM sqlite_master WHERE name = 'parent_code'")), "1");
+    CHECK_THROWS(db.exec("ALTER TABLE parent ADD PRIMARY KEY (code)"), ErrorCode::InvalidArgument);
+    // UNIQUE: a unique index of the constraint's name.
+    db.exec("ALTER TABLE parent ADD UNIQUE (code)");
+    CHECK_EQ(only(db.exec("SELECT count(*) FROM sqlite_master WHERE name = 'parent_code_key'")), "1");
+    CHECK_THROWS(db.exec("INSERT INTO parent VALUES (4, 'a')"), ErrorCode::ConstraintViolation);
+    // FOREIGN KEY and CHECK: checked against the rows unless NOT VALID; VALIDATE checks them later.
+    db.exec("CREATE TABLE child (id SERIAL PRIMARY KEY, pid INT, qty INT)");
+    db.exec("INSERT INTO child (pid, qty) VALUES (1, 5), (9, -1)");
+    CHECK_THROWS(db.exec("ALTER TABLE child ADD CONSTRAINT child_parent FOREIGN KEY (pid) REFERENCES parent (id)"),
+                 ErrorCode::ConstraintViolation);
+    db.exec("ALTER TABLE child ADD CONSTRAINT child_parent FOREIGN KEY (pid) REFERENCES parent (id) NOT VALID");
+    CHECK_THROWS(db.exec("ALTER TABLE child VALIDATE CONSTRAINT child_parent"), ErrorCode::ConstraintViolation);
+    CHECK_THROWS(db.exec("INSERT INTO child (pid, qty) VALUES (8, 1)"), ErrorCode::ConstraintViolation);
+    CHECK_THROWS(db.exec("ALTER TABLE child ADD CHECK (qty > 0)"), ErrorCode::ConstraintViolation);
+    db.exec("ALTER TABLE child ADD CHECK (qty > 0) NOT VALID");
+    CHECK_THROWS(db.exec("INSERT INTO child (pid, qty) VALUES (1, 0)"), ErrorCode::ConstraintViolation);
+    db.exec("DELETE FROM child WHERE pid = 9");
+    db.exec("ALTER TABLE child VALIDATE CONSTRAINT child_parent, VALIDATE CONSTRAINT child_qty_check");
+    CHECK_THROWS(db.exec("ALTER TABLE child ADD FOREIGN KEY (qty) REFERENCES log (id)"), ErrorCode::InvalidArgument);
+    // The parent's key cannot go while a foreign key needs it.
+    CHECK_THROWS(db.exec("ALTER TABLE parent DROP CONSTRAINT parent_pkey"), ErrorCode::InvalidArgument);
+    db.exec("ALTER TABLE child RENAME CONSTRAINT child_qty_check TO qty_positive");
+    CHECK_EQ(only(db.exec("SELECT sql FROM sqlite_master WHERE name = 'child'")),
+             "CREATE TABLE child (id SERIAL PRIMARY KEY, pid INT, qty INT, CONSTRAINT child_parent FOREIGN KEY (pid) "
+             "REFERENCES parent (id), CONSTRAINT qty_positive CHECK (qty > 0))");
+    db.exec("ALTER TABLE child DROP CONSTRAINT child_parent, DROP CONSTRAINT qty_positive, "
+            "DROP CONSTRAINT IF EXISTS no_such");
+    CHECK_THROWS(db.exec("ALTER TABLE child DROP CONSTRAINT no_such"), ErrorCode::NoSuchIndex);
+    CHECK_EQ(only(db.exec("SELECT sql FROM sqlite_master WHERE name = 'child'")),
+             "CREATE TABLE child (id SERIAL PRIMARY KEY, pid INT, qty INT)");
+    db.exec("INSERT INTO child (pid, qty) VALUES (7, -7)");
+    db.exec("ALTER TABLE parent DROP CONSTRAINT parent_pkey, DROP CONSTRAINT parent_code_key");
+    db.exec("INSERT INTO parent VALUES (1, 'a')");
+    CHECK_EQ(only(db.exec("SELECT count(*) FROM parent")), "4");
+    // Column constraints have their names too.
+    db.exec("CREATE TABLE item (sku TEXT CONSTRAINT sku_ok CHECK (length(sku) > 1), price INT CHECK (price >= 0))");
+    db.exec("ALTER TABLE item DROP CONSTRAINT item_price_check");
+    db.exec("INSERT INTO item VALUES ('ab', -1)");
+    db.exec("ALTER TABLE item DROP CONSTRAINT sku_ok");
+    db.exec("INSERT INTO item VALUES ('a', 1)");
+    CHECK_EQ(only(db.exec("PRAGMA integrity_check")), "ok");
+    db = Database();
+    db = scratch.open();
+    CHECK_EQ(only(db.exec("SELECT count(*) FROM item")), "2");
+    CHECK_EQ(only(db.exec("SELECT count(*) FROM child")), "2");
+}
+
 int main()
 {
     return tst::runAll("postgres");

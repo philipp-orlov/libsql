@@ -826,7 +826,6 @@ struct AlterPlan final : ExecPlan
         const bool identity = col == t.rowidAlias && t.autoincrement;
         const int rowidAlias = t.rowidAlias;
         const std::vector<int> primaryKey = t.primaryKey;
-        const bool hasRowid = t.hasRowid();
         const std::string qualified = quoteIdentifier(s.stores[std::size_t(store)].name) + "." + quoteIdentifier(tableName);
         const std::string where = "column \"" + cn + "\" of relation \"" + tableName + "\"";
 
@@ -839,17 +838,7 @@ struct AlterPlan final : ExecPlan
             error("malformed table definition");
         std::string sql = t.sql;
 
-        const auto install = [&](const std::string& text) {
-            const StatementNode n = parseOne(text);
-            Table nt = buildTable(std::get<CreateTableStmt>(n.body), text);
-            nt.name = tableName;
-            if (nt.rowidAlias != rowidAlias || nt.primaryKey != primaryKey || nt.hasRowid() != hasRowid)
-                throw Error(ErrorCode::Unsupported, "ALTER COLUMN would change how the rows of the table are keyed");
-            cat.replaceTable(tableName, std::move(nt));
-            // As CREATE TABLE does: what does not resolve (a DEFAULT, a CHECK) would leave the table unusable.
-            Scratch sc(s, c);
-            sc.writer->plan(*cat.findTable(tableName), std::size_t(store));
-        };
+        const auto install = [&](const std::string& text) { installTable(c, s, cat, store, tableName, text); };
 
         switch (st.change) {
             case Change::Type: {
@@ -964,6 +953,495 @@ struct AlterPlan final : ExecPlan
                 install(sql);
                 return 0;
             }
+        }
+        return 0;
+    }
+
+    /// A name as SQL text: bare when it can be, else quoted.
+    static std::string sqlName(const std::string& name)
+    {
+        bool bare = !name.empty() && !std::isdigit(static_cast<unsigned char>(name[0]));
+        for (const char ch : name)
+            bare = bare && (std::isalnum(static_cast<unsigned char>(ch)) || ch == '_');
+        if (bare) {
+            // A reserved word must be quoted: the name must read as a name where one goes.
+            try {
+                (void)parseOne("SELECT 1 FROM " + name + " WHERE 0");
+            } catch (const Error&) {
+                bare = false;
+            }
+        }
+        return bare ? name : quoteIdentifier(name);
+    }
+
+    /// The table as the SQL of a statement names it: with its database when that is not main.
+    static std::string tableRef(Session& s, int store, const std::string& name)
+    {
+        return store == 0 ? sqlName(name) : quoteIdentifier(s.stores[std::size_t(store)].name) + "." + sqlName(name);
+    }
+
+    /// Installs `text` as the definition of `tableName`, keyed as before.
+    static void installTable(Ctx& c, Session& s, Catalog& cat, int store, const std::string& tableName,
+                             const std::string& text)
+    {
+        const Table& old = *cat.findTable(tableName);
+        const int rowidAlias = old.rowidAlias;
+        const std::vector<int> primaryKey = old.primaryKey;
+        const bool hasRowid = old.hasRowid();
+        const StatementNode n = parseOne(text);
+        Table nt = buildTable(std::get<CreateTableStmt>(n.body), text);
+        nt.name = tableName;
+        if (nt.rowidAlias != rowidAlias || nt.primaryKey != primaryKey || nt.hasRowid() != hasRowid)
+            throw Error(ErrorCode::Unsupported, "ALTER TABLE would change how the rows of the table are keyed");
+        cat.replaceTable(tableName, std::move(nt));
+        // As CREATE TABLE does: what does not resolve (a DEFAULT, a CHECK) would leave the table unusable.
+        Scratch sc(s, c);
+        sc.writer->plan(*cat.findTable(tableName), std::size_t(store));
+    }
+
+    /// A constraint of a table's definition, by the name PostgreSQL gives it.
+    struct NamedConstraint
+    {
+        char kind = 0;  ///< 'p', 'u', 'c', 'f'
+        std::string name;
+        bool named = false;  ///< written with CONSTRAINT name
+        bool tableLevel = false;
+        std::uint32_t begin = 0, end = 0;
+        std::vector<std::string> columns;
+    };
+
+    /// The text inside the first parentheses of `text`: a CHECK's expression, a UNIQUE's columns.
+    static std::string inParens(const std::string& text)
+    {
+        int depth = 0;
+        std::size_t from = 0;
+        for (const Token& tk : tokenize(text)) {
+            if (tk.isPunct("(")) {
+                if (depth++ == 0)
+                    from = tk.offset + 1;
+            } else if (tk.isPunct(")") && --depth == 0) {
+                return text.substr(from, tk.offset - from);
+            }
+        }
+        error("malformed constraint");
+    }
+
+    /// The constraints of `sql`, named as PostgreSQL names those without a name: t_pkey, t_a_key, t_a_check,
+    /// t_a_fkey, with a number after a name taken.
+    static std::vector<NamedConstraint> constraintsOf(const std::string& sql, const std::string& table)
+    {
+        const StatementNode node = parseOne(sql);
+        const auto& ct = std::get<CreateTableStmt>(node.body);
+        std::vector<NamedConstraint> out;
+        for (const ColumnDef& col : ct.columns) {
+            for (const ColumnDef::Clause& cl : col.clauses)
+                out.push_back(NamedConstraint{cl.kind, cl.name, !cl.name.empty(), false, cl.begin, cl.end, {col.name}});
+        }
+        for (const TableConstraint& tc : ct.constraints) {
+            NamedConstraint nc;
+            nc.name = tc.name;
+            nc.named = !tc.name.empty();
+            nc.tableLevel = true;
+            nc.begin = tc.begin;
+            nc.end = tc.end;
+            switch (tc.kind) {
+                case TableConstraint::Kind::PrimaryKey: nc.kind = 'p'; break;
+                case TableConstraint::Kind::Unique: nc.kind = 'u'; break;
+                case TableConstraint::Kind::Check: nc.kind = 'c'; break;
+                case TableConstraint::Kind::ForeignKey: nc.kind = 'f'; break;
+            }
+            if (nc.kind == 'f') {
+                nc.columns = tc.fk.columns;
+            } else if (nc.kind == 'c') {
+                // The first column the expression names.
+                for (const Token& tk : tokenize(sql.substr(tc.begin, tc.end - tc.begin))) {
+                    if (tk.kind != Tok::Identifier)
+                        continue;
+                    for (const ColumnDef& col : ct.columns) {
+                        if (equalsNoCase(col.name, tk.text) && nc.columns.empty())
+                            nc.columns.push_back(col.name);
+                    }
+                }
+            } else {
+                for (const IndexedColumn& ic : tc.columns) {
+                    if (ic.expr && ic.expr->kind == ExprKind::Column)
+                        nc.columns.push_back(ic.expr->name);
+                }
+            }
+            out.push_back(std::move(nc));
+        }
+        std::vector<std::string> taken;
+        for (const NamedConstraint& nc : out) {
+            if (nc.named)
+                taken.push_back(toLower(nc.name));
+        }
+        for (NamedConstraint& nc : out) {
+            if (nc.named)
+                continue;
+            std::string base = table;
+            if (nc.kind == 'p') {
+                base += "_pkey";
+            } else {
+                for (const std::string& col : nc.columns)
+                    base += "_" + col;
+                base += nc.kind == 'u' ? "_key" : nc.kind == 'c' ? "_check" : "_fkey";
+            }
+            std::string name = base;
+            for (int k = 1; std::find(taken.begin(), taken.end(), toLower(name)) != taken.end(); ++k)
+                name = base + std::to_string(k);
+            taken.push_back(toLower(name));
+            nc.name = std::move(name);
+        }
+        return out;
+    }
+
+    /// Removes a constraint's text from a definition: a column's clause, or a table constraint with its comma.
+    static std::string withoutConstraint(std::string sql, const NamedConstraint& nc)
+    {
+        std::size_t b = nc.begin, e = nc.end;
+        if (nc.tableLevel) {
+            std::size_t k = b;
+            while (k > 0 && std::isspace(static_cast<unsigned char>(sql[k - 1])))
+                --k;
+            if (k > 0 && sql[k - 1] == ',') {
+                b = k - 1;
+            } else {
+                // The first item after the columns cannot be first: the comma after it goes.
+                std::size_t j = e;
+                while (j < sql.size() && std::isspace(static_cast<unsigned char>(sql[j])))
+                    ++j;
+                if (j < sql.size() && sql[j] == ',')
+                    e = j + 1;
+            }
+            sql.erase(b, e - b);
+        } else {
+            erase(sql, b, e);
+        }
+        return sql;
+    }
+
+    /// The table and the key columns a FOREIGN KEY constraint of `sql` references. An error when that key is not
+    /// unique, as PostgreSQL's; false when the constraint is not there.
+    static bool parentKey(Catalog& cat, const std::string& sql, const NamedConstraint& nc, const Table*& parent,
+                          std::vector<std::string>& keys)
+    {
+        // The REFERENCES clause, as the parser reads it.
+        const StatementNode node = parseOne(sql);
+        const ForeignKeyDef* fk = nullptr;
+        for (const ColumnDef& col : std::get<CreateTableStmt>(node.body).columns) {
+            for (const ForeignKeyDef& r : col.references) {
+                for (const ColumnDef::Clause& cl : col.clauses)
+                    if (cl.kind == 'f' && cl.begin == nc.begin)
+                        fk = &r;
+            }
+        }
+        for (const TableConstraint& tc : std::get<CreateTableStmt>(node.body).constraints) {
+            if (tc.kind == TableConstraint::Kind::ForeignKey && tc.begin == nc.begin)
+                fk = &tc.fk;
+        }
+        if (!fk)
+            return false;
+        parent = cat.findTable(fk->table);
+        if (!parent)
+            throw Error(ErrorCode::NoSuchTable, "relation \"" + fk->table + "\" does not exist");
+        keys = fk->parentColumns;
+        if (keys.empty()) {
+            for (const int k : parent->primaryKey)
+                keys.push_back(parent->columns[std::size_t(k)].name);
+        }
+        if (keys.size() != nc.columns.size())
+            error("there is no unique constraint matching given keys for referenced table \"" + parent->name + "\"");
+        // The parent's key must be unique: its primary key, or a unique index on just those columns.
+        const auto sameColumns = [&](const std::vector<int>& cols) {
+            if (cols.size() != keys.size())
+                return false;
+            for (const std::string& k : keys) {
+                const int at = parent->find(k);
+                if (std::find(cols.begin(), cols.end(), at) == cols.end())
+                    return false;
+            }
+            return true;
+        };
+        bool unique = sameColumns(parent->primaryKey);
+        for (const Index* ix : parent->indexes) {
+            if (unique || !ix->unique || !ix->whereSql.empty())
+                continue;
+            std::vector<int> cols;
+            for (const IndexPart& part : ix->parts)
+                cols.push_back(part.column);
+            unique = sameColumns(cols);
+        }
+        if (!unique)
+            error("there is no unique constraint matching given keys for referenced table \"" + parent->name + "\"");
+        return true;
+    }
+
+    /// The rows of a table that a CHECK or FOREIGN KEY constraint does not admit: an error at the first.
+    static void validate(Ctx& c, Session& s, Catalog& cat, const std::string& qualified, const std::string& tableName,
+                         const std::string& sql, const NamedConstraint& nc)
+    {
+        const std::string text = sql.substr(nc.begin, nc.end - nc.begin);
+        if (nc.kind == 'c') {
+            if (anyRow(s, c, "SELECT 1 FROM " + qualified + " WHERE NOT (" + inParens(text) + ") LIMIT 1"))
+                throw Error(ErrorCode::ConstraintViolation, Constraint::Check,
+                            "check constraint \"" + nc.name + "\" of relation \"" + tableName +
+                                "\" is violated by some row");
+            return;
+        }
+        if (nc.kind != 'f')
+            return;
+        const Table* parent = nullptr;
+        std::vector<std::string> keys;
+        if (!parentKey(cat, sql, nc, parent, keys))
+            return;
+        std::string q = "SELECT 1 FROM " + qualified + " AS c WHERE ";
+        for (const std::string& col : nc.columns)
+            q += "c." + quoteIdentifier(col) + " IS NOT NULL AND ";
+        q += "NOT EXISTS (SELECT 1 FROM " + quoteIdentifier(parent->name) + " AS p WHERE ";
+        for (std::size_t i = 0; i < keys.size(); ++i)
+            q += (i ? " AND p." : "p.") + quoteIdentifier(keys[i]) + " = c." + quoteIdentifier(nc.columns[i]);
+        q += ") LIMIT 1";
+        if (anyRow(s, c, q))
+            throw Error(ErrorCode::ConstraintViolation, Constraint::ForeignKey,
+                        "insert or update on table \"" + tableName + "\" violates foreign key constraint \"" + nc.name +
+                            "\"");
+    }
+
+    /// A new definition that keys the rows another way (a primary key added or dropped): a new table takes the
+    /// rows, then the name, the indexes, the triggers and the sequences of the old one.
+    static void rebuild(Ctx& c, Session& s, Catalog& cat, int store, const std::string& tableName,
+                        const std::string& newSql)
+    {
+        const Table& t = *cat.findTable(tableName);
+        const std::string db = quoteIdentifier(s.stores[std::size_t(store)].name) + ".";
+        std::vector<std::string> indexes, triggers, columns;
+        for (const Index* ix : t.indexes) {
+            if (!ix->sql.empty())
+                indexes.push_back(ix->sql);
+        }
+        for (const Trigger* tr : cat.schema().triggersOn(tableName))
+            triggers.push_back(tr->sql);
+        for (const Column& col : t.columns) {
+            if (!col.generated)
+                columns.push_back(quoteIdentifier(col.name));
+        }
+        std::vector<std::pair<Sequence, std::pair<std::int64_t, bool>>> owned;
+        for (const auto& q : cat.schema().sequences) {
+            if (equalsNoCase(q->ownerTable, tableName))
+                owned.emplace_back(*q, cat.sequenceValue(*q));
+        }
+        const std::int64_t mark = t.autoincrement ? cat.sequence(t) : 0;
+        std::string tmp = "pg_rebuild_" + tableName;
+        while (!objectKind(cat, tmp).empty())
+            tmp += "_";
+        runSql(s, c, renameTableIn(newSql, tableName, tmp));
+        std::string list;
+        for (const std::string& col : columns)
+            list += (list.empty() ? "" : ", ") + col;
+        Ctx quiet = c;
+        quiet.noTriggers = true;
+        runSql(s, quiet, "INSERT INTO " + db + quoteIdentifier(tmp) + " (" + list + ") SELECT " + list + " FROM " + db +
+                             quoteIdentifier(tableName));
+        // The old table goes without the foreign key actions of DROP TABLE: its rows live on under the new one.
+        cat.dropTable(tableName);
+        runSql(s, c, "ALTER TABLE " + db + quoteIdentifier(tmp) + " RENAME TO " + sqlName(tableName));
+        installTable(c, s, cat, store, tableName, newSql);  // the text as written, not as the rename spells it
+        for (const std::string& sql : indexes)
+            runSql(s, c, sql);
+        for (const std::string& sql : triggers)
+            runSql(s, c, sql);
+        const Table& nt = *cat.findTable(tableName);
+        if (nt.autoincrement && mark > cat.sequence(nt))
+            cat.setSequence(nt, mark);
+        for (auto& [q, value] : owned) {
+            const std::string name = q.name;
+            cat.addSequence(std::move(q));
+            cat.setSequenceValue(*cat.findSequence(name), value.first, value.second);
+        }
+        checkViews(s);
+    }
+
+    /// ALTER TABLE t ADD / DROP / VALIDATE / RENAME CONSTRAINT (PostgreSQL).
+    std::int64_t constraintAction(Ctx& c, Session& s, Catalog& cat, int store, const Table& t,
+                                  const AlterTableStmt& st)
+    {
+        using A = AlterTableStmt::Action;
+        const std::string tableName = t.name;
+        const std::string sql = t.sql;
+        const std::string qualified = quoteIdentifier(s.stores[std::size_t(store)].name) + "." + quoteIdentifier(tableName);
+        const std::vector<NamedConstraint> have = constraintsOf(sql, tableName);
+        const auto find = [&](const std::string& name) -> const NamedConstraint* {
+            for (const NamedConstraint& nc : have)
+                if (equalsNoCase(nc.name, name))
+                    return &nc;
+            return nullptr;
+        };
+        // A UNIQUE constraint added by ALTER TABLE is a unique index of its name.
+        const auto uniqueIndex = [&](const std::string& name) -> const Index* {
+            const Index* ix = cat.findIndex(name);
+            return ix && ix->unique && !ix->sql.empty() && equalsNoCase(ix->table, tableName) ? ix : nullptr;
+        };
+        const auto missing = [&](const std::string& name) {
+            throw Error(ErrorCode::NoSuchIndex,
+                        "constraint \"" + name + "\" of relation \"" + tableName + "\" does not exist");
+        };
+        // Tables whose foreign keys need the key `cols` of this table.
+        const auto dependents = [&](const NamedConstraint& nc) {
+            for (const auto& other : cat.schema().tables) {
+                for (const ForeignKey& fk : other->foreignKeys) {
+                    if (!equalsNoCase(fk.parentTable, tableName))
+                        continue;
+                    bool same = fk.parentColumns.empty() ? nc.kind == 'p' : fk.parentColumns.size() == nc.columns.size();
+                    for (std::size_t i = 0; same && i < fk.parentColumns.size(); ++i) {
+                        bool found = false;
+                        for (const std::string& col : nc.columns)
+                            found = found || equalsNoCase(col, fk.parentColumns[i]);
+                        same = found;
+                    }
+                    if (same)
+                        error("cannot drop constraint " + nc.name + " on table " + tableName +
+                              " because other objects depend on it");
+                }
+            }
+        };
+
+        switch (st.action) {
+            case A::AddConstraint: {
+                const TableConstraint& tc = st.constraint;
+                std::string text = p->text.substr(st.defBegin, st.defEnd - st.defBegin);
+                if (!tc.name.empty() && (find(tc.name) || cat.findIndex(tc.name)))
+                    error("constraint \"" + tc.name + "\" for relation \"" + tableName + "\" already exists");
+                if (tc.kind == TableConstraint::Kind::Unique) {
+                    // A unique index, named as PostgreSQL names the constraint.
+                    std::string name = tc.name;
+                    if (name.empty()) {
+                        std::string base = tableName;
+                        for (const IndexedColumn& ic : tc.columns)
+                            if (ic.expr && ic.expr->kind == ExprKind::Column)
+                                base += "_" + ic.expr->name;
+                        base += "_key";
+                        name = base;
+                        for (int k = 1; find(name) || !objectKind(cat, name).empty(); ++k)
+                            name = base + std::to_string(k);
+                    } else if (!objectKind(cat, name).empty()) {
+                        throw Error(ErrorCode::TableExists, "relation \"" + name + "\" already exists");
+                    }
+                    runSql(s, c, "CREATE UNIQUE INDEX " + sqlName(name) + " ON " + tableRef(s, store, tableName) +
+                                     " (" + inParens(text) + ")");
+                    return 0;
+                }
+                const std::size_t at = closingParen(sql);
+                std::string grown = sql;
+                grown.insert(at, ", " + text);
+                const std::uint32_t begin = std::uint32_t(at + 2), end = std::uint32_t(at + 2 + text.size());
+                if (tc.kind == TableConstraint::Kind::PrimaryKey) {
+                    if (!t.primaryKey.empty())
+                        error("multiple primary keys for table \"" + tableName + "\" are not allowed");
+                    for (const IndexedColumn& ic : tc.columns) {
+                        if (!ic.expr || ic.expr->kind != ExprKind::Column || t.find(ic.expr->name) < 0)
+                            throw Error(ErrorCode::NoSuchColumn, "column \"" + (ic.expr ? ic.expr->name : std::string()) +
+                                                                     "\" of relation \"" + tableName + "\" does not exist");
+                        if (anyRow(s, c, "SELECT 1 FROM " + qualified + " WHERE " + quoteIdentifier(ic.expr->name) +
+                                             " IS NULL LIMIT 1"))
+                            throw Error(ErrorCode::ConstraintViolation, Constraint::NotNull,
+                                        "column \"" + ic.expr->name + "\" of relation \"" + tableName +
+                                            "\" contains null values");
+                    }
+                    rebuild(c, s, cat, store, tableName, grown);
+                    return 0;
+                }
+                NamedConstraint added;
+                for (const NamedConstraint& nc : constraintsOf(grown, tableName))
+                    if (nc.begin == begin && nc.end == end)
+                        added = nc;
+                if (added.kind == 'f') {
+                    const Table* parent = nullptr;
+                    std::vector<std::string> keys;
+                    parentKey(cat, grown, added, parent, keys);
+                }
+                installTable(c, s, cat, store, tableName, grown);
+                if (!st.notValid)
+                    validate(c, s, cat, qualified, tableName, grown, added);
+                return 0;
+            }
+            case A::ValidateConstraint: {
+                const NamedConstraint* nc = find(st.column);
+                if (!nc) {
+                    if (uniqueIndex(st.column))
+                        return 0;
+                    missing(st.column);
+                }
+                if (nc->kind != 'c' && nc->kind != 'f')
+                    error("constraint \"" + nc->name + "\" of relation \"" + tableName +
+                          "\" is not a foreign key or check constraint");
+                validate(c, s, cat, qualified, tableName, sql, *nc);
+                return 0;
+            }
+            case A::DropConstraint: {
+                const NamedConstraint* nc = find(st.column);
+                if (!nc) {
+                    if (const Index* ix = uniqueIndex(st.column)) {
+                        std::vector<int> cols;
+                        NamedConstraint as;
+                        as.kind = 'u';
+                        as.name = ix->name;
+                        for (const IndexPart& part : ix->parts)
+                            if (part.column >= 0)
+                                as.columns.push_back(t.columns[std::size_t(part.column)].name);
+                        dependents(as);
+                        runSql(s, c, "DROP INDEX " + quoteIdentifier(s.stores[std::size_t(store)].name) + "." +
+                                         quoteIdentifier(ix->name));
+                        return 0;
+                    }
+                    if (st.ifExists)
+                        return 0;
+                    missing(st.column);
+                }
+                const std::string shrunk = withoutConstraint(sql, *nc);
+                if (nc->kind == 'p' || nc->kind == 'u') {
+                    dependents(*nc);
+                    rebuild(c, s, cat, store, tableName, shrunk);
+                } else {
+                    installTable(c, s, cat, store, tableName, shrunk);
+                }
+                return 0;
+            }
+            case A::RenameConstraint: {
+                if (find(st.newName) || !objectKind(cat, st.newName).empty())
+                    error("constraint \"" + st.newName + "\" for relation \"" + tableName + "\" already exists");
+                const NamedConstraint* nc = find(st.column);
+                if (!nc) {
+                    const Index* ix = uniqueIndex(st.column);
+                    if (!ix)
+                        missing(st.column);
+                    // The index takes the new name: CREATE ... INDEX <name> ...
+                    const StatementNode node = parseOne(ix->sql);
+                    const std::uint32_t nb = std::get<CreateIndexStmt>(node.body).nameBegin;
+                    std::size_t ne = nb;
+                    for (const Token& tk : tokenize(ix->sql)) {
+                        if (tk.offset == nb)
+                            ne = nb + tk.length;
+                    }
+                    Index n = *ix;
+                    n.name = st.newName;
+                    n.sql = ix->sql.substr(0, nb) + sqlName(st.newName) + ix->sql.substr(ne);
+                    const std::string old = ix->name;
+                    cat.replaceIndex(old, std::move(n));
+                    return 0;
+                }
+                std::string renamed = sql;
+                if (nc->named) {
+                    // CONSTRAINT <name>: the name is the second word.
+                    const std::vector<Token> tk = tokenize(sql.substr(nc->begin, nc->end - nc->begin));
+                    const std::size_t nb = nc->begin + tk[1].offset;
+                    renamed.replace(nb, tk[1].length, sqlName(st.newName));
+                } else {
+                    renamed.insert(nc->begin, "CONSTRAINT " + sqlName(st.newName) + " ");
+                }
+                installTable(c, s, cat, store, tableName, renamed);
+                return 0;
+            }
+            default: break;
         }
         return 0;
     }
@@ -1248,6 +1726,11 @@ struct AlterPlan final : ExecPlan
             }
             case AlterTableStmt::Action::AlterColumn:
                 return alterColumn(c, s, cat, store, t, st);
+            case AlterTableStmt::Action::AddConstraint:
+            case AlterTableStmt::Action::DropConstraint:
+            case AlterTableStmt::Action::ValidateConstraint:
+            case AlterTableStmt::Action::RenameConstraint:
+                return constraintAction(c, s, cat, store, t, st);
             case AlterTableStmt::Action::DropColumn: {
                 const int col = t.find(st.column);
                 if (col < 0 || col >= int(t.columns.size())) {

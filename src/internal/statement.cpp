@@ -240,7 +240,7 @@ struct InsertPlan final : ExecPlan
     {
         const std::size_t rows = defaultValues ? 1 : (source ? 2 : values.size());
         return rows <= 1 && upserts.empty() && tp->triggers.empty() && !tp->view &&
-               mode != Conflict::Replace && !c.session->conn->foreignKeys &&
+               mode != Conflict::Replace && !(tp && tp->fkWork(c.session->conn->foreignKeys)) &&
                (!tp->table || [&] {
                    for (const IndexWriter& iw : tp->indexes) {
                        if (iw.index->unique && iw.index->onConflict == Conflict::Replace)
@@ -556,7 +556,7 @@ ScanPlan planScan(Program& p, Planner& pl, const Table& t, const std::string& al
 bool safeSingleWrite(const TablePlan& tp, Conflict mode, std::size_t rows, Ctx& c)
 {
     if (rows > 1 || !tp.triggers.empty() || tp.view || mode == Conflict::Replace ||
-        c.session->conn->foreignKeys || tp.table->pkConflict == Conflict::Replace)
+        tp.fkWork(c.session->conn->foreignKeys) || tp.table->pkConflict == Conflict::Replace)
         return false;
     for (const IndexWriter& iw : tp.indexes) {
         if (iw.index->unique && iw.index->onConflict == Conflict::Replace)
@@ -769,7 +769,7 @@ struct DeletePlan final : ExecPlan
             c.session->ensureAtomic();
         // Only a trigger or a foreign-key action can change a row this
         // statement has yet to reach; they also read whole rows.
-        const bool reload = !tp->triggers.empty() || c.session->conn->foreignKeys;
+        const bool reload = !tp->triggers.empty() || tp->fkWork(c.session->conn->foreignKeys);
         const std::size_t w = tp->table->width();
         for (std::size_t r = 0; r < rows.size(); ++r) {
             const Value* v = rows.row(r);

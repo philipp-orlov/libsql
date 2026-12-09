@@ -1408,7 +1408,7 @@ bool Writer::remove(TablePlan& tp, Ctx& c, const std::string& key, bool fireTrig
     // INSERT/UPDATE OR REPLACE is about to write, so keep it aside.
     const bool triggers = fireTriggers && !tp.triggers.empty();
     // A cascade through a self-referencing key reuses these slots too.
-    const bool keep = triggers || fkEnabled(c);
+    const bool keep = triggers || tp.fkWork(fkEnabled(c));
     std::vector<Value> saved;
     if (keep)
         saved.assign(c.slots + tp.newBase, c.slots + tp.newBase + t.width());

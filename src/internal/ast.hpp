@@ -451,6 +451,15 @@ struct ColumnDef
     std::uint32_t defaultBegin = 0, defaultEnd = 0;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> nullSpans;
     std::uint32_t end = 0;
+    /// The PRIMARY KEY, UNIQUE, CHECK and REFERENCES clauses, with their CONSTRAINT names: for ALTER TABLE ... DROP
+    /// CONSTRAINT. `kind` is 'p', 'u', 'c' or 'f'.
+    struct Clause
+    {
+        char kind = 0;
+        std::string name;
+        std::uint32_t begin = 0, end = 0;
+    };
+    std::vector<Clause> clauses;
 };
 
 struct TableConstraint
@@ -469,6 +478,7 @@ struct TableConstraint
     bool autoincrement = false;
     ExprPtr check;
     ForeignKeyDef fk;
+    std::uint32_t begin = 0, end = 0;  ///< span in the statement text, with the CONSTRAINT name
 };
 
 struct CreateTableStmt
@@ -564,6 +574,10 @@ struct AlterTableStmt
         AddColumn,
         DropColumn,
         AlterColumn,  ///< PostgreSQL: ALTER [COLUMN] c TYPE | SET/DROP DEFAULT | SET/DROP NOT NULL
+        AddConstraint,       ///< PostgreSQL: ADD table_constraint [NOT VALID]; `constraint`, its text in defBegin..defEnd
+        DropConstraint,      ///< PostgreSQL: DROP CONSTRAINT [IF EXISTS] `column`
+        ValidateConstraint,  ///< PostgreSQL: VALIDATE CONSTRAINT `column`
+        RenameConstraint,    ///< PostgreSQL: RENAME CONSTRAINT `column` TO `newName`
     };
     enum class ColumnChange : std::uint8_t
     {
@@ -581,6 +595,8 @@ struct AlterTableStmt
     std::string schema, table;
     std::string column, newName;
     ColumnDef def;
+    TableConstraint constraint;
+    bool notValid = false;  ///< ADD CONSTRAINT ... NOT VALID: the rows there are not checked
     std::uint32_t defBegin = 0, defEnd = 0;  ///< span of the column definition
     /// PostgreSQL: ADD COLUMN IF NOT EXISTS and DROP COLUMN IF EXISTS do nothing when the column is there, or is not.
     bool ifExists = false;

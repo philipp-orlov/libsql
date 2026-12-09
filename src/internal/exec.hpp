@@ -759,7 +759,8 @@ struct ConnectionState
     ConnectionState() = default;
     ~ConnectionState();  // func_user.cpp: takes this connection's function names out of the process's list
 
-    bool foreignKeys = false;
+    /// PostgreSQL checks foreign keys always; SQLite and SQL Server builds start with them off (PRAGMA foreign_keys).
+    bool foreignKeys = kPostgresql;
     bool recursiveTriggers = false;
     bool caseSensitiveLike = kLikeHonorsCase;
     bool deferForeignKeys = false;
