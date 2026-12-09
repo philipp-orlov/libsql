@@ -71,6 +71,8 @@ struct Ctx
     /// Table reads may leave text and blobs in the store's pages (see
     /// Value::borrowed): nothing writes while this statement runs.
     bool borrow = false;
+    /// Writes of ALTER TABLE ... ALTER COLUMN TYPE: the rows change form, not content, and fire no trigger.
+    bool noTriggers = false;
 };
 
 /// Rows of a fixed width, stored flat. Clearing keeps both the vector and
@@ -565,6 +567,7 @@ struct CorePlan
     std::vector<WinInfo> windows;
     std::vector<WindowSpec*> windowSpecs;  ///< distinct specs, by specIndex
     bool distinct = false;
+    bool distinctOn = false;  ///< SELECT DISTINCT ON: SelectPlan::distinctOn holds the key
     /// DISTINCT compares every output byte for byte, as index keys do, so a
     /// source skipping from one distinct index prefix to the next (its
     /// skipComponents) needs no set of rows seen.
@@ -647,6 +650,9 @@ struct SelectPlan
         Collation collation = Collation::Binary;
     };
     std::vector<SortKey> order;
+    /// SELECT DISTINCT ON: the leading terms of `order` that form the key. Rows come out sorted (or walked in order),
+    /// and only the first row of each run of equal keys passes.
+    std::vector<SortKey> distinctOn;
     std::size_t rowWidth = 0;  ///< visible + hidden sort keys
     Expr* limit = nullptr;
     Expr* offset = nullptr;
@@ -755,7 +761,7 @@ struct ConnectionState
 
     bool foreignKeys = false;
     bool recursiveTriggers = false;
-    bool caseSensitiveLike = false;
+    bool caseSensitiveLike = kLikeHonorsCase;
     bool deferForeignKeys = false;
     bool ignoreCheckConstraints = false;
     bool queryOnly = false;
@@ -804,6 +810,7 @@ struct ConnectionState
         int severity = 0;
         int state = 0;
         std::string message;
+        std::string sqlstate;  ///< PostgreSQL's five-character code (SQLSTATE); empty: derived from the error
     };
     struct Tsql
     {
@@ -825,6 +832,8 @@ struct ConnectionState
         int tryDepth = 0;  ///< the TRY blocks that run now
         /// PRINT, and RAISERROR below severity 11.
         std::function<void(std::string_view)> onMessage;
+        /// PostgreSQL: SET name = value, which SHOW and current_setting() read.
+        std::map<std::string, std::string> settings;
         /// The session of the statement that runs now, and its transaction (a TxnImpl).
         Session* session = nullptr;
         void* txn = nullptr;

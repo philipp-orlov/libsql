@@ -30,10 +30,16 @@ TEST(aggregatesTheWholeTable)
                        " FROM staff");
     CHECK_EQ(r.size(), std::size_t(1));
     CHECK_EQ(tst::flatten(r), std::string("5|4|440|110|90|130"));
+#ifndef SQL_DIALECT_POSTGRESQL  // PostgreSQL names an aggregate column after the function: count, avg, sum
     CHECK_EQ(r.columns()[0], std::string("COUNT(*)"));
     CHECK_EQ(r.columns()[3], std::string("AVG(pay)"));
     CHECK_EQ(r[0]["SUM(pay)"].type(), Type::Integer);
     CHECK_EQ(r[0]["AVG(pay)"].type(), Type::Real);
+#else
+    CHECK_EQ(r.columns()[0], std::string("count"));
+    CHECK_EQ(r[0]["sum"].type(), Type::Integer);
+    CHECK_EQ(r[0]["avg"].type(), Type::Real);
+#endif
 
     CHECK_EQ(tst::only(db.exec("SELECT MIN(name) FROM staff")), std::string("ada"));
     CHECK_EQ(tst::only(db.exec("SELECT MAX(name) FROM staff")), std::string("grace"));
@@ -125,9 +131,15 @@ TEST(ordersAndPagesGroups)
     CHECK_EQ(tst::flatten(db.exec("SELECT dept, SUM(pay) FROM staff WHERE dept IS NOT NULL"
                                   " GROUP BY dept ORDER BY dept DESC")),
              std::string("ops|220;eng|220"));
+#ifndef SQL_DIALECT_POSTGRESQL  // PostgreSQL sorts NULL as larger than any value
     CHECK_EQ(tst::flatten(db.exec("SELECT dept FROM staff GROUP BY dept"
                                   " ORDER BY dept LIMIT 1 OFFSET 1")),
              std::string("eng"));
+#else
+    CHECK_EQ(tst::flatten(db.exec("SELECT dept FROM staff GROUP BY dept"
+                                  " ORDER BY dept LIMIT 1 OFFSET 1")),
+             std::string("ops"));
+#endif
 }
 
 TEST(ordersByResultAliasAndPosition)

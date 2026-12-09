@@ -37,7 +37,7 @@ void setTruth(Value& out, bool v)
 void divideByZero(Value& out)
 {
     if (kDivideByZeroFails)
-        throw Error(ErrorCode::Runtime, "Divide by zero error encountered.");
+        throw Error(ErrorCode::Runtime, kPostgresql ? "division by zero" : "Divide by zero error encountered.");
     out.setNull();
 }
 

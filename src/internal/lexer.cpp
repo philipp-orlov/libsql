@@ -77,6 +77,112 @@ bool readQuoted(std::string_view text, std::size_t& i, char close, std::string& 
     }
 }
 
+/// E'...' (PostgreSQL): a string with backslash escapes, at the opening quote. Appends UTF-8 to out.
+bool readEscaped(std::string_view text, std::size_t& i, std::string& out)
+{
+    ++i;
+    const auto hexValue = [&](std::size_t from, std::size_t maxDigits, std::size_t& used) {
+        std::uint32_t v = 0;
+        used = 0;
+        while (used < maxDigits && from + used < text.size() && hexDigit(text[from + used]) >= 0)
+            v = v * 16 + std::uint32_t(hexDigit(text[from + used++]));
+        return v;
+    };
+    const auto utf8 = [&](std::uint32_t cp) {
+        if (cp < 0x80) {
+            out += char(cp);
+        } else if (cp < 0x800) {
+            out += char(0xC0 | (cp >> 6));
+            out += char(0x80 | (cp & 0x3F));
+        } else if (cp < 0x10000) {
+            out += char(0xE0 | (cp >> 12));
+            out += char(0x80 | ((cp >> 6) & 0x3F));
+            out += char(0x80 | (cp & 0x3F));
+        } else {
+            out += char(0xF0 | (cp >> 18));
+            out += char(0x80 | ((cp >> 12) & 0x3F));
+            out += char(0x80 | ((cp >> 6) & 0x3F));
+            out += char(0x80 | (cp & 0x3F));
+        }
+    };
+    while (i < text.size()) {
+        const char c = text[i];
+        if (c == '\'') {
+            if (i + 1 < text.size() && text[i + 1] == '\'') {
+                out += '\'';
+                i += 2;
+                continue;
+            }
+            ++i;
+            return true;
+        }
+        if (c != '\\' || i + 1 >= text.size()) {
+            out += c;
+            ++i;
+            continue;
+        }
+        const char e = text[i + 1];
+        i += 2;
+        std::size_t used = 0;
+        switch (e) {
+            case 'b': out += '\b'; break;
+            case 'f': out += '\f'; break;
+            case 'n': out += '\n'; break;
+            case 'r': out += '\r'; break;
+            case 't': out += '\t'; break;
+            case 'x': {
+                const std::uint32_t v = hexValue(i, 2, used);
+                if (used == 0) {
+                    out += 'x';
+                } else {
+                    out += char(v);
+                    i += used;
+                }
+                break;
+            }
+            case 'u':
+            case 'U': {
+                const std::size_t want = e == 'u' ? 4 : 8;
+                const std::uint32_t v = hexValue(i, want, used);
+                if (used != want || v > 0x10FFFF)
+                    return false;
+                utf8(v);
+                i += used;
+                break;
+            }
+            default:
+                if (e >= '0' && e <= '7') {
+                    std::uint32_t v = std::uint32_t(e - '0');
+                    for (int k = 0; k < 2 && i < text.size() && text[i] >= '0' && text[i] <= '7'; ++k)
+                        v = v * 8 + std::uint32_t(text[i++] - '0');
+                    out += char(v & 0xFF);
+                } else {
+                    out += e;
+                }
+        }
+    }
+    return false;
+}
+
+/// $$...$$ or $tag$...$tag$ at text[i] == '$': on a match, the content goes to out and i passes the closing tag.
+bool readDollarQuoted(std::string_view text, std::size_t& i, std::string& out)
+{
+    std::size_t k = i + 1;
+    if (k < text.size() && isIdentStart(text[k])) {
+        while (k < text.size() && isIdentChar(text[k]) && text[k] != '$')
+            ++k;
+    }
+    if (k >= text.size() || text[k] != '$')
+        return false;
+    const std::string_view tag = text.substr(i, k - i + 1);
+    const std::size_t end = text.find(tag, k + 1);
+    if (end == std::string_view::npos)
+        return false;
+    out.assign(text.data() + k + 1, end - k - 1);
+    i = end + tag.size();
+    return true;
+}
+
 }  // namespace
 
 namespace {
@@ -94,6 +200,10 @@ std::uint16_t punctOps(std::string_view p) noexcept
     if (p == "*" || p == "/" || p == "%")
         return kOpMultiplicative;
     if (p == "||" || p == "->" || p == "->>")
+        return kOpConcat;
+    if (kPostgresql && (p == "~" || p == "~*" || p == "!~" || p == "!~*" || p == "@>" || p == "<@" || p == "&&"))
+        return kOpEquality;
+    if (kPostgresql && p == "^")
         return kOpConcat;
     return 0;
 }
@@ -146,6 +256,8 @@ constexpr WordInfo kWordList[] = {
     {"INNER", false, true, 0},
     {"LIKE", false, false, kOpEquality}, {"GLOB", false, false, kOpEquality},
     {"REGEXP", false, false, kOpEquality}, {"MATCH", false, false, kOpEquality},
+    {"ILIKE", false, false, kPostgresql ? kOpEquality : 0},
+    {"SIMILAR", false, false, kPostgresql ? kOpEquality : 0},
 };
 
 constexpr std::size_t kWordSlots = 256;  // a power of two, under a third full
@@ -255,6 +367,27 @@ void tokenizeInto(std::string_view text, std::vector<Token>& out)
             continue;
         }
         if (c == '/' && i + 1 < text.size() && text[i + 1] == '*') {
+            if (kPostgresql) {
+                // PostgreSQL's block comments nest, and must end.
+                const std::size_t from = i;
+                int depth = 1;
+                i += 2;
+                while (i < text.size() && depth > 0) {
+                    if (text[i] == '/' && i + 1 < text.size() && text[i + 1] == '*') {
+                        ++depth;
+                        i += 2;
+                    } else if (text[i] == '*' && i + 1 < text.size() && text[i + 1] == '/') {
+                        --depth;
+                        i += 2;
+                    } else {
+                        ++i;
+                    }
+                }
+                if (depth > 0)
+                    throw Error(ErrorCode::SyntaxError, "unterminated /* comment at or near \"" +
+                                                            std::string(text.substr(from, 2)) + "\"");
+                continue;
+            }
             // SQLite lets an unterminated block comment run to the end.
             i += 2;
             while (i + 1 < text.size() && !(text[i] == '*' && text[i + 1] == '/'))
@@ -290,6 +423,38 @@ void tokenizeInto(std::string_view text, std::vector<Token>& out)
                 unrecognized(text, start, text.size());
             t.kind = Tok::String;
             t.value = Value(std::move(s));
+        } else if (kDollarQuotes && (c == 'E' || c == 'e') && i + 1 < text.size() && text[i + 1] == '\'') {
+            // E'text': backslash escapes.
+            ++i;
+            std::string s;
+            if (!readEscaped(text, i, s))
+                unrecognized(text, start, text.size());
+            t.kind = Tok::String;
+            t.value = Value(std::move(s));
+        } else if (kDollarQuotes && c == '$' && i + 1 < text.size() && (text[i + 1] == '$' || isIdentStart(text[i + 1])) &&
+                   [&] {
+                       std::string s;
+                       std::size_t k = i;
+                       if (!readDollarQuoted(text, k, s))
+                           return false;
+                       i = k;
+                       t.kind = Tok::String;
+                       t.value = Value(std::move(s));
+                       return true;
+                   }()) {
+            // $$text$$ and $tag$text$tag$: a string with no escapes.
+        } else if (kDollarQuotes && c == '$' && i + 1 < text.size() && isDigit(text[i + 1])) {
+            // $1, $2: parameters by number.
+            ++i;
+            while (i < text.size() && isDigit(text[i]))
+                ++i;
+            t.kind = Tok::Parameter;
+            t.text.assign(text.data() + start, i - start);
+        } else if (kPostgresql && c == ':' && i + 1 < text.size() && (text[i + 1] == ':' || text[i + 1] == '=')) {
+            // :: casts, := assigns (PL/pgSQL and named arguments).
+            t.kind = Tok::Punct;
+            t.text.assign(text.data() + i, 2);
+            i += 2;
         } else if (kMssql && (c == '#' || (c == '@' && i + 1 < text.size() && text[i + 1] == '@'))) {
             // #temp and ##temp are table names; @@name is a function with no arguments.
             while (i < text.size() && (text[i] == c))
@@ -305,12 +470,15 @@ void tokenizeInto(std::string_view text, std::vector<Token>& out)
                 ++i;
             t.kind = Tok::Identifier;
             t.text.assign(text.data() + (start), i - start);
-        } else if (c == '"' || c == '`') {
+            if (kFoldNamesToLower)
+                for (char& ch : t.text)
+                    ch = ch >= 'A' && ch <= 'Z' ? char(ch + 32) : ch;
+        } else if (c == '"' || (c == '`' && !kPostgresql)) {
             t.kind = Tok::Identifier;
             t.quoted = true;
             if (!readQuoted(text, i, c, t.text))
                 unrecognized(text, start, text.size());
-        } else if (c == '[') {
+        } else if (c == '[' && !kPostgresql) {
             while (i < text.size() && text[i] != ']')
                 ++i;
             if (i >= text.size())
@@ -350,7 +518,7 @@ void tokenizeInto(std::string_view text, std::vector<Token>& out)
                 bool fractional = false;
                 while (i < text.size() && isDigit(text[i]))
                     ++i;
-                if (i < text.size() && text[i] == '.') {
+                if (i < text.size() && text[i] == '.' && !(kPostgresql && i + 1 < text.size() && text[i + 1] == '.')) {
                     fractional = true;
                     ++i;
                     while (i < text.size() && isDigit(text[i]))
@@ -391,6 +559,11 @@ void tokenizeInto(std::string_view text, std::vector<Token>& out)
                 ++i;
             t.kind = Tok::Parameter;
             t.text.assign(text.data() + (start), i - start);
+        } else if (kPostgresql && c == '@' && i + 1 < text.size() && text[i + 1] == '>') {
+            // @> contains, of arrays.
+            t.kind = Tok::Punct;
+            t.text.assign("@>");
+            i += 2;
         } else if (c == ':' || c == '@' || c == '$' || c == '#') {
             ++i;
             while (i < text.size() && isIdentChar(text[i]))
@@ -427,9 +600,17 @@ void tokenizeInto(std::string_view text, std::vector<Token>& out)
             std::size_t len = 1;
             switch (c) {
                 case '-': len = n1 == '>' ? (n2 == '>' ? 3 : 2) : 1; break;
-                case '<': len = (n1 == '>' || n1 == '=' || n1 == '<') ? 2 : 1; break;
+                case '[': case ']': case '^':
+                    if (!kPostgresql)
+                        unrecognized(text, start, start + 1);
+                    break;
+                case '<': len = (n1 == '>' || n1 == '=' || n1 == '<' || (kPostgresql && n1 == '@')) ? 2 : 1; break;
                 case '>': len = (n1 == '=' || n1 == '>') ? 2 : 1; break;
                 case '!':
+                    if (kPostgresql && n1 == '~') {
+                        len = n2 == '*' ? 3 : 2;
+                        break;
+                    }
                     if (kMssql && (n1 == '<' || n1 == '>')) {
                         // !< is >= and !> is <=.
                         t.text = n1 == '<' ? ">=" : "<=";
@@ -441,14 +622,16 @@ void tokenizeInto(std::string_view text, std::vector<Token>& out)
                         unrecognized(text, start, start + 1);
                     len = 2;
                     break;
-                case '=': len = n1 == '=' ? 2 : 1; break;
+                case '=': len = n1 == '=' || (kPostgresql && n1 == '>') ? 2 : 1; break;
                 case '|': len = n1 == '|' ? 2 : 1; break;
                 case '+': case '*': case '/': case '%':
                     // += -= *= /= %= assign in SET and UPDATE.
                     len = kMssql && n1 == '=' ? 2 : 1;
                     break;
-                case '(': case ')': case ',': case '.': case ';':
-                case '&': case '~': break;
+                case '.': len = kPostgresql && n1 == '.' ? 2 : 1; break;
+                case '~': len = kPostgresql && n1 == '*' ? 2 : 1; break;
+                case '&': len = kPostgresql && n1 == '&' ? 2 : 1; break;
+                case '(': case ')': case ',': case ';': break;
                 default: unrecognized(text, start, start + 1);
             }
             if (kMssql && c == '-' && n1 == '=')

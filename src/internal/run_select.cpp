@@ -104,6 +104,44 @@ private:
     std::size_t width_;
 };
 
+/// SELECT DISTINCT ON: rows arrive in key order, and only the first row of each run of equal keys goes on to
+/// `next`. NULLs equal each other. It holds one key, whatever the row count.
+class DistinctOnSink final : public RowSink
+{
+public:
+    DistinctOnSink(RowSink& next, const std::vector<SelectPlan::SortKey>& keys)
+        : next_(next), keys_(keys), prev_(keys.size())
+    {}
+    bool row(Ctx& c, const Value* v, std::size_t n) override { return !first(v) || next_.row(c, v, n); }
+    bool take(Ctx& c, Value* v, std::size_t n) override { return !first(v) || next_.take(c, v, n); }
+
+private:
+    /// Whether `v` starts a new key; if so it becomes the key to match.
+    bool first(const Value* v)
+    {
+        if (have_) {
+            bool same = true;
+            for (std::size_t i = 0; i < keys_.size() && same; ++i) {
+                const Value& a = prev_[i];
+                const Value& b = v[keys_[i].column];
+                same = a.isNull() == b.isNull() && (a.isNull() || compareValues(a, b, keys_[i].collation) == 0);
+            }
+            if (same)
+                return false;
+        }
+        // Copied (into the cells' own buffers, which are reused) before `next` can take the row's values.
+        for (std::size_t i = 0; i < keys_.size(); ++i)
+            prev_[i] = v[keys_[i].column];
+        have_ = true;
+        return true;
+    }
+
+    RowSink& next_;
+    const std::vector<SelectPlan::SortKey>& keys_;
+    std::vector<Value> prev_;
+    bool have_ = false;
+};
+
 std::int64_t evalLimit(Expr* e, Ctx& c, const char* what)
 {
     if (!e)
@@ -1975,6 +2013,33 @@ void runRows(SelectPlan& sp, Ctx& c, RowSink& sink)
     if (limit == 0)
         return;
     const bool compound = sp.cores.size() > 1;
+
+    if (!compound && !sp.distinctOn.empty()) {
+        // DISTINCT ON: whole rows (the key may be hidden) in key order, then the first of each key, then
+        // OFFSET and LIMIT, then the visible columns.
+        TrimSink trim(sink, columns);
+        LimitSink lim(trim, limit, offset);
+        DistinctOnSink first(lim, sp.distinctOn);
+        CorePlan& core = sp.cores[0];
+        if (sp.order.empty()) {
+            // The source walks in key order: nothing to sort.
+            runCore(core, c, first);
+            return;
+        }
+        SortCollector collect(sp, c, -1);
+        if (core.sortKeys.size() != sp.order.size()) {
+            core.sortKeys.clear();
+            for (const SelectPlan::SortKey& k : sp.order)
+                core.sortKeys.push_back(k.column);
+        }
+        core.sortDesc = sp.order[0].desc;
+        collect.keys(&core.sortKeys);
+        runCore(core, c, collect);
+        collect.emit(c, first, 0, -1, sp.rowWidth);
+        sp.sorted.releaseAbove(scratchRetain(c) / sizeof(Value));
+        releaseSortScratch(sp, scratchRetain(c));
+        return;
+    }
 
     if (!compound && sp.order.empty()) {
         TrimSink trim(sink, columns);

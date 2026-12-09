@@ -24,6 +24,9 @@
             return false;
         if (kMssql && (atStatementStart() || t.isKeyword("OPTION") || t.isKeyword("OUTPUT") || t.isKeyword("OFFSET")))
             return false;
+        if (kPostgresql && (t.isKeyword("OFFSET") || t.isKeyword("FETCH") || t.isKeyword("FOR") || t.isKeyword("LOOP") ||
+                            t.isKeyword("LIMIT") || t.isKeyword("INTO") || t.isKeyword("THEN") || t.isKeyword("USING")))
+            return false;
         return true;
     }
 
@@ -71,7 +74,9 @@
             at_ += 2;
             s.order = orderTerms();
         }
-        if (acceptKeyword("LIMIT")) {
+        if (kPostgresql) {
+            pgLimit(s);
+        } else if (acceptKeyword("LIMIT")) {
             s.limit = expr();
             if (acceptKeyword("OFFSET")) {
                 s.offset = expr();
@@ -167,6 +172,9 @@
                     term.nulls = 2;
                 else
                     fail();
+            } else if (kPostgresql) {
+                // PostgreSQL sorts NULL as larger than any value: last when ascending, first when descending.
+                term.nulls = term.desc ? 1 : 2;
             }
             out.push_back(std::move(term));
         } while (acceptPunct(","));
@@ -190,8 +198,16 @@
             } while (acceptPunct(","));
             return core;
         }
-        expectKeyword("SELECT");
-        if (acceptKeyword("DISTINCT"))
+        if (!(kPostgresql && plpgsql_ && selectNest_ == 1 && acceptKeyword("PERFORM")))
+            expectKeyword("SELECT");
+        if (kPostgresql && cur().isKeyword("DISTINCT") && peek().isKeyword("ON")) {
+            at_ += 2;
+            expectPunct("(");
+            do
+                core.distinctOn.push_back(expr());
+            while (acceptPunct(","));
+            expectPunct(")");
+        } else if (acceptKeyword("DISTINCT"))
             core.distinct = true;
         else
             acceptKeyword("ALL");
@@ -220,6 +236,21 @@
             ++at_;
             into_ = true;
             qualifiedName(intoSchema_, intoName_);
+        }
+        if (kPostgresql && selectNest_ == 1 && cur().isKeyword("INTO")) {
+            if (plpgsql_) {
+                plIntoClause();
+            } else if (!into_) {
+                // SELECT ... INTO [TEMP] [TABLE] name: a new table with the rows.
+                ++at_;
+                into_ = true;
+                if (acceptKeyword("TEMP") || acceptKeyword("TEMPORARY"))
+                    intoTemp_ = true;
+                else
+                    acceptKeyword("UNLOGGED");
+                acceptKeyword("TABLE");
+                qualifiedName(intoSchema_, intoName_);
+            }
         }
         if (acceptKeyword("FROM"))
             core.from = fromClause();
@@ -285,6 +316,8 @@
                 fail();
         } else if (atAlias()) {
             rc.alias = alias();
+        } else if (kExpressionColumnNames && rc.expr->kind != ExprKind::Column) {
+            rc.alias = pgAlias(*rc.expr);
         }
         return rc;
     }
@@ -415,8 +448,44 @@
                  item.name.size() > body_.trigger.size() && item.name.compare(item.name.size() - body_.trigger.size() - 1,
                                                                              std::string::npos, "#" + body_.trigger) == 0)
             item.alias = item.name.substr(0, item.name.size() - body_.trigger.size() - 1);
-        if (kMssql && item.kind == FromItem::Kind::Subquery && !item.alias.empty() && cur().isPunct("("))
+        if ((kMssql || kPostgresql) && item.kind == FromItem::Kind::Subquery && !item.alias.empty() && cur().isPunct("("))
             derivedColumns(item);
+        // f(x) AS t(a): the one column of a function of one column takes the name; f(x) AS t names it t when f
+        // returns a scalar (generate_series, unnest).
+        // The column of generate_series and unnest is named as the function: (SELECT f AS a FROM f(x)) AS t.
+        if (kPostgresql && item.kind == FromItem::Kind::Function && !item.alias.empty() &&
+            (cur().isPunct("(") || (item.schema.empty() && (toLower(item.name) == "generate_series" ||
+                                                          toLower(item.name) == "unnest")))) {
+            std::string column;
+            if (acceptPunct("(")) {
+                column = name();
+                if (acceptPunct(","))
+                    throw Error(ErrorCode::Unsupported, "a column list for a function of several columns is not supported");
+                expectPunct(")");
+            } else {
+                column = item.alias;
+            }
+            auto sel = std::make_unique<SelectStmt>();
+            SelectCore core;
+            ExprPtr c = makeExpr(ExprKind::Column);
+            c->name = toLower(item.name);
+            c->begin = c->end = prevEnd();
+            ResultColumn rc = this->column(std::move(c));
+            rc.alias = std::move(column);
+            core.columns.push_back(std::move(rc));
+            FromItem inner;
+            inner.kind = FromItem::Kind::Function;
+            inner.schema = std::move(item.schema);
+            inner.name = std::move(item.name);
+            inner.args = std::move(item.args);
+            core.from.push_back(std::move(inner));
+            sel->cores.push_back(std::move(core));
+            item.kind = FromItem::Kind::Subquery;
+            item.subquery = std::move(sel);
+            item.schema.clear();
+            item.name.clear();
+            item.args.clear();
+        }
         if (kMssql && cur().isKeyword("WITH") && peek().isPunct("(")) {
             ++at_;
             skipParenthesized();

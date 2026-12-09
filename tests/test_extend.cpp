@@ -92,7 +92,7 @@ TEST(function_replaces_and_goes)
 {
     tst::Scratch s("extend");
     Database db = s.open();
-#ifndef SQL_DIALECT_MSSQL  // a Transact-SQL build looks for a function of the database when the statement runs
+#if !defined(SQL_DIALECT_MSSQL) && !defined(SQL_DIALECT_POSTGRESQL)  // these builds look for a function of the database when the statement runs
     CHECK_THROWS(db.prepare("SELECT f(1)"), ErrorCode::Unsupported);
 #endif
     db.createFunction("f", 1, [](const Value* const*, int, Value& out) { out = Value(std::int64_t(1)); });
@@ -186,8 +186,16 @@ TEST(collation_orders_and_groups)
     Database::createCollation("natural", natural);
     db.exec("CREATE TABLE t(a TEXT, b TEXT COLLATE natural)");
     db.exec("INSERT INTO t VALUES ('ccc', 'x10'), ('a', 'x9'), ('bb', 'x100'), ('dd', 'x09'), (NULL, NULL)");
+#ifndef SQL_DIALECT_POSTGRESQL  // PostgreSQL sorts NULL as larger than any value
     CHECK_EQ(tst::flatten(db.exec("SELECT a FROM t ORDER BY a COLLATE bylength")), std::string("NULL;a;bb;dd;ccc"));
+#else
+    CHECK_EQ(tst::flatten(db.exec("SELECT a FROM t ORDER BY a COLLATE bylength")), std::string("a;bb;dd;ccc;NULL"));
+#endif
+#ifndef SQL_DIALECT_POSTGRESQL  // PostgreSQL sorts NULL as larger than any value
     CHECK_EQ(tst::flatten(db.exec("SELECT a FROM t ORDER BY a COLLATE bylength DESC")), std::string("ccc;dd;bb;a;NULL"));
+#else
+    CHECK_EQ(tst::flatten(db.exec("SELECT a FROM t ORDER BY a COLLATE bylength DESC")), std::string("NULL;ccc;dd;bb;a"));
+#endif
     CHECK_EQ(tst::flatten(db.exec("SELECT b FROM t WHERE b IS NOT NULL ORDER BY b, a")), std::string("x9;x09;x10;x100"));
     CHECK_EQ(tst::only(db.exec("SELECT count(*) FROM t WHERE b = 'x9'")), std::string("2"));
     CHECK_EQ(tst::only(db.exec("SELECT count(*) FROM t WHERE b < 'x10'")), std::string("2"));

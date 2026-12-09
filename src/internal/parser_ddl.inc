@@ -7,6 +7,19 @@
     {
         expectKeyword("CREATE");
         bool temp = false;
+        if (kPostgresql) {
+            // CREATE OR REPLACE VIEW: the batch drops the view first (pgStatement).
+            if (cur().isKeyword("OR") && peek().isKeyword("REPLACE") &&
+                (peek(2).isKeyword("VIEW") || peek(2).isKeyword("TEMP") || peek(2).isKeyword("TEMPORARY")))
+                at_ += 2;
+            if (acceptKeyword("LOCAL") || acceptKeyword("GLOBAL")) {
+                if (!cur().isKeyword("TEMP") && !cur().isKeyword("TEMPORARY"))
+                    fail();
+            }
+            acceptKeyword("UNLOGGED");
+            if (cur().isKeyword("MATERIALIZED") && peek().isKeyword("VIEW"))
+                throw Error(ErrorCode::Unsupported, "CREATE MATERIALIZED VIEW is not supported");
+        }
         if (acceptKeyword("TEMP") || acceptKeyword("TEMPORARY"))
             temp = true;
         if (acceptKeyword("TABLE"))
@@ -41,11 +54,51 @@
         expectKeyword("INDEX");
         CreateIndexStmt s;
         s.unique = unique;
+        if (kPostgresql)
+            acceptKeyword("CONCURRENTLY");
         s.ifNotExists = acceptIfNotExists();
-        qualifiedName(s.schema, s.name, &s.nameBegin);
+        const bool named = !(kPostgresql && cur().isKeyword("ON"));
+        if (named)
+            qualifiedName(s.schema, s.name, &s.nameBegin);
+        else
+            s.nameBegin = cur().offset;
         expectKeyword("ON");
-        s.table = name();
+        if (kPostgresql) {
+            acceptKeyword("ONLY");
+            std::string schema;
+            qualifiedName(schema, s.table);
+            if (acceptKeyword("USING")) {
+                const std::string method = toLower(name());
+                if (method != "btree" && method != "hash")
+                    throw Error(ErrorCode::Unsupported, "index method \"" + method + "\" is not supported");
+            }
+        } else {
+            s.table = name();
+        }
         s.columns = indexedColumns();
+        if (kPostgresql) {
+            if (!named) {
+                // The name PostgreSQL makes: table_column_idx, or table_column_key for a unique index.
+                s.name = s.table;
+                for (const IndexedColumn& c : s.columns)
+                    s.name += "_" + (c.expr && c.expr->kind == ExprKind::Column ? c.expr->name : std::string("expr"));
+                s.name += unique ? "_key" : "_idx";
+            }
+            if (cur().isKeyword("INCLUDE") && peek().isPunct("(")) {
+                ++at_;
+                skipParenthesized();
+            }
+            if (acceptKeyword("NULLS")) {
+                acceptKeyword("NOT");
+                expectKeyword("DISTINCT");
+            }
+            if (cur().isKeyword("WITH") && peek().isPunct("(")) {
+                ++at_;
+                skipParenthesized();
+            }
+            if (acceptKeyword("TABLESPACE"))
+                (void)name();
+        }
         if (kMssql && cur().isKeyword("INCLUDE") && peek().isPunct("(")) {
             ++at_;
             skipParenthesized();
@@ -62,7 +115,12 @@
     void foreignKeyClause(ForeignKeyDef& fk)
     {
         expectKeyword("REFERENCES");
-        fk.table = name();
+        if (kPostgresql) {
+            std::string schema;
+            qualifiedName(schema, fk.table);
+        } else {
+            fk.table = name();
+        }
         if (acceptPunct("(")) {
             do
                 fk.parentColumns.push_back(name());
@@ -143,8 +201,8 @@
             return e;
         }
         // DEFAULT GETDATE(): a call needs no parentheses around it.
-        if (kMssql && cur().kind == Tok::Identifier && !cur().quoted && peek().isPunct("("))
-            return primary();
+        if ((kMssql || kPostgresql) && cur().kind == Tok::Identifier && !cur().quoted && peek().isPunct("("))
+            return kPostgresql ? unary() : primary();
         if (cur().isPunct("-") || cur().isPunct("+")) {
             const bool neg = cur().isPunct("-");
             ++at_;
@@ -189,9 +247,17 @@
     {
         ColumnDef c;
         c.name = name();
+        c.typeBegin = prevEnd();
+        const std::size_t typeAt = at_;
         c.type = typeName();
+        if (at_ != typeAt)
+            c.typeBegin = toks_[typeAt].offset;
+        c.typeEnd = at_ != typeAt ? prevEnd() : c.typeBegin;
+        if (kPostgresql && pgSerial(pgUpper(c.type)))
+            c.identity = true;
         for (;;) {
             std::string cname;
+            const std::uint32_t itemBegin = cur().offset;  // with its CONSTRAINT name
             if (acceptKeyword("CONSTRAINT"))
                 cname = name();
             if (cur().isKeyword("PRIMARY")) {
@@ -211,9 +277,11 @@
                 at_ += 2;
                 c.notNull = true;
                 c.notNullConflict = onConflict();
+                c.nullSpans.emplace_back(itemBegin, prevEnd());
             } else if (cur().isKeyword("NULL")) {
                 ++at_;
                 (void)onConflict();
+                c.nullSpans.emplace_back(itemBegin, prevEnd());
             } else if (kMssql && cur().isKeyword("IDENTITY")) {
                 ++at_;
                 if (cur().isPunct("("))
@@ -231,8 +299,11 @@
                 ck.expr = expr();
                 expectPunct(")");
                 c.checks.push_back(std::move(ck));
-            } else if (acceptKeyword("DEFAULT")) {
+            } else if (cur().isKeyword("DEFAULT")) {
+                c.defaultBegin = itemBegin;
+                ++at_;
                 c.defaultExpr = defaultValue();
+                c.defaultEnd = prevEnd();
             } else if (acceptKeyword("COLLATE")) {
                 c.collation = name();
             } else if (cur().isKeyword("REFERENCES")) {
@@ -240,6 +311,20 @@
                 fk.columns.push_back(c.name);
                 foreignKeyClause(fk);
                 c.references.push_back(std::move(fk));
+            } else if (kPostgresql && cur().isKeyword("GENERATED") &&
+                       ((peek().isKeyword("ALWAYS") && peek(2).isKeyword("AS") && peek(3).isKeyword("IDENTITY")) ||
+                        (peek().isKeyword("BY") && peek(2).isKeyword("DEFAULT")))) {
+                // GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY [(options)]
+                ++at_;
+                if (!acceptKeyword("ALWAYS")) {
+                    expectKeyword("BY");
+                    expectKeyword("DEFAULT");
+                }
+                expectKeyword("AS");
+                expectKeyword("IDENTITY");
+                if (cur().isPunct("("))
+                    skipParenthesized();
+                c.identity = true;
             } else if (cur().isKeyword("GENERATED") || cur().isKeyword("AS")) {
                 if (acceptKeyword("GENERATED"))
                     expectKeyword("ALWAYS");
@@ -257,6 +342,7 @@
                 break;
             }
         }
+        c.end = prevEnd();
         return c;
     }
 
@@ -275,11 +361,16 @@
         expectPunct("(");
         bool constraints = false;
         for (;;) {
+            if (kPostgresql && (cur().isKeyword("LIKE") || cur().isKeyword("EXCLUDE")))
+                throw Error(ErrorCode::Unsupported, pgUpper(cur().text) + " in CREATE TABLE is not supported");
             if (!constraints && (cur().isKeyword("CONSTRAINT") || cur().isKeyword("PRIMARY") ||
                                  cur().isKeyword("UNIQUE") || cur().isKeyword("CHECK") ||
                                  cur().isKeyword("FOREIGN")))
                 constraints = true;
-            if (!constraints) {
+            // PostgreSQL takes a column after a table constraint; ALTER TABLE ... ADD COLUMN puts one there.
+            if (!constraints || (kPostgresql && !(cur().isKeyword("CONSTRAINT") || cur().isKeyword("PRIMARY") ||
+                                                  cur().isKeyword("UNIQUE") || cur().isKeyword("CHECK") ||
+                                                  cur().isKeyword("FOREIGN")))) {
                 s.columns.push_back(columnDef());
             } else {
                 TableConstraint tc;
@@ -346,7 +437,32 @@
             if (!acceptPunct(","))
                 break;
         }
-        if (kMssql) {
+        if (kPostgresql) {
+            // WITH (options), TABLESPACE t, ON COMMIT ...: how PostgreSQL stores the table. The text that the catalog
+            // keeps ends before them, so ALTER TABLE can add a column at its closing parenthesis.
+            const std::uint32_t closed = prevEnd();
+            for (;;) {
+                if (cur().isKeyword("WITH") && peek().isPunct("(")) {
+                    ++at_;
+                    skipParenthesized();
+                } else if (acceptKeyword("TABLESPACE")) {
+                    (void)name();
+                } else if (cur().isKeyword("ON") && peek().isKeyword("COMMIT")) {
+                    at_ += 2;
+                    if (acceptKeyword("DELETE") || acceptKeyword("PRESERVE"))
+                        expectKeyword("ROWS");
+                    else
+                        expectKeyword("DROP");
+                } else if (cur().isKeyword("INHERITS") || cur().isKeyword("PARTITION")) {
+                    throw Error(ErrorCode::Unsupported, pgUpper(cur().text) + " is not supported");
+                } else {
+                    break;
+                }
+            }
+            if (prevEnd() != closed)
+                pgStoredEnd_ = closed;
+        }
+        if (kMssql || kPostgresql) {
             // An IDENTITY column is the integer key of its row: the engine gives the next number.
             for (ColumnDef& c : s.columns) {
                 if (!c.identity)
@@ -365,10 +481,11 @@
                     }
                 }
                 if (!keyed)
-                    throw Error(ErrorCode::Unsupported, "an IDENTITY column must be the primary key of its table");
+                    throw Error(ErrorCode::Unsupported, kPostgresql ? "a SERIAL or IDENTITY column must be the primary key of its table"
+                                                                    : "an IDENTITY column must be the primary key of its table");
             }
             // ON [PRIMARY], WITH (...): where and how SQL Server stores the table.
-            for (;;) {
+            for (; kMssql;) {
                 if (cur().isKeyword("ON") && peek().kind == Tok::Identifier) {
                     at_ += 2;
                 } else if (cur().isKeyword("WITH") && peek().isPunct("(")) {
@@ -482,8 +599,10 @@
             s.kind = DropStmt::Kind::View;
         else if (kMssql && (acceptKeyword("PROCEDURE") || acceptKeyword("PROC")))
             s.kind = DropStmt::Kind::Procedure;
-        else if (kMssql && acceptKeyword("FUNCTION"))
+        else if ((kMssql || kPostgresql) && acceptKeyword("FUNCTION"))
             s.kind = DropStmt::Kind::Function;
+        else if (kPostgresql && acceptKeyword("PROCEDURE"))
+            s.kind = DropStmt::Kind::Procedure;
         else {
             expectKeyword("TRIGGER");
             s.kind = DropStmt::Kind::Trigger;

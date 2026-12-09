@@ -657,7 +657,7 @@ std::uint64_t Writer::verifyEntries(TablePlan& tp, Ctx& c, const Index& ix,
 bool Writer::fire(TablePlan& tp, Ctx& c, TriggerTime time, TriggerEvent event,
                   const std::vector<int>* changed)
 {
-    if (tp.triggers.empty())
+    if (tp.triggers.empty() || c.noTriggers)
         return true;
     for (TriggerPlan& tr : tp.triggers) {
         const Trigger& t = *tr.trigger;

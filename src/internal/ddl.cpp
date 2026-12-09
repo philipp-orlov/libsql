@@ -6,6 +6,7 @@
 // text and decoding it again.
 
 #include <algorithm>
+#include <cctype>
 #include <functional>
 
 #include "internal/dml.hpp"
@@ -134,6 +135,116 @@ std::int64_t runSql(Session& s, Ctx& c, const std::string& sql, const std::vecto
         return 0;
     }
     return p.exec->run(inner, nullptr);
+}
+
+/// Whether `sql`, a SELECT, returns a row.
+bool anyRow(Session& s, Ctx& c, const std::string& sql)
+{
+    Program probe;
+    probe.text = sql;
+    probe.node = std::make_unique<StatementNode>(parseOne(sql));
+    planStatement(probe, s, nullptr);
+    probe.frame.resize(probe.frameSize);
+    Ctx pc = c;
+    pc.slots = probe.frame.data();
+    pc.run = nextRun();
+    class Any final : public RowSink
+    {
+    public:
+        bool hit = false;
+        bool row(Ctx&, const Value*, std::size_t) override
+        {
+            hit = true;
+            return false;
+        }
+    } sink;
+    runSelect(*probe.select, pc, sink);
+    return sink.hit;
+}
+
+/// PostgreSQL's kinds of types, for the casts ALTER COLUMN ... TYPE may make without USING.
+enum class PgKind : std::uint8_t
+{
+    Integer,
+    Number,
+    Text,
+    Boolean,
+    Date,
+    Timestamp,
+    Time,
+    Interval,
+    Json,
+    Bytes,
+    Uuid,
+    Array,
+    Other,
+};
+
+PgKind pgKindOf(std::string_view type)
+{
+    std::string t;
+    for (const char ch : type) {
+        if (ch == '(')
+            break;
+        t += char(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    while (!t.empty() && t.back() == ' ')
+        t.pop_back();
+    if (type.find('[') != std::string_view::npos || (t.size() > 2 && t.compare(t.size() - 2, 2, "[]") == 0))
+        return PgKind::Array;
+    static const std::pair<const char*, PgKind> kNames[] = {
+        {"smallint", PgKind::Integer}, {"int2", PgKind::Integer}, {"integer", PgKind::Integer},
+        {"int", PgKind::Integer}, {"int4", PgKind::Integer}, {"bigint", PgKind::Integer},
+        {"int8", PgKind::Integer}, {"smallserial", PgKind::Integer}, {"serial", PgKind::Integer},
+        {"serial2", PgKind::Integer}, {"serial4", PgKind::Integer}, {"bigserial", PgKind::Integer},
+        {"serial8", PgKind::Integer}, {"numeric", PgKind::Number}, {"decimal", PgKind::Number},
+        {"real", PgKind::Number}, {"float4", PgKind::Number}, {"float8", PgKind::Number},
+        {"float", PgKind::Number}, {"double precision", PgKind::Number}, {"money", PgKind::Number},
+        {"text", PgKind::Text}, {"varchar", PgKind::Text}, {"character varying", PgKind::Text},
+        {"char", PgKind::Text}, {"character", PgKind::Text}, {"bpchar", PgKind::Text},
+        {"name", PgKind::Text}, {"citext", PgKind::Text}, {"boolean", PgKind::Boolean},
+        {"bool", PgKind::Boolean}, {"date", PgKind::Date}, {"timestamp", PgKind::Timestamp},
+        {"timestamptz", PgKind::Timestamp}, {"timestamp with time zone", PgKind::Timestamp},
+        {"timestamp without time zone", PgKind::Timestamp}, {"time", PgKind::Time},
+        {"timetz", PgKind::Time}, {"time with time zone", PgKind::Time},
+        {"time without time zone", PgKind::Time}, {"interval", PgKind::Interval}, {"json", PgKind::Json},
+        {"jsonb", PgKind::Json}, {"bytea", PgKind::Bytes}, {"uuid", PgKind::Uuid},
+    };
+    for (const auto& [n, k] : kNames)
+        if (t == n)
+            return k;
+    return PgKind::Other;
+}
+
+/// Whether PostgreSQL converts a value of type `from` to type `to` on assignment: within a kind, between numbers,
+/// to text, and between dates and times; not text to number, nor number to boolean.
+bool pgAssignable(std::string_view from, std::string_view to)
+{
+    const PgKind f = pgKindOf(from), t = pgKindOf(to);
+    if (f == t || t == PgKind::Text || f == PgKind::Other || t == PgKind::Other)
+        return true;
+    const auto numeric = [](PgKind k) { return k == PgKind::Integer || k == PgKind::Number; };
+    if (numeric(f) && numeric(t))
+        return true;
+    if ((f == PgKind::Date || f == PgKind::Timestamp) && (t == PgKind::Date || t == PgKind::Timestamp))
+        return true;
+    if ((f == PgKind::Timestamp && t == PgKind::Time) || (f == PgKind::Time && t == PgKind::Interval) ||
+        (f == PgKind::Interval && t == PgKind::Time))
+        return true;
+    return false;
+}
+
+/// The n of varchar(n), character varying(n), char(n), character(n); 0 for another type.
+std::size_t pgTextLimit(std::string_view type)
+{
+    const PgKind k = pgKindOf(type);
+    const std::size_t open = type.find('(');
+    if (k != PgKind::Text || open == std::string_view::npos)
+        return 0;
+    std::size_t n = 0;
+    for (std::size_t i = open + 1; i < type.size() && std::isdigit(static_cast<unsigned char>(type[i])); ++i)
+        n = n * 10 + std::size_t(type[i] - '0');
+    return n;
 }
 
 // ------------------------------------------------------- text rewriting --
@@ -665,6 +776,191 @@ struct AlterPlan final : ExecPlan
         }
     }
 
+    /// Rows written before ALTER TABLE ... ADD COLUMN gave the table column `col` lack it, and read its DEFAULT in
+    /// its place. Before the DEFAULT changes they get the value they show now, so that they keep it.
+    static void materialize(Catalog& cat, const Table& t, int col)
+    {
+        const nosql::Db& rows = cat.rows(t);
+        std::vector<std::pair<std::string, std::string>> rewritten;
+        {
+            nosql::Cursor cur = rows.cursor();
+            std::vector<Value> vals(t.columns.size());
+            std::string out;
+            for (bool ok = cur.first(); ok; ok = cur.next()) {
+                std::string_view payload = viewOf(cur.value());
+                out.clear();
+                if (t.payloadRowid())
+                    putVarint(out, getVarint(payload));
+                const std::size_t have = decodeRowInto(payload, vals.data(), vals.size());
+                if (have > std::size_t(col))
+                    continue;
+                for (std::size_t i = have; i < vals.size(); ++i) {
+                    const Column& cc = t.columns[i];
+                    vals[i] = cc.hasDefault && cc.defaultConstant ? cc.defaultValue : Value();
+                }
+                encodeRowInto(out, vals.data(), vals.size());
+                rewritten.emplace_back(std::string(viewOf(cur.key())), out);
+            }
+        }
+        for (auto& [k, v] : rewritten)
+            rows.put(sliceOf(k), sliceOf(v));
+    }
+
+    /// Removes [b, e) from `sql` with the space before it.
+    static void erase(std::string& sql, std::size_t b, std::size_t e)
+    {
+        if (b > 0 && sql[b - 1] == ' ')
+            --b;
+        sql.erase(b, e - b);
+    }
+
+    /// ALTER TABLE t ALTER [COLUMN] c ... (PostgreSQL). The stored definition changes; TYPE also converts every
+    /// row, through the write path, so that indexes and constraints follow.
+    std::int64_t alterColumn(Ctx& c, Session& s, Catalog& cat, int store, const Table& t, const AlterTableStmt& st)
+    {
+        using Change = AlterTableStmt::ColumnChange;
+        const std::string tableName = t.name;
+        const int col = t.find(st.column);
+        if (col < 0 || col >= int(t.columns.size()))
+            throw Error(ErrorCode::NoSuchColumn,
+                        "column \"" + st.column + "\" of relation \"" + tableName + "\" does not exist");
+        // `t` goes away when the new definition is installed: what is needed of it is copied.
+        const Column column = t.columns[std::size_t(col)];
+        const std::string& cn = column.name;
+        const bool identity = col == t.rowidAlias && t.autoincrement;
+        const int rowidAlias = t.rowidAlias;
+        const std::vector<int> primaryKey = t.primaryKey;
+        const bool hasRowid = t.hasRowid();
+        const std::string qualified = quoteIdentifier(s.stores[std::size_t(store)].name) + "." + quoteIdentifier(tableName);
+        const std::string where = "column \"" + cn + "\" of relation \"" + tableName + "\"";
+
+        const StatementNode node = parseOne(t.sql);
+        const ColumnDef* def = nullptr;
+        for (const ColumnDef& d : std::get<CreateTableStmt>(node.body).columns)
+            if (equalsNoCase(d.name, cn))
+                def = &d;
+        if (!def)
+            error("malformed table definition");
+        std::string sql = t.sql;
+
+        const auto install = [&](const std::string& text) {
+            const StatementNode n = parseOne(text);
+            Table nt = buildTable(std::get<CreateTableStmt>(n.body), text);
+            nt.name = tableName;
+            if (nt.rowidAlias != rowidAlias || nt.primaryKey != primaryKey || nt.hasRowid() != hasRowid)
+                throw Error(ErrorCode::Unsupported, "ALTER COLUMN would change how the rows of the table are keyed");
+            cat.replaceTable(tableName, std::move(nt));
+            // As CREATE TABLE does: what does not resolve (a DEFAULT, a CHECK) would leave the table unusable.
+            Scratch sc(s, c);
+            sc.writer->plan(*cat.findTable(tableName), std::size_t(store));
+        };
+
+        switch (st.change) {
+            case Change::Type: {
+                std::string type = p->text.substr(st.typeBegin, st.typeEnd - st.typeBegin);
+                // The type without its COLLATE clause, for the conversion.
+                std::string castType = type;
+                for (const Token& tk : tokenize(type)) {
+                    if (tk.isKeyword("COLLATE")) {
+                        castType = type.substr(0, tk.offset);
+                        break;
+                    }
+                }
+                while (!castType.empty() && castType.back() == ' ')
+                    castType.pop_back();
+                if (column.generated)
+                    throw Error(ErrorCode::Unsupported, "ALTER COLUMN ... TYPE of a generated column is not supported");
+                if (col == rowidAlias) {
+                    // The integer key: every integer is 64 bits here, so int, bigint and smallint are one type.
+                    if (pgKindOf(castType) == PgKind::Integer)
+                        return 0;
+                    throw Error(ErrorCode::Unsupported, "ALTER COLUMN ... TYPE of the integer key of a table is not supported");
+                }
+                const bool hasUsing = st.usingEnd > st.usingBegin;
+                if (!hasUsing && !pgAssignable(column.declType, castType))
+                    throw Error(ErrorCode::TypeMismatch,
+                                "column \"" + cn + "\" cannot be cast automatically to type " + castType);
+                if (const std::size_t n = hasUsing ? 0 : pgTextLimit(castType)) {
+                    if (anyRow(s, c, "SELECT 1 FROM " + qualified + " WHERE length(CAST(" + quoteIdentifier(cn) +
+                                         " AS text)) > " + std::to_string(n) + " LIMIT 1")) {
+                        const bool varying = toLower(castType).find("var") != std::string::npos;
+                        error("value too long for type " + std::string(varying ? "character varying" : "character") +
+                              "(" + std::to_string(n) + ")");
+                    }
+                }
+                // INTEGER makes a lone key column the rowid; int is the same type and keeps the rows as they are.
+                if (equalsNoCase(castType, "integer") && column.primaryKey && primaryKey.size() == 1)
+                    type.replace(0, castType.size(), "int"), castType = "int";
+                if (def->typeEnd > def->typeBegin)
+                    sql.replace(def->typeBegin, def->typeEnd - def->typeBegin, type);
+                else
+                    sql.insert(def->typeBegin, " " + type);
+                install(sql);
+                // Every row through UPDATE: the new type's affinity applies, indexes follow, constraints hold.
+                const std::string from = hasUsing ? p->text.substr(st.usingBegin, st.usingEnd - st.usingBegin)
+                                                  : quoteIdentifier(cn);
+                Ctx quiet = c;
+                quiet.noTriggers = true;
+                runSql(s, quiet, "UPDATE " + qualified + " SET " + quoteIdentifier(cn) + " = CAST((" + from + ") AS " +
+                                     castType + ")");
+                checkViews(s);
+                return 0;
+            }
+            case Change::SetDefault:
+            case Change::DropDefault: {
+                if (column.generated)
+                    error(where + " is a generated column");
+                if (identity)
+                    error(where + " is an identity column");
+                if (st.change == Change::DropDefault && def->defaultEnd <= def->defaultBegin)
+                    return 0;
+                materialize(cat, t, col);
+                if (st.change == Change::DropDefault) {
+                    erase(sql, def->defaultBegin, def->defaultEnd);
+                } else {
+                    std::string e = p->text.substr(st.exprBegin, st.exprEnd - st.exprBegin);
+                    // A literal stays as written; anything else goes in parentheses, as a column DEFAULT takes it.
+                    const std::vector<Token> tk = tokenize(e);
+                    const std::size_t n = tk.size() - 1;  // without the end token
+                    const bool literal =
+                        (n == 1 && (tk[0].kind == Tok::String || tk[0].kind == Tok::Number || tk[0].isKeyword("NULL") ||
+                                    tk[0].isKeyword("TRUE") || tk[0].isKeyword("FALSE"))) ||
+                        (n == 2 && tk[0].isPunct("-") && tk[1].kind == Tok::Number);
+                    if (!literal)
+                        e = "(" + e + ")";
+                    if (def->defaultEnd > def->defaultBegin)
+                        sql.replace(def->defaultBegin, def->defaultEnd - def->defaultBegin, "DEFAULT " + e);
+                    else
+                        sql.insert(def->end, " DEFAULT " + e);
+                }
+                install(sql);
+                return 0;
+            }
+            case Change::SetNotNull: {
+                if (column.notNull)
+                    return 0;
+                if (anyRow(s, c, "SELECT 1 FROM " + qualified + " WHERE " + quoteIdentifier(cn) + " IS NULL LIMIT 1"))
+                    throw Error(ErrorCode::ConstraintViolation, Constraint::NotNull, where + " contains null values");
+                sql.insert(def->end, " NOT NULL");
+                for (auto it = def->nullSpans.rbegin(); it != def->nullSpans.rend(); ++it)
+                    erase(sql, it->first, it->second);
+                install(sql);
+                return 0;
+            }
+            case Change::DropNotNull: {
+                if (column.primaryKey)
+                    error("column \"" + cn + "\" is in a primary key");
+                if (!column.declaredNotNull)
+                    return 0;
+                for (auto it = def->nullSpans.rbegin(); it != def->nullSpans.rend(); ++it)
+                    erase(sql, it->first, it->second);
+                install(sql);
+                return 0;
+            }
+        }
+        return 0;
+    }
+
     std::int64_t run(Ctx& c, ResultBuilder*) override
     {
         Session& s = *c.session;
@@ -872,8 +1168,11 @@ struct AlterPlan final : ExecPlan
             }
             case AlterTableStmt::Action::AddColumn: {
                 const ColumnDef& d = st.def;
-                if (t.find(d.name) >= 0 && t.find(d.name) < int(t.columns.size()))
+                if (t.find(d.name) >= 0 && t.find(d.name) < int(t.columns.size())) {
+                    if (st.ifExists)
+                        return 0;  // ADD COLUMN IF NOT EXISTS
                     error("duplicate column name: " + d.name);
+                }
                 if (d.primaryKey)
                     error("Cannot add a PRIMARY KEY column");
                 if (d.unique)
@@ -940,10 +1239,15 @@ struct AlterPlan final : ExecPlan
                 }
                 return 0;
             }
+            case AlterTableStmt::Action::AlterColumn:
+                return alterColumn(c, s, cat, store, t, st);
             case AlterTableStmt::Action::DropColumn: {
                 const int col = t.find(st.column);
-                if (col < 0 || col >= int(t.columns.size()))
+                if (col < 0 || col >= int(t.columns.size())) {
+                    if (st.ifExists)
+                        return 0;  // DROP COLUMN IF EXISTS
                     error("no such column: \"" + st.column + "\"");
+                }
                 const std::string cn = t.columns[std::size_t(col)].name;
                 const std::string why = "cannot drop column \"" + cn + "\": ";
                 if (t.columns.size() == 1)

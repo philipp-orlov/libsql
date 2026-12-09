@@ -96,13 +96,23 @@
                 break;
             const std::uint32_t begin = e->begin;
             if (acceptPunct("=") || acceptPunct("==")) {
+                if (kPostgresql && pgQuantifierAhead()) {
+                    e = pgQuantified(std::move(e), BinaryOp::Eq);
+                    continue;
+                }
                 e = binary(BinaryOp::Eq, std::move(e), relational());
                 continue;
             }
             if (acceptPunct("<>") || acceptPunct("!=")) {
+                if (kPostgresql && pgQuantifierAhead()) {
+                    e = pgQuantified(std::move(e), BinaryOp::Ne);
+                    continue;
+                }
                 e = binary(BinaryOp::Ne, std::move(e), relational());
                 continue;
             }
+            if (kPostgresql && pgEqualityOp(e))
+                continue;
             if (acceptKeyword("IS")) {
                 bool negated = acceptKeyword("NOT");
                 bool distinct = false;
@@ -289,6 +299,10 @@
                 op = BinaryOp::Ge;
             else
                 return e;
+            if (kPostgresql && pgQuantifierAhead()) {
+                e = pgQuantified(std::move(e), op);
+                continue;
+            }
             e = binary(op, std::move(e), bitwise());
         }
     }
@@ -327,6 +341,10 @@
                 op = BinaryOp::Sub;
             else
                 return e;
+            if (kPostgresql) {
+                e = pgArith(op, std::move(e), multiplicative());
+                continue;
+            }
             e = binary(op, std::move(e), multiplicative());
         }
     }
@@ -346,7 +364,10 @@
                 op = BinaryOp::Mod;
             else
                 return e;
-            e = binary(op, std::move(e), concat());
+            if constexpr (kPostgresql)
+                e = pgScale(op, std::move(e), concat());
+            else
+                e = binary(op, std::move(e), concat());
         }
     }
 
@@ -358,6 +379,12 @@
                 return e;
             if (acceptPunct("||")) {
                 e = binary(BinaryOp::Concat, std::move(e), collate());
+                continue;
+            }
+            if (kPostgresql && acceptPunct("^")) {
+                const std::uint32_t begin = e->begin;
+                ExprPtr r = collate();
+                e = pgNamed(pgCallOf("power", begin, std::move(e), std::move(r)), "?column?");
                 continue;
             }
             if (cur().isPunct("->") || cur().isPunct("->>")) {
@@ -402,6 +429,8 @@
             op = UnaryOp::Plus;
         else if (t.isPunct("~"))
             op = UnaryOp::BitNot;
+        else if (kPostgresql)
+            return pgPostfix(primary());
         else
             return primary();
         const std::uint32_t begin = t.offset;
@@ -442,7 +471,9 @@
         std::size_t index = 0;
         if (spelling == "?") {
             index = ++maxParam_;
-        } else if (spelling[0] == '?') {
+        } else if (spelling[0] == '?' ||
+                   (kPostgresql && spelling[0] == '$' && spelling.size() > 1 &&
+                    spelling.find_first_not_of("0123456789", 1) == std::string::npos)) {
             const std::string digits = spelling.substr(1);
             if (digits.size() > 6 || std::stoul(digits) < 1 || std::stoul(digits) > kMaxVariable)
                 failWith("variable number must be between ?1 and ?" + std::to_string(kMaxVariable));
@@ -489,6 +520,10 @@
                 fail();
             case Tok::End: fail();
             case Tok::Identifier: break;
+        }
+        if (kPostgresql) {
+            if (ExprPtr e = pgPrimary())
+                return e;
         }
         if (!t.quoted) {
             if (kMssql) {
@@ -597,6 +632,8 @@
         // column constraint.
         if (kMssql)
             return tsqlType().text;
+        if (kPostgresql)
+            return pgType().text;
         std::string out;
         while (cur().kind == Tok::Identifier || cur().kind == Tok::String) {
             const Token& t = cur();
@@ -640,6 +677,15 @@
                 fail();
             expectPunct(")");
             return tsqlConvert(std::move(x), type, begin);
+        }
+        if (kPostgresql) {
+            ExprPtr x = expr();
+            expectKeyword("AS");
+            const PgType type = pgType();
+            if (type.base.empty())
+                fail();
+            expectPunct(")");
+            return pgConvert(std::move(x), type, begin);
         }
         ExprPtr e = makeExpr(ExprKind::Cast);
         e->lhs = expr();
@@ -757,6 +803,8 @@
         }
         e->begin = begin;
         e->end = prevEnd();
+        if (kPostgresql)
+            pgAdjustCall(*e);
         settle(*e);
         return e;
     }

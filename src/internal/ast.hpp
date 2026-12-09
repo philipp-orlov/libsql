@@ -281,6 +281,8 @@ struct NamedWindow
 struct SelectCore
 {
     bool distinct = false;
+    /// PostgreSQL: SELECT DISTINCT ON (expressions): the first row of each group of equal values, in ORDER BY order.
+    std::vector<ExprPtr> distinctOn;
     std::vector<ResultColumn> columns;
     std::vector<FromItem> from;
     ExprPtr where;
@@ -443,6 +445,12 @@ struct ColumnDef
     ExprPtr generated;
     bool stored = false;
     std::vector<ForeignKeyDef> references;
+    /// Spans in the statement text, for ALTER TABLE ... ALTER COLUMN to edit the stored definition: the type (empty
+    /// when none: both at the end of the name), the DEFAULT clause, each NULL or NOT NULL clause, and the whole.
+    std::uint32_t typeBegin = 0, typeEnd = 0;
+    std::uint32_t defaultBegin = 0, defaultEnd = 0;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> nullSpans;
+    std::uint32_t end = 0;
 };
 
 struct TableConstraint
@@ -555,12 +563,27 @@ struct AlterTableStmt
         RenameColumn,
         AddColumn,
         DropColumn,
+        AlterColumn,  ///< PostgreSQL: ALTER [COLUMN] c TYPE | SET/DROP DEFAULT | SET/DROP NOT NULL
+    };
+    enum class ColumnChange : std::uint8_t
+    {
+        Type,
+        SetDefault,
+        DropDefault,
+        SetNotNull,
+        DropNotNull,
     };
     Action action = Action::RenameTable;
+    ColumnChange change = ColumnChange::Type;
+    std::uint32_t typeBegin = 0, typeEnd = 0;    ///< ALTER COLUMN ... TYPE: the new type, as written
+    std::uint32_t usingBegin = 0, usingEnd = 0;  ///< ... USING expression; empty when none
+    std::uint32_t exprBegin = 0, exprEnd = 0;    ///< ... SET DEFAULT expression
     std::string schema, table;
     std::string column, newName;
     ColumnDef def;
     std::uint32_t defBegin = 0, defEnd = 0;  ///< span of the column definition
+    /// PostgreSQL: ADD COLUMN IF NOT EXISTS and DROP COLUMN IF EXISTS do nothing when the column is there, or is not.
+    bool ifExists = false;
 };
 
 struct TransactionStmt
@@ -641,7 +664,10 @@ struct ScriptStep
     enum class Kind : std::uint8_t
     {
         Nop,
-        Assign,     ///< the columns of the last row go to the variables `slots`
+        /// The columns of the last row go to the variables `slots` (by name, when `names` has the names of the
+        /// columns). PostgreSQL's SELECT INTO: `end` 1 takes the first row, and NULL with no row; `end` 2 (STRICT)
+        /// wants exactly one row.
+        Assign,
         Branch,     ///< jump to `target` when the value is not true
         Jump,
         Return,     ///< ends the batch; the value, if any, is what the procedure or function returns
@@ -667,6 +693,9 @@ struct ScriptStep
         Hidden,            ///< runs `text`
         Wait,              ///< WAITFOR DELAY: the value is the time, as 'hh:mm:ss.fff'
         MemTable,          ///< DECLARE @t TABLE in a function: empties the table `target` that the frame has in memory
+        BlockBegin,        ///< PL/pgSQL: a block with EXCEPTION starts; the savepoint `name`
+        BlockEnd,          ///< PL/pgSQL: the block ends with no error; RELEASE `name`
+        BlockUndo,         ///< PL/pgSQL: an error in the block; ROLLBACK TO `name` and RELEASE it
     };
     static constexpr std::uint32_t kNoSlot = 0xFFFFFFFFu;
 
@@ -681,6 +710,8 @@ struct ScriptStep
     /// SQL that the runner runs. Exec: the INSERT that takes the rows of the procedure (INSERT ... EXEC).
     std::string text;
     std::uint32_t resultSlot = kNoSlot;  ///< Exec: the variable that takes the return value
+    /// PostgreSQL's EXECUTE ... INTO: the variables that take the first row of the last result.
+    std::vector<std::uint32_t> into;
 };
 
 struct StatementNode

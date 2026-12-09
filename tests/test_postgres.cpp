@@ -1,0 +1,466 @@
+// Copyright (c) 2026 Philipp Orlov
+// SPDX-License-Identifier: Apache-2.0
+
+// The PostgreSQL dialect (SQL_DIALECT=postgresql): queries, types and casts, DDL, transactions, DO blocks,
+// PL/pgSQL and SQL functions and procedures.
+
+#include <string>
+#include <vector>
+
+#include "sql_test.hpp"
+
+using namespace sql;
+using tst::flatten;
+using tst::only;
+
+TEST(queriesReadThePostgresForms)
+{
+    tst::Scratch scratch("pg-query");
+    Database db = scratch.open();
+    db.exec("CREATE TABLE public.people (id SERIAL PRIMARY KEY, name VARCHAR(50) NOT NULL, age INTEGER, "
+            "joined TIMESTAMPTZ DEFAULT now(), tags TEXT[])");
+    db.exec("INSERT INTO people (name, age) VALUES ('Ann', 31), ('Bob', 25), ('Cid', 40), ('Dee', NULL)");
+    CHECK_EQ(flatten(db.exec("SELECT name FROM people ORDER BY age DESC NULLS LAST LIMIT 2")), "Cid;Ann");
+    CHECK_EQ(flatten(db.exec("SELECT name FROM people ORDER BY id OFFSET 1 ROWS FETCH FIRST 2 ROWS ONLY")), "Bob;Cid");
+    CHECK_EQ(flatten(db.exec("SELECT name FROM people ORDER BY id LIMIT ALL OFFSET 3")), "Dee");
+    CHECK_EQ(flatten(db.exec("SELECT name FROM people WHERE name ILIKE 'a%' OR name ~ '^C'")), "Ann;Cid");
+    CHECK_EQ(flatten(db.exec("SELECT name FROM people WHERE name LIKE 'a%'")), "");
+    CHECK_EQ(flatten(db.exec("SELECT name FROM people WHERE name !~* '^[abc]'")), "Dee");
+    CHECK_EQ(flatten(db.exec("SELECT name FROM people WHERE id = ANY(ARRAY[1, 3]) ORDER BY id")), "Ann;Cid");
+    CHECK_EQ(flatten(db.exec("SELECT name FROM people WHERE id <> ALL(SELECT id FROM people WHERE age > 30) ORDER BY id")),
+             "Bob;Dee");
+    CHECK_EQ(flatten(db.exec("SELECT name FROM people WHERE age > ANY(SELECT age FROM people WHERE name = 'Ann')")), "Cid");
+    CHECK_EQ(only(db.exec("SELECT count(*) FROM people WHERE age IS NULL")), "1");
+    CHECK_EQ(only(db.exec("SELECT '42'::int + 1")), "43");
+    CHECK_EQ(only(db.exec("SELECT CAST('7' AS bigint) * 2")), "14");
+    CHECK_EQ(only(db.exec("SELECT 3.14159::numeric(10,2)")), "3.14");
+    CHECK_EQ(only(db.exec("SELECT 'abcdef'::varchar(3)")), "abc");
+    CHECK_EQ(only(db.exec("SELECT 2 ^ 10")), "1024");
+    CHECK_EQ(only(db.exec("SELECT 'yes'::boolean")), "1");
+    CHECK_EQ(only(db.exec("SELECT position('lo' IN 'hello')")), "4");
+    CHECK_EQ(only(db.exec("SELECT substring('hello world' FROM 7 FOR 3)")), "wor");
+    CHECK_EQ(only(db.exec("SELECT substring('abc123def' FROM '[0-9]+')")), "123");
+    CHECK_EQ(only(db.exec("SELECT trim(both 'x' FROM 'xxhixx')")), "hi");
+    CHECK_EQ(only(db.exec("SELECT trim(leading FROM '  hi')")), "hi");
+    CHECK_EQ(only(db.exec("SELECT overlay('Txxxxas' PLACING 'hom' FROM 2 FOR 4)")), "Thomas");
+    CHECK_EQ(only(db.exec("SELECT extract(year FROM DATE '2024-03-05')")), "2024");
+    CHECK_EQ(only(db.exec("SELECT EXTRACT(DOW FROM TIMESTAMP '2024-03-05 10:00:00')")), "2");
+    CHECK_EQ(only(db.exec("SELECT DATE '2024-02-27' + 3")), "2024-03-01");
+    CHECK_EQ(only(db.exec("SELECT DATE '2024-03-01' - DATE '2024-02-01'")), "29");
+    CHECK_EQ(only(db.exec("SELECT TIMESTAMP '2024-01-31 10:00' + INTERVAL '1 month'")), "2024-02-29 10:00:00");
+    CHECK_EQ(only(db.exec("SELECT TIMESTAMP '2024-01-01 00:00' - INTERVAL '90 minutes'")), "2023-12-31 22:30:00");
+    CHECK_EQ(only(db.exec("SELECT INTERVAL '1 day' * 1.5")), "1 day 12:00:00");
+    CHECK_EQ(only(db.exec("SELECT INTERVAL '3 months' / 2")), "1 mon 15 days");
+    CHECK_EQ(only(db.exec("SELECT DATE '2026-01-31' + 2 * INTERVAL '1 month'")), "2026-03-31 00:00:00");
+    CHECK_EQ(flatten(db.exec("SELECT g FROM generate_series(1, 3) AS g WHERE g <> 2")), "1;3");
+    CHECK_EQ(flatten(db.exec("SELECT x FROM unnest(ARRAY['a', 'b']) AS x")), "a;b");
+    CHECK_EQ(only(db.exec("SELECT ARRAY[1, 2, 3] @> ARRAY[3, 1]")), "1");
+    CHECK_EQ(only(db.exec("SELECT ARRAY[4] <@ ARRAY[1, 2]")), "0");
+    CHECK_EQ(only(db.exec("SELECT ARRAY[1, 2] && ARRAY[2, 9]")), "1");
+    CHECK_EQ(db.exec("SELECT 'abc' ~ 'b'").columns()[0], std::string("?column?"));
+    CHECK_EQ(only(db.exec("SELECT INTERVAL '1 day 2 hours' + INTERVAL '30 min'")), "1 day 02:30:00");
+    CHECK_EQ(only(db.exec("SELECT date_trunc('month', TIMESTAMP '2024-03-15 12:34:56')")), "2024-03-01 00:00:00");
+    CHECK_EQ(only(db.exec("SELECT to_char(TIMESTAMP '2024-03-05 14:07:09', 'YYYY-MM-DD HH24:MI:SS')")),
+             "2024-03-05 14:07:09");
+    CHECK_EQ(only(db.exec("SELECT age(TIMESTAMP '2024-03-01', TIMESTAMP '2023-01-15')")), "1 year 1 mon 15 days");
+    CHECK_EQ(only(db.exec("SELECT greatest(1, NULL, 3, 2)")), "3");
+    CHECK_EQ(only(db.exec("SELECT concat_ws('-', 'a', NULL, 'b')")), "a-b");
+    CHECK_EQ(only(db.exec("SELECT split_part('a,b,c', ',', 2)")), "b");
+    CHECK_EQ(only(db.exec("SELECT lpad('7', 3, '0') || rpad('x', 3, '.')")), "007x..");
+    CHECK_EQ(only(db.exec("SELECT initcap('hello wORLD')")), "Hello World");
+    CHECK_EQ(only(db.exec("SELECT md5('abc')")), "900150983cd24fb0d6963f7d28e17f72");
+    CHECK_EQ(only(db.exec("SELECT format('%s is %L, %I', 'x', 'it''s', 'My Col')")), "x is 'it''s', \"My Col\"");
+    CHECK_EQ(only(db.exec("SELECT regexp_replace('a1b22c', '[0-9]+', '#', 'g')")), "a#b#c");
+    CHECK_EQ(only(db.exec("SELECT length(gen_random_uuid()::text)")), "36");
+    CHECK_EQ(only(db.exec("SELECT string_agg(name, ',' ORDER BY name DESC) FROM people")), "Dee,Cid,Bob,Ann");
+    CHECK_EQ(only(db.exec("SELECT array_to_string(ARRAY[1, 2, 3], '-')")), "1-2-3");
+    CHECK_EQ(only(db.exec("SELECT (ARRAY['a', 'b', 'c'])[2]")), "b");
+    CHECK_EQ(only(db.exec("SELECT cardinality('{1,2,3}'::int[])")), "3");
+    CHECK_EQ(flatten(db.exec("SELECT * FROM unnest(ARRAY[3, 1]) AS u(x) ORDER BY x")), "1;3");
+    CHECK_EQ(flatten(db.exec("SELECT generate_series FROM generate_series(1, 7, 3)")), "1;4;7");
+    CHECK_EQ(only(db.exec("SELECT sum(x) FROM generate_series(1, 10) AS g(x)")), "55");
+    CHECK_EQ(only(db.exec("SELECT bool_and(age > 20) FROM people")), "1");
+    CHECK_EQ(only(db.exec("SELECT array_agg(id ORDER BY id) FROM people")), "[1,2,3,4]");
+    CHECK_EQ(only(db.exec("SELECT json_build_object('a', 1)->>'a'")), "1");
+    CHECK_EQ(only(db.exec("SELECT jsonb_extract_path_text('{\"a\":{\"b\":2}}'::jsonb, 'a', 'b')")), "2");
+    db.exec("UPDATE people SET tags = ARRAY['x', 'y'] WHERE name = 'Ann'");
+    CHECK_EQ(only(db.exec("SELECT tags[1] FROM people WHERE name = 'Ann'")), "x");
+}
+
+TEST(resultColumnsAreNamedAsPostgresNamesThem)
+{
+    tst::Scratch scratch("pg-names");
+    Database db = scratch.open();
+    db.exec("CREATE TABLE t (A INT, \"B\" INT)");
+    db.exec("INSERT INTO t VALUES (1, 2)");
+    Result r = db.exec("SELECT a, \"B\", a + 1, count(*), 1::int, a::text, CASE WHEN a = 1 THEN 1 END FROM t GROUP BY a, \"B\"");
+    std::vector<std::string> names = r.columns();
+    CHECK_EQ(names.size(), std::size_t(7));
+    CHECK_EQ(names[0], std::string("a"));
+    CHECK_EQ(names[1], std::string("B"));
+    CHECK_EQ(names[2], std::string("?column?"));
+    CHECK_EQ(names[3], std::string("count"));
+    CHECK_EQ(names[4], std::string("int4"));
+    CHECK_EQ(names[5], std::string("a"));
+    CHECK_EQ(names[6], std::string("case"));
+    CHECK_EQ(db.exec("SELECT now()").columns()[0], std::string("now"));
+}
+
+TEST(ddlReadsThePostgresForms)
+{
+    tst::Scratch scratch("pg-ddl");
+    Database db = scratch.open();
+    db.exec("CREATE EXTENSION IF NOT EXISTS pgcrypto");
+    db.exec("CREATE TABLE IF NOT EXISTS items (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, "
+            "sku TEXT UNIQUE NOT NULL, price NUMERIC(10, 2) DEFAULT 0, created TIMESTAMP WITH TIME ZONE DEFAULT now(), "
+            "meta JSONB, CONSTRAINT price_ok CHECK (price >= 0)) WITH (fillfactor = 70)");
+    db.exec("CREATE INDEX ON items (price)");
+    db.exec("CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS items_lower_sku ON public.items USING btree (lower(sku))");
+    db.exec("INSERT INTO items (sku, price) VALUES ('a', 1.5), ('b', 2)");
+    CHECK_EQ(flatten(db.exec("INSERT INTO items (sku) VALUES ('c') RETURNING id, sku")), "3|c");
+    CHECK_EQ(only(db.exec("SELECT count(*) FROM sqlite_master WHERE name = 'items_price_idx'")), "1");
+    db.exec("ALTER TABLE items ADD COLUMN IF NOT EXISTS note TEXT, ADD COLUMN IF NOT EXISTS note TEXT");
+    db.exec("ALTER TABLE items DROP COLUMN IF EXISTS gone");
+    db.exec("ALTER TABLE items RENAME COLUMN note TO remark");
+    db.exec("ALTER TABLE items OWNER TO someone");
+    CHECK_EQ(only(db.exec("SELECT count(remark) FROM items")), "0");
+    db.exec("CREATE OR REPLACE VIEW cheap AS SELECT sku FROM items WHERE price < 2");
+    db.exec("CREATE OR REPLACE VIEW cheap AS SELECT sku FROM items WHERE price <= 2");
+    CHECK_EQ(flatten(db.exec("SELECT sku FROM cheap ORDER BY sku")), "a;b;c");
+    db.exec("CREATE TEMP TABLE scratch_rows (x INT) ON COMMIT PRESERVE ROWS");
+    db.exec("INSERT INTO scratch_rows SELECT generate_series FROM generate_series(1, 3)");
+    db.exec("TRUNCATE scratch_rows, items RESTART IDENTITY CASCADE");
+    CHECK_EQ(only(db.exec("SELECT count(*) FROM items")), "0");
+    db.exec("DROP TABLE IF EXISTS scratch_rows, no_such_table CASCADE");
+    db.exec("COMMENT ON TABLE items IS 'stock'");
+    db.exec("GRANT SELECT ON items TO PUBLIC");
+    CHECK_THROWS(db.exec("CREATE TABLE bad (id SERIAL, x INT)"), ErrorCode::Unsupported);
+    // The database keeps working across a reopen: the stored DDL reads again.
+    db = Database();
+    db = scratch.open();
+    db.exec("INSERT INTO items (sku) VALUES ('z')");
+    CHECK_EQ(only(db.exec("SELECT id FROM items WHERE sku = 'z'")), "1");
+}
+
+TEST(transactionsAndSettings)
+{
+    tst::Scratch scratch("pg-txn");
+    Database db = scratch.open();
+    db.exec("CREATE TABLE t (x INT)");
+    db.exec("BEGIN; INSERT INTO t VALUES (1); SAVEPOINT a; INSERT INTO t VALUES (2); ROLLBACK TO SAVEPOINT a; COMMIT");
+    CHECK_EQ(flatten(db.exec("SELECT x FROM t")), "1");
+    db.exec("START TRANSACTION ISOLATION LEVEL SERIALIZABLE; INSERT INTO t VALUES (3); ABORT");
+    CHECK_EQ(only(db.exec("SELECT count(*) FROM t")), "1");
+    db.exec("COMMIT");  // only a warning in PostgreSQL
+    db.exec("SET search_path TO public");
+    db.exec("SET application_name = 'tests'");
+    CHECK_EQ(only(db.exec("SHOW application_name")), "tests");
+    CHECK_EQ(only(db.exec("SELECT current_setting('application_name')")), "tests");
+    db.exec("RESET application_name");
+    CHECK_EQ(only(db.exec("SHOW application_name")), "");
+    CHECK_EQ(only(db.exec("SHOW server_version")), "16.0");
+    CHECK_EQ(flatten(db.exec("TABLE t")), "1");
+}
+
+TEST(doBlocksRunPlpgsql)
+{
+    tst::Scratch scratch("pg-do");
+    Database db = scratch.open();
+    std::vector<std::string> notices;
+    db.setMessageHook([&](std::string_view m) { notices.emplace_back(m); });
+    db.exec("CREATE TABLE log (n INT, msg TEXT)");
+    db.exec(R"(DO $$
+DECLARE
+    i INTEGER := 0;
+    total INT = 0;
+    r RECORD;
+BEGIN
+    WHILE i < 5 LOOP
+        i := i + 1;
+        CONTINUE WHEN i = 2;
+        total := total + i;
+    END LOOP;
+    INSERT INTO log VALUES (total, 'while');
+    FOR k IN 1..3 LOOP
+        INSERT INTO log VALUES (k, 'for');
+    END LOOP;
+    FOR k IN REVERSE 10..1 BY 4 LOOP
+        INSERT INTO log VALUES (k, 'reverse');
+    END LOOP;
+    FOR r IN SELECT n, msg FROM log WHERE msg = 'for' ORDER BY n LOOP
+        RAISE NOTICE 'row % %', r.n, r.msg;
+    END LOOP;
+    IF total > 10 THEN
+        RAISE NOTICE 'big %', total;
+    ELSIF total > 5 THEN
+        RAISE NOTICE 'medium';
+    ELSE
+        RAISE NOTICE 'small';
+    END IF;
+    <<outer>>
+    LOOP
+        i := i - 1;
+        EXIT outer WHEN i <= 0;
+    END LOOP outer;
+    CASE i
+        WHEN 0 THEN RAISE NOTICE 'zero';
+        ELSE RAISE NOTICE 'other';
+    END CASE;
+END
+$$)");
+    CHECK_EQ(flatten(db.exec("SELECT n FROM log WHERE msg = 'while'")), "13");
+    CHECK_EQ(flatten(db.exec("SELECT n FROM log WHERE msg = 'for' ORDER BY n")), "1;2;3");
+    CHECK_EQ(flatten(db.exec("SELECT n FROM log WHERE msg = 'reverse' ORDER BY n DESC")), "10;6;2");
+    CHECK_EQ(notices.size(), std::size_t(5));
+    if (notices.size() == 5) {
+        CHECK_EQ(notices[0], std::string("row 1 for"));
+        CHECK_EQ(notices[3], std::string("big 13"));
+        CHECK_EQ(notices[4], std::string("zero"));
+    }
+}
+
+TEST(exceptionBlocksUndoTheirWork)
+{
+    tst::Scratch scratch("pg-exc");
+    Database db = scratch.open();
+    db.exec("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)");
+    db.exec("INSERT INTO t VALUES (1, 'one')");
+    db.exec(R"(DO $$
+DECLARE
+    msg TEXT;
+    code TEXT;
+BEGIN
+    BEGIN
+        INSERT INTO t VALUES (2, 'two');
+        INSERT INTO t VALUES (1, 'dup');
+    EXCEPTION
+        WHEN unique_violation THEN
+            GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT, code = RETURNED_SQLSTATE;
+            INSERT INTO t VALUES (10, code);
+    END;
+    BEGIN
+        PERFORM 1 / 0;
+    EXCEPTION WHEN division_by_zero OR others THEN
+        INSERT INTO t VALUES (11, SQLSTATE);
+    END;
+    BEGIN
+        RAISE EXCEPTION 'custom %', 42 USING ERRCODE = 'P0099';
+    EXCEPTION WHEN SQLSTATE 'P0099' THEN
+        INSERT INTO t VALUES (12, SQLERRM);
+    END;
+END $$)");
+    CHECK_EQ(flatten(db.exec("SELECT id, v FROM t ORDER BY id")), "1|one;10|23505;11|22012;12|custom 42");
+    try {
+        db.exec("DO $$ BEGIN RAISE EXCEPTION 'nope: %', 'x'; END $$");
+        CHECK(false);
+    } catch (const Error& e) {
+        CHECK_EQ(std::string(e.what()), std::string("nope: x"));
+    }
+    try {
+        db.exec("DO $$ DECLARE n INT; BEGIN SELECT id INTO STRICT n FROM t WHERE id > 100; END $$");
+        CHECK(false);
+    } catch (const Error& e) {
+        CHECK_EQ(std::string(e.what()), std::string("query returned no rows"));
+    }
+}
+
+TEST(functionsAndProcedures)
+{
+    tst::Scratch scratch("pg-func");
+    Database db = scratch.open();
+    db.exec("CREATE TABLE accounts (id SERIAL PRIMARY KEY, owner TEXT, balance NUMERIC(12, 2) DEFAULT 0)");
+    db.exec("INSERT INTO accounts (owner, balance) VALUES ('ann', 100), ('bob', 50)");
+    db.exec(R"(CREATE OR REPLACE FUNCTION add_tax(amount NUMERIC, rate NUMERIC DEFAULT 0.2)
+RETURNS NUMERIC
+LANGUAGE plpgsql IMMUTABLE
+AS $$
+BEGIN
+    RETURN round(amount * (1 + rate), 2);
+END;
+$$)");
+    CHECK_EQ(only(db.exec("SELECT add_tax(10)")), "12");
+    CHECK_EQ(only(db.exec("SELECT add_tax(10, 0.5)")), "15");
+    db.exec("CREATE FUNCTION double_it(integer) RETURNS integer AS 'SELECT $1 * 2' LANGUAGE sql");
+    CHECK_EQ(only(db.exec("SELECT double_it(21)")), "42");
+    db.exec("CREATE FUNCTION add_ints(a int, b int) RETURNS int LANGUAGE sql RETURN a + b");
+    CHECK_EQ(only(db.exec("SELECT add_ints(2, 3)")), "5");
+    db.exec(R"(CREATE FUNCTION rich(min_balance NUMERIC)
+RETURNS TABLE (who TEXT, amount NUMERIC)
+LANGUAGE plpgsql AS $$
+DECLARE
+    r RECORD;
+BEGIN
+    FOR r IN SELECT owner, balance FROM accounts ORDER BY id LOOP
+        IF r.balance >= min_balance THEN
+            who := upper(r.owner);
+            amount := r.balance;
+            RETURN NEXT;
+        END IF;
+    END LOOP;
+    RETURN QUERY SELECT 'total', sum(balance) FROM accounts;
+END $$)");
+    CHECK_EQ(flatten(db.exec("SELECT who, amount FROM rich(60)")), "ANN|100;total|150");
+    db.exec(R"(CREATE FUNCTION owners() RETURNS SETOF TEXT LANGUAGE sql STABLE AS $$
+        SELECT owner FROM accounts ORDER BY owner
+    $$)");
+    CHECK_EQ(flatten(db.exec("SELECT * FROM owners()")), "ann;bob");
+    db.exec(R"(CREATE PROCEDURE transfer(src INT, dst INT, amount NUMERIC)
+LANGUAGE plpgsql AS $$
+DECLARE
+    have NUMERIC;
+BEGIN
+    SELECT balance INTO have FROM accounts WHERE id = src;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'no account %', src;
+    END IF;
+    IF have < amount THEN
+        RAISE EXCEPTION 'insufficient funds' USING ERRCODE = 'check_violation';
+    END IF;
+    UPDATE accounts SET balance = balance - amount WHERE id = src;
+    UPDATE accounts SET balance = balance + amount WHERE id = dst;
+END $$)");
+    db.exec("CALL transfer(1, 2, 30)");
+    CHECK_EQ(flatten(db.exec("SELECT balance FROM accounts ORDER BY id")), "70;80");
+    db.exec("CALL transfer(src => 2, dst => 1, amount => 5)");
+    CHECK_EQ(flatten(db.exec("SELECT balance FROM accounts ORDER BY id")), "75;75");
+    CHECK_THROWS(db.exec("CALL transfer(1, 2, 1000)"), ErrorCode::Runtime);
+    CHECK_THROWS(db.exec("CALL transfer(9, 2, 1)"), ErrorCode::Runtime);
+    CHECK_EQ(flatten(db.exec("SELECT balance FROM accounts ORDER BY id")), "75;75");
+    db.exec("DROP FUNCTION IF EXISTS add_tax(numeric, numeric)");
+    db.exec("DROP PROCEDURE transfer");
+    CHECK_THROWS(db.exec("CALL transfer(1, 2, 1)"), ErrorCode::Runtime);
+    // A function with no RETURN at its end is an error at the call.
+    db.exec("CREATE FUNCTION broken() RETURNS int LANGUAGE plpgsql AS $$ BEGIN END $$");
+    CHECK_THROWS(db.exec("SELECT broken()"), ErrorCode::Runtime);
+    CHECK_THROWS(db.exec("CREATE FUNCTION bad() RETURNS int LANGUAGE plpgsql AS $$ BEGIN SELECT 1; END $$"),
+                 ErrorCode::SyntaxError);
+}
+
+TEST(dynamicSqlAndCursors)
+{
+    tst::Scratch scratch("pg-exec");
+    Database db = scratch.open();
+    db.exec("CREATE TABLE kv (k TEXT PRIMARY KEY, v INT)");
+    db.exec(R"(DO $$
+DECLARE
+    n INT;
+    c CURSOR FOR SELECT k, v FROM kv ORDER BY k;
+    kk TEXT;
+    vv INT;
+    acc TEXT := '';
+BEGIN
+    FOR i IN 1..3 LOOP
+        EXECUTE format('INSERT INTO %I VALUES ($1, $2)', 'kv') USING 'k' || i, i * 10;
+    END LOOP;
+    EXECUTE 'SELECT count(*) FROM kv WHERE v > $1' INTO n USING 10;
+    INSERT INTO kv VALUES ('count', n);
+    OPEN c;
+    LOOP
+        FETCH c INTO kk, vv;
+        EXIT WHEN NOT FOUND;
+        acc := acc || kk || '=' || vv || ' ';
+    END LOOP;
+    CLOSE c;
+    INSERT INTO kv VALUES (trim(acc), 0);
+END $$)");
+    CHECK_EQ(only(db.exec("SELECT v FROM kv WHERE k = 'count'")), "2");
+    CHECK_EQ(only(db.exec("SELECT k FROM kv WHERE v = 0")), "count=2 k1=10 k2=20 k3=30");
+}
+
+TEST(distinctOnKeepsTheFirstRowOfEachKey)
+{
+    tst::Scratch scratch("pg-distinct-on");
+    Database db = scratch.open();
+    db.exec("CREATE TABLE w (city TEXT, day INT, temp INT)");
+    db.exec("INSERT INTO w VALUES ('a', 1, 10), ('a', 2, 15), ('b', 1, 20), ('b', 3, 5), (NULL, 1, 1), (NULL, 2, 2), "
+            "('c', 1, NULL), ('c', 2, 7)");
+    // NULL sorts last ascending and first descending, as in PostgreSQL.
+    CHECK_EQ(flatten(db.exec("SELECT x FROM (VALUES (1), (NULL), (3)) v(x) ORDER BY x")), "1;3;NULL");
+    CHECK_EQ(flatten(db.exec("SELECT x FROM (VALUES (1), (NULL), (3)) v(x) ORDER BY x DESC")), "NULL;3;1");
+    CHECK_EQ(flatten(db.exec("SELECT DISTINCT ON (city) city, day, temp FROM w ORDER BY city, day DESC")),
+             "a|2|15;b|3|5;c|2|7;NULL|2|2");
+    CHECK_EQ(flatten(db.exec("SELECT DISTINCT ON (city) city, temp FROM w ORDER BY city, temp DESC")),
+             "a|15;b|20;c|NULL;NULL|2");
+    // With no ORDER BY the rows come out in key order.
+    CHECK_EQ(flatten(db.exec("SELECT DISTINCT ON (city) city FROM w")), "a;b;c;NULL");
+    // A position and an alias name the key; OFFSET and LIMIT count the rows that are left.
+    CHECK_EQ(flatten(db.exec("SELECT DISTINCT ON (1) city AS c, day FROM w ORDER BY 1, day LIMIT 2 OFFSET 1")),
+             "b|1;c|1");
+    CHECK_EQ(flatten(db.exec("SELECT DISTINCT ON (c) city AS c, day FROM w ORDER BY c, day DESC")),
+             "a|2;b|3;c|2;NULL|2");
+    CHECK_EQ(flatten(db.exec("SELECT DISTINCT ON (upper(city), day > 1) day FROM w ORDER BY upper(city), day > 1, day")),
+             "1;2;1;3;1;2;1;2");
+    CHECK_THROWS(db.exec("SELECT DISTINCT ON (city) city FROM w ORDER BY day"), ErrorCode::InvalidArgument);
+    // An outer filter does not reach inside: it applies to the rows DISTINCT ON kept.
+    CHECK_EQ(flatten(db.exec("SELECT * FROM (SELECT DISTINCT ON (city) city, temp FROM w ORDER BY city, temp) s "
+                             "WHERE temp > 5")),
+             "a|10;c|7");
+    // Over an index walk the rows arrive in order and are not sorted again.
+    db.exec("CREATE TABLE e (id SERIAL PRIMARY KEY, dept TEXT NOT NULL, pay INT NOT NULL)");
+    db.exec("CREATE INDEX ON e (dept, pay)");
+    db.exec("INSERT INTO e (dept, pay) VALUES ('x', 5), ('x', 9), ('y', 3), ('y', 1), ('z', 4)");
+    CHECK_EQ(flatten(db.exec("SELECT DISTINCT ON (dept) dept, pay FROM e WHERE dept > 'a' ORDER BY dept, pay")),
+             "x|5;y|1;z|4");
+    CHECK_EQ(flatten(db.exec("SELECT DISTINCT ON (dept) dept, pay FROM e ORDER BY dept DESC, pay DESC")),
+             "z|4;y|3;x|9");
+}
+
+TEST(alterColumnChangesTypeDefaultAndNullability)
+{
+    tst::Scratch scratch("pg-alter-column");
+    Database db = scratch.open();
+    db.exec("CREATE TABLE t (id SERIAL PRIMARY KEY, code TEXT UNIQUE, qty TEXT, price NUMERIC(10, 2) DEFAULT 1.5, "
+            "note VARCHAR(20))");
+    db.exec("CREATE INDEX ON t (qty)");
+    db.exec("CREATE TABLE audit (n INT)");
+    db.exec("CREATE TRIGGER tr AFTER UPDATE ON t BEGIN INSERT INTO audit VALUES (1); END");
+    db.exec("INSERT INTO t (code, qty, note) VALUES ('a', '10', 'hello'), ('b', ' 7', 'world!!'), ('c', NULL, NULL)");
+    // Text to integer needs USING, as in PostgreSQL.
+    CHECK_THROWS(db.exec("ALTER TABLE t ALTER COLUMN qty TYPE integer"), ErrorCode::TypeMismatch);
+    db.exec("ALTER TABLE t ALTER COLUMN qty TYPE integer USING trim(qty)::integer");
+    CHECK_EQ(flatten(db.exec("SELECT qty, typeof(qty) FROM t ORDER BY id")), "10|integer;7|integer;NULL|null");
+    CHECK_EQ(only(db.exec("SELECT code FROM t WHERE qty = 7")), "b");  // through the rewritten index
+    CHECK_EQ(only(db.exec("SELECT count(*) FROM audit")), "0");       // no trigger fires
+    CHECK_THROWS(db.exec("ALTER TABLE t ALTER note TYPE varchar(5)"), ErrorCode::InvalidArgument);
+    db.exec("ALTER TABLE t ALTER note TYPE varchar(7)");
+    db.exec("ALTER TABLE t ALTER COLUMN price SET DATA TYPE numeric(10, 0)");
+    CHECK_EQ(only(db.exec("SELECT price FROM t WHERE code = 'a'")), "2");
+    // NOT NULL: checked against the rows, then kept.
+    CHECK_THROWS(db.exec("ALTER TABLE t ALTER COLUMN qty SET NOT NULL"), ErrorCode::ConstraintViolation);
+    db.exec("ALTER TABLE t ALTER COLUMN code SET NOT NULL");
+    CHECK_THROWS(db.exec("INSERT INTO t (code) VALUES (NULL)"), ErrorCode::ConstraintViolation);
+    db.exec("ALTER TABLE t ALTER COLUMN code DROP NOT NULL, ALTER COLUMN price SET DEFAULT 2 + 3");
+    CHECK_EQ(only(db.exec("INSERT INTO t (code) VALUES (NULL) RETURNING price")), "5");
+    db.exec("ALTER TABLE t ALTER COLUMN price DROP DEFAULT");
+    CHECK_EQ(flatten(db.exec("INSERT INTO t (code) VALUES ('z') RETURNING price")), "NULL");
+    CHECK_THROWS(db.exec("ALTER TABLE t ALTER COLUMN id DROP NOT NULL"), ErrorCode::InvalidArgument);
+    db.exec("ALTER TABLE t ALTER COLUMN id TYPE bigint");  // the integer key: already 64 bits
+    db.exec("ALTER TABLE t ALTER COLUMN code SET STATISTICS 100");
+    CHECK_EQ(only(db.exec("SELECT sql FROM sqlite_master WHERE name = 't'")),
+             "CREATE TABLE t (id SERIAL PRIMARY KEY, code TEXT UNIQUE, qty integer, price numeric(10, 0), note varchar(7))");
+    // A column added later: its rows keep the DEFAULT they had when it changes.
+    db.exec("CREATE TABLE p (id INT PRIMARY KEY, v TEXT)");
+    db.exec("INSERT INTO p VALUES (1, 'a'), (2, 'b')");
+    db.exec("ALTER TABLE p ADD COLUMN flag INT DEFAULT 7");
+    db.exec("ALTER TABLE p ALTER COLUMN flag SET DEFAULT 9");
+    db.exec("INSERT INTO p (id, v) VALUES (3, 'c')");
+    CHECK_EQ(flatten(db.exec("SELECT flag FROM p ORDER BY id")), "7;7;9");
+    // A key column: the rows move to their new keys; a duplicate stops the change and keeps the table as it was.
+    db.exec("ALTER TABLE p ALTER COLUMN id TYPE text");
+    CHECK_EQ(flatten(db.exec("SELECT typeof(id) FROM p ORDER BY id")), "text;text;text");
+    db.exec("CREATE TABLE q (k TEXT UNIQUE)");
+    db.exec("INSERT INTO q VALUES ('1'), ('01')");
+    CHECK_THROWS(db.exec("ALTER TABLE q ALTER k TYPE int USING k::int"), ErrorCode::ConstraintViolation);
+    CHECK_EQ(flatten(db.exec("SELECT k FROM q ORDER BY k")), "01;1");
+    CHECK_EQ(only(db.exec("PRAGMA integrity_check")), "ok");
+    // The stored definition reads again.
+    db = Database();
+    db = scratch.open();
+    CHECK_EQ(flatten(db.exec("SELECT qty FROM t WHERE qty IS NOT NULL ORDER BY qty")), "7;10");
+    CHECK_EQ(only(db.exec("SELECT typeof(id) FROM p WHERE v = 'a'")), "text");
+}
+
+int main()
+{
+    return tst::runAll("postgres");
+}

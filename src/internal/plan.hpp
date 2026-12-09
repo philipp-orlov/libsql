@@ -145,6 +145,7 @@ private:
         ~NestingGuard() { --depth; }
     };
 
+    void planDistinctOn(SelectCore& core, CorePlan& plan, Scope& scope, SelectPlan& sp, bool compound);
     void planCore(SelectCore& core, CorePlan& plan, Scope& scope, SelectPlan& sp, bool first,
                   std::vector<OrderTerm>* order, bool compound);
     void resolveColumn(ExprPtr& e, Scope& scope, unsigned flags);

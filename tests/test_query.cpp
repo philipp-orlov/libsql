@@ -44,7 +44,9 @@ TEST(namesResultColumns)
     CHECK_EQ(r[0]["doubled"].integer(), std::int64_t(200));
 
     r = db.exec("SELECT pay + 1 FROM staff WHERE id = 1");
+#ifndef SQL_DIALECT_POSTGRESQL  // PostgreSQL names an expression column ?column?
     CHECK_EQ(r.columns()[0], std::string("pay + 1"));
+#endif
 }
 
 TEST(givesTheDeclaredTypesOfTheColumns)
@@ -103,10 +105,20 @@ TEST(ordersAndPages)
     Database db = seeded(s);
     CHECK_EQ(tst::flatten(db.exec("SELECT name FROM staff ORDER BY name")),
              std::string("ada;alan;barbara;edsger;grace"));
+#ifndef SQL_DIALECT_POSTGRESQL
     CHECK_EQ(tst::flatten(db.exec("SELECT id FROM staff ORDER BY pay DESC")),
              std::string("4;2;1;3;5"));  // NULLs sort last under DESC
+#else
+    CHECK_EQ(tst::flatten(db.exec("SELECT id FROM staff ORDER BY pay DESC")),
+             std::string("5;4;2;1;3"));  // PostgreSQL: NULLs sort first under DESC
+#endif
+#ifndef SQL_DIALECT_POSTGRESQL  // PostgreSQL sorts NULL as larger than any value
     CHECK_EQ(tst::flatten(db.exec("SELECT id FROM staff ORDER BY dept, pay DESC")),
              std::string("5;2;1;4;3"));
+#else
+    CHECK_EQ(tst::flatten(db.exec("SELECT id FROM staff ORDER BY dept, pay DESC")),
+             std::string("2;1;4;3;5"));
+#endif
     CHECK_EQ(tst::flatten(db.exec("SELECT id FROM staff ORDER BY id LIMIT 2")),
              std::string("1;2"));
     CHECK_EQ(tst::flatten(db.exec("SELECT id FROM staff ORDER BY id LIMIT 2 OFFSET 3")),
@@ -125,7 +137,7 @@ TEST(evaluatesArithmeticAndConcatenation)
     CHECK_EQ(tst::only(db.exec("SELECT -pay FROM staff WHERE id = 1")), std::string("-100"));
     CHECK_EQ(tst::only(db.exec("SELECT name || '@' || dept FROM staff WHERE id = 1")),
              std::string("ada@eng"));
-#ifndef SQL_DIALECT_MSSQL  // an error in Transact-SQL
+#if !defined(SQL_DIALECT_MSSQL) && !defined(SQL_DIALECT_POSTGRESQL)  // an error in Transact-SQL and PostgreSQL
     CHECK(db.exec("SELECT 1 / 0 FROM staff WHERE id = 1")[0][0].isNull());
 #endif
 }
@@ -221,11 +233,20 @@ TEST(order_by_sorts_every_storage_class_nulls_placement_and_collation)
             " (15, 'a' || char(0) || 'b')");
     auto ids = [&](const std::string& order) { return tst::flatten(db.exec("SELECT id FROM m ORDER BY " + order)); };
     // NULL, numbers (an integer and a real compared exactly), text, blobs; ties in arrival order
+#ifndef SQL_DIALECT_POSTGRESQL
     CHECK_EQ(ids("v"), std::string("1;13;5;2;4;7;12;9;14;10;8;15;3;11;6"));
     CHECK_EQ(ids("v DESC"), std::string("6;11;3;15;8;10;14;9;12;7;2;4;5;1;13"));
+#else  // PostgreSQL: NULL is larger than any value
+    CHECK_EQ(ids("v"), std::string("5;2;4;7;12;9;14;10;8;15;3;11;6;1;13"));
+    CHECK_EQ(ids("v DESC"), std::string("1;13;6;11;3;15;8;10;14;9;12;7;2;4;5"));
+#endif
     CHECK_EQ(ids("v DESC NULLS FIRST"), std::string("1;13;6;11;3;15;8;10;14;9;12;7;2;4;5"));
     CHECK_EQ(ids("v NULLS LAST"), std::string("5;2;4;7;12;9;14;10;8;15;3;11;6;1;13"));
+#ifndef SQL_DIALECT_POSTGRESQL  // PostgreSQL sorts NULL as larger than any value
     CHECK_EQ(ids("v COLLATE NOCASE"), std::string("1;13;5;2;4;7;12;9;14;8;15;3;10;11;6"));
+#else
+    CHECK_EQ(ids("v COLLATE NOCASE"), std::string("5;2;4;7;12;9;14;8;15;3;10;11;6;1;13"));
+#endif
     // two terms, the second deciding within the first; a LIMIT settles only the head
     CHECK_EQ(ids("typeof(v) DESC, v DESC LIMIT 4"), std::string("3;15;8;10"));
     CHECK_EQ(ids("typeof(v), id DESC LIMIT 3 OFFSET 1"), std::string("6;9;5"));

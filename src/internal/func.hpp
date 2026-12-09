@@ -204,6 +204,9 @@ std::unique_ptr<TableFunctionCursor> makeOpenJson(std::vector<OpenJsonColumn> co
 void registerDateFunctions(FunctionRegistry& r);       // func_date.cpp
 void registerPrintfFunctions(FunctionRegistry& r);     // func_printf.cpp
 void registerTsqlFunctions(FunctionRegistry& r);       // func_tsql.cpp (SQL_DIALECT=mssql)
+void registerPgFunctions(FunctionRegistry& r);         // func_pg.cpp (SQL_DIALECT=postgresql)
+/// PostgreSQL: the SQLSTATE of an error of the engine.
+std::string pgSqlState(const Error& e);
 
 /// SQLite's printf, shared by printf()/format() and anything else that wants
 /// it. `argv` supplies the arguments for the conversions after the format.
