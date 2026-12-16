@@ -23,6 +23,7 @@
 #include <regex>
 #include <thread>
 
+#include "base/overflow.hpp"
 #include "internal/catalog.hpp"
 #include "internal/exec.hpp"
 #include "internal/func.hpp"
@@ -2676,7 +2677,7 @@ void fnNextval(FuncContext& ctx, int, Args argv, Value& out)
         const auto [at, called] = cat.sequenceValue(*q);
         v = at;
         if (called) {
-            const bool over = __builtin_add_overflow(at, q->increment, &v);
+            const bool over = base::addOverflow(at, q->increment, &v);
             if (q->increment > 0 && (over || v > q->maxValue)) {
                 if (!q->cycle)
                     fail("nextval: reached maximum value of sequence \"" + q->name + "\" (" +
@@ -4306,7 +4307,7 @@ public:
             rcur_ = rstart_ + rstep_ * double(k_);
             done_ = rstep_ > 0 ? rcur_ > rstop_ : rcur_ < rstop_;
         } else {
-            if (__builtin_add_overflow(icur_, istep_, &icur_)) {
+            if (base::addOverflow(icur_, istep_, &icur_)) {
                 done_ = true;
                 return;
             }
