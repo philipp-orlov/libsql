@@ -591,12 +591,13 @@ void fnNow(FuncContext& ctx, int, Args, Value& out)
 
 void fnEomonth(FuncContext& ctx, int argc, Args argv, Value& out)
 {
+    // An omitted offset is zero; an offset given as NULL makes the result NULL, as in T-SQL.
     Parts p;
-    if (!partsOf(ctx, *argv[0], p)) {
+    if ((argc > 1 && argv[1]->isNull()) || !partsOf(ctx, *argv[0], p)) {
         out.setNull();
         return;
     }
-    const std::int64_t months = p.year * 12 + (p.month - 1) + (argc > 1 && !argv[1]->isNull() ? toInt64(*argv[1]) : 0);
+    const std::int64_t months = p.year * 12 + (p.month - 1) + (argc > 1 ? toInt64(*argv[1]) : 0);
     const std::int64_t year = floorDiv(months, 12), month = months - year * 12 + 1;
     char buf[32];
     std::snprintf(buf, sizeof buf, "%04d-%02d-%02d", int(year), int(month), daysIn(year, month));

@@ -67,6 +67,14 @@ TEST(dateFunctions)
                              "DATEPART(dw, '2024-07-04'), DATENAME(month, '2024-07-04'), DATENAME(weekday, '2024-07-04')")),
              "2024|7|4|3|5|July|Thursday");
     CHECK_EQ(only(db.exec("SELECT EOMONTH('2024-02-10')")), "2024-02-29");
+    CHECK_EQ(only(db.exec("SELECT EOMONTH('2024-02-10', 0)")), "2024-02-29");
+    CHECK_EQ(only(db.exec("SELECT EOMONTH('2024-02-10', 1)")), "2024-03-31");
+    CHECK_EQ(only(db.exec("SELECT EOMONTH('2024-02-10', -1)")), "2024-01-31");
+    CHECK_EQ(only(db.exec("SELECT EOMONTH('2024-02-10', -14)")), "2022-12-31");
+    CHECK_EQ(flatten(db.exec("SELECT EOMONTH('2024-02-10', NULL)")), "NULL");
+    CHECK_EQ(flatten(db.exec("DECLARE @n INT; SELECT EOMONTH('2024-02-10', @n)")), "NULL");
+    CHECK_EQ(flatten(db.exec("SELECT EOMONTH(NULL)")), "NULL");
+    CHECK_EQ(flatten(db.exec("SELECT EOMONTH(NULL, 1)")), "NULL");
     CHECK_EQ(only(db.exec("SELECT CAST('2024-07-04 10:20:30' AS DATE)")), "2024-07-04");
     CHECK_EQ(only(db.exec("SELECT LEN(GETDATE())")), "23");
 }
