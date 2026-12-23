@@ -61,6 +61,7 @@ struct OpenOptions
 {
     std::uint64_t maxSize = 64ull << 30;
     nosql::Durability durability = nosql::Durability::Safe;
+    bool flushDriveCache = true;
     bool cacheReads = true;
     std::chrono::milliseconds revalidate{60000};
     std::size_t statementCache = 32;
@@ -126,6 +127,7 @@ std::unique_ptr<StoreHandle> openFile(const std::string& name, const std::filesy
                                  .readOnly(readOnly)
                                  .createIfMissing(create)
                                  .sync(o.durability)
+                                 .flushDriveCache(o.flushDriveCache)
                                  .cacheReadChecksums(o.cacheReads)
                                  .revalidateAfter(o.revalidate)
                                  .spillDirtyPages(false);
@@ -2055,6 +2057,7 @@ Database Database::Options::open(const std::filesystem::path& path) const
 {
     auto impl = std::make_shared<internal::DatabaseImpl>();
     impl->options.maxSize = maxSize_;
+    impl->options.flushDriveCache = flushDriveCache_;
     impl->options.durability = durabilitySet_
                                    ? durability_
                                    : (durable_ ? nosql::Durability::Safe : nosql::Durability::None);
@@ -2378,7 +2381,8 @@ void Database::createFunction(std::string_view name, int argCount, ScalarFunctio
         throw Error(ErrorCode::InvalidArgument, "createFunction needs a function");
     auto user = std::make_shared<internal::UserFunction>();
     user->scalar = std::move(fn);
-    internal::addUserFunction(d.conn, name, argCount, std::move(user), options.deterministic ? internal::kDeterministic : 0u);
+    internal::addUserFunction(d.conn, name, argCount, std::move(user),
+                              (options.deterministic ? internal::kDeterministic : 0u) | (options.directOnly ? internal::kDirectOnly : 0u));
 }
 
 void Database::createAggregate(std::string_view name, int argCount, AggregateFactory make, FunctionOptions options)
@@ -2389,7 +2393,7 @@ void Database::createAggregate(std::string_view name, int argCount, AggregateFac
     auto user = std::make_shared<internal::UserFunction>();
     user->aggregate = std::move(make);
     internal::addUserFunction(d.conn, name, argCount, std::move(user),
-                              (options.deterministic ? internal::kDeterministic : 0u) |
+                              (options.deterministic ? internal::kDeterministic : 0u) | (options.directOnly ? internal::kDirectOnly : 0u) |
                                   (options.window ? internal::kInvertible : internal::kNoWindow));
 }
 

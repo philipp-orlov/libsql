@@ -630,7 +630,7 @@
                 fail();
         }
         ++at_;
-        if (cur().isPunct("(") && !t.quoted)
+        if (cur().isPunct("("))
             return functionCall(t.text, begin);
         ExprPtr e = makeExpr(ExprKind::Column);
         e->name = t.text;

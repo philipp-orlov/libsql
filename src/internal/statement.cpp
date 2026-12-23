@@ -756,6 +756,9 @@ struct DeletePlan final : ExecPlan
     std::string key;
     /// The scan decodes only what finds and removes a row (keyColumns).
     bool partialRows = false;
+    /// DELETE FROM t with nothing else. SQLite empties a table without triggers in one step, which its update hook
+    /// does not hear of.
+    bool everything = false;
 
     std::int64_t run(Ctx& c, ResultBuilder* out) override
     {
@@ -781,7 +784,7 @@ struct DeletePlan final : ExecPlan
                     !writer->loadStored(*tp, c, key, tp->oldBase))
                     continue;  // already gone (a trigger or cascade removed it)
             }
-            if (writer->remove(*tp, c, key)) {
+            if (writer->remove(*tp, c, key, true, reload || !everything)) {
                 ++changes;
                 emitReturning(returning, c, out);
             }
@@ -807,6 +810,7 @@ std::unique_ptr<ExecPlan> planDelete(Program& p, Session& s, Scope* outer)
     plan->tp = &plan->writer->plan(*t, store);
     const std::string alias = st.alias.empty() ? t->name : st.alias;
     std::vector<FromItem> none;
+    plan->everything = !st.where && !st.limit && st.returning.empty();
     plan->scan = planScan(p, pl, *t, alias, none, st.where, nullptr, st.order, st.limit, st.offset, outer, store,
                           st.indexedBy, st.notIndexed, st.with);
     planReturning(pl, st.returning, *t, plan->tp->oldBase, alias, p.text, outer, plan->returning);

@@ -834,6 +834,7 @@ void Writer::runTriggerBody(TriggerPlan& tr, TablePlan& tp, Ctx& c)
             auto prog = std::make_unique<Program>();
             prog->text = tr.trigger->sql;
             Planner pl(*prog, *c.session);
+            pl.setInSchema();
             std::vector<SourceNode> sources;
             makeScope(*prog, pl, sources, inst->whenNew, inst->whenOld);
             Scope scope;
@@ -1296,7 +1297,7 @@ bool Writer::insert(TablePlan& tp, Ctx& c, Conflict mode, std::vector<UpsertPlan
         if (m == Conflict::Replace) {
             const std::string existing = key;
             if (loadStored(tp, c, existing, tp.oldBase))
-                remove(tp, c, existing, c.session->conn->recursiveTriggers);
+                remove(tp, c, existing, c.session->conn->recursiveTriggers, false);
             storageKey(tp, c, tp.newBase, key);
         } else {
             std::vector<int> cols = t.primaryKey;
@@ -1322,7 +1323,7 @@ bool Writer::insert(TablePlan& tp, Ctx& c, Conflict mode, std::vector<UpsertPlan
             if (m == Conflict::Replace) {
                 const std::string existing = other;
                 if (loadStored(tp, c, existing, tp.oldBase))
-                    remove(tp, c, existing, c.session->conn->recursiveTriggers);
+                    remove(tp, c, existing, c.session->conn->recursiveTriggers, false);
                 continue;
             }
             // SQLite reports a key collision before a UNIQUE one.
@@ -1416,7 +1417,7 @@ bool Writer::update(TablePlan& tp, Ctx& c, Conflict mode, const std::string& old
             std::vector<Value> saved(c.slots + tp.oldBase, c.slots + tp.oldBase + t.width());
             const std::string victim = key;
             if (loadStored(tp, c, victim, tp.oldBase))
-                remove(tp, c, victim, c.session->conn->recursiveTriggers);
+                remove(tp, c, victim, c.session->conn->recursiveTriggers, false);
             for (std::size_t i = 0; i < saved.size(); ++i)
                 c.slots[tp.oldBase + i] = saved[i];
             storageKey(tp, c, tp.newBase, key);
@@ -1449,7 +1450,7 @@ bool Writer::update(TablePlan& tp, Ctx& c, Conflict mode, const std::string& old
                 std::vector<Value> saved(c.slots + tp.oldBase, c.slots + tp.oldBase + t.width());
                 const std::string victim = other;
                 if (loadStored(tp, c, victim, tp.oldBase))
-                    remove(tp, c, victim, c.session->conn->recursiveTriggers);
+                    remove(tp, c, victim, c.session->conn->recursiveTriggers, false);
                 for (std::size_t i = 0; i < saved.size(); ++i)
                     c.slots[tp.oldBase + i] = saved[i];
                 continue;
@@ -1487,7 +1488,7 @@ bool Writer::update(TablePlan& tp, Ctx& c, Conflict mode, const std::string& old
 
 // ------------------------------------------------------------- DELETE ----
 
-bool Writer::remove(TablePlan& tp, Ctx& c, const std::string& key, bool fireTriggers)
+bool Writer::remove(TablePlan& tp, Ctx& c, const std::string& key, bool fireTriggers, bool report)
 {
     const Table& t = *tp.table;
     Catalog& cat = c.session->catalog(tp.store);
@@ -1518,7 +1519,7 @@ bool Writer::remove(TablePlan& tp, Ctx& c, const std::string& key, bool fireTrig
     cat.rows(t).erase(sliceOf(key));
     if (t.hasRowid())
         cat.rowidRemoved(t, c.slots[tp.oldBase + t.columns.size()].integer());
-    if (c.session->conn && c.session->conn->updateHook && t.hasRowid())
+    if (report && c.session->conn && c.session->conn->updateHook && t.hasRowid())
         c.session->conn->updateHook(2, c.session->stores[tp.store].name, t.name,
                                     c.slots[tp.oldBase + t.columns.size()].integer());
     if (fkEnabled(c))

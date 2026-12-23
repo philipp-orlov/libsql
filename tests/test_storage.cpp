@@ -194,6 +194,22 @@ int main()
     return tst::runAll("storage");
 }
 
+TEST(pragma_fullfsync_sets_whether_a_commit_empties_the_drive_cache)
+{
+    tst::Scratch s("fullfsync");
+    sql::Database db = s.open();
+    CHECK_EQ(tst::only(db.exec("PRAGMA fullfsync")), std::string("1"));
+    db.exec("PRAGMA fullfsync = OFF");
+    CHECK_EQ(tst::only(db.exec("PRAGMA fullfsync")), std::string("0"));
+    CHECK(!db.env().flushDriveCache());
+    db.exec("CREATE TABLE t(a); INSERT INTO t VALUES (1)");
+    CHECK_EQ(db.env().stats().durableTxn, db.env().stats().lastTxn);
+    sql::Database off = sql::Database::configure().flushDriveCache(false).open(s.file("off.sqldb"));
+    CHECK_EQ(tst::only(off.exec("PRAGMA fullfsync")), std::string("0"));
+    off.exec("PRAGMA fullfsync = 1");
+    CHECK(off.env().flushDriveCache());
+}
+
 TEST(pragma_synchronous_sets_when_commits_reach_the_disk)
 {
     tst::Scratch s("synchronous");

@@ -693,6 +693,8 @@ struct FunctionOptions
     bool deterministic = false;
     /// The aggregate also works with OVER: result() can run more than once and inverse() is implemented.
     bool window = false;
+    /// Only SQL given to the handle can call the function: a view or a trigger that names it fails.
+    bool directOnly = false;
 };
 
 /// Negative, zero or positive as `a` sorts before, with or after `b`. It must be a total order, and the same one
@@ -706,7 +708,8 @@ enum class RowChange
     Delete,
 };
 
-/// Called after each row a statement writes to a rowid table. It must not use the database.
+/// Called after each row a statement writes to a rowid table. As with SQLite, not for a row that REPLACE removes, and not
+/// for DELETE without WHERE on a table with no triggers and no foreign keys to it. It must not use the database.
 using UpdateHook = std::function<void(RowChange change, std::string_view schema, std::string_view table, std::int64_t rowid)>;
 
 /// The database: one libnosql store holding the catalog, the table data and
@@ -758,6 +761,13 @@ public:
         {
             durability_ = mode;
             durabilitySet_ = true;
+            return *this;
+        }
+        /// Whether a commit empties the drive's own cache on macOS (nosql::Env::Options::flushDriveCache). On by
+        /// default; off, a power loss can lose the newest commits. PRAGMA fullfsync changes it on an open database.
+        Options& flushDriveCache(bool on = true)
+        {
+            flushDriveCache_ = on;
             return *this;
         }
         /// libnosql's sync interval for Durability::Lazy (one second by
@@ -911,6 +921,7 @@ public:
         bool durable_ = true;
         bool cacheReads_ = true;
         std::chrono::milliseconds revalidateAfter_{60000};
+        bool flushDriveCache_ = true;
         bool durabilitySet_ = false;
         nosql::Durability durability_{};
         std::chrono::milliseconds syncInterval_{-1};  ///< negative: libnosql's default

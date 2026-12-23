@@ -108,6 +108,8 @@ public:
     /// Finds a table by optionally qualified name; null if none.
     const Table* findTable(std::string_view schema, std::string_view name, std::size_t& store);
     Session& session() noexcept { return session_; }
+    /// What is planned is a part of the schema: no kDirectOnly function (the WHEN clause of a trigger).
+    void setInSchema() noexcept { inSchema_ = true; }
     Program& program() noexcept { return prog_; }
     /// The text an expression's spans index into, for the scope being planned.
     ExprPtr copyExpr(const Expr& e, std::string_view text);
@@ -151,6 +153,9 @@ private:
     void resolveColumn(ExprPtr& e, Scope& scope, unsigned flags);
     void resolveFunction(ExprPtr& e, Scope& scope, unsigned flags);
     void resolveWindow(Expr& e, Scope& scope, unsigned flags);
+    /// Fails for a kDirectOnly function in the body of a view or a trigger.
+    void checkDirect(const FunctionDef& def, const std::string& name, const Scope& scope) const;
+    bool inSchema_ = false;
     void planSubqueryExpr(Expr& e, Scope& scope);
     void addSource(FromItem& item, CorePlan& core, Scope& scope);
     SubqueryPlan* planCte(CteDef& d, Scope& scope);

@@ -754,7 +754,10 @@ meta); with an older one, `None` leaves meta and data pages unordered on the
 device, so do not open a store that must survive a power cut with
 `durable(false)` there. `durability(mode)` takes any `nosql::Durability` value
 (`Safe`, `NoMetaSync`, `None`, `Lazy`, ...) and wins over `durable`;
-`syncInterval` is the interval of `Lazy`.
+`syncInterval` is the interval of `Lazy`. `flushDriveCache(false)` ends a commit
+on macOS with a write barrier and not with a flush of the drive's own cache: a
+power loss can then lose the newest commits. `PRAGMA fullfsync` reads and sets
+this on an open database, for all its handles.
 
 `PRAGMA synchronous` changes the durability of an open database, for all its
 handles. `FULL` and `EXTRA` are `Safe`. `NORMAL` and `OFF` are `Lazy` with a

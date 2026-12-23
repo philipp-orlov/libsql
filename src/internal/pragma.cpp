@@ -394,6 +394,15 @@ PragmaResult runPragma(Session& s, const std::string& schema, const std::string&
         single(Value("normal"));
         return r;
     }
+    if (name == "fullfsync") {
+        // Whether a commit empties the drive's own cache (macOS), for the store and all its handles.
+        nosql::Env* env = s.stores[storeIdx].env;
+        if (!value)
+            single(Value(std::int64_t(env && env->flushDriveCache() ? 1 : 0)));
+        else if (env && !conn.queryOnly)
+            env->setFlushDriveCache(flagValue(*value));
+        return r;
+    }
     if (name == "synchronous") {
         // FULL and EXTRA: each commit is flushed (Safe). NORMAL and OFF: commits are flushed
         // together, one time in each sync interval (Lazy). A store opened with another mode
@@ -495,8 +504,7 @@ PragmaResult runPragma(Session& s, const std::string& schema, const std::string&
         return r;
     }
     if (name == "auto_vacuum" || name == "secure_delete" ||
-        name == "cell_size_check" || name == "checkpoint_fullfsync" || name == "fullfsync" ||
-        name == "count_changes" || name == "empty_result_callbacks" || name == "full_column_names" ||
+        name == "cell_size_check" || name == "checkpoint_fullfsync" || name == "count_changes" || name == "empty_result_callbacks" || name == "full_column_names" ||
         name == "read_uncommitted" || name == "writable_schema") {
         if (name == "writable_schema" && value && flagValue(*value))
             throw Error(ErrorCode::Unsupported, "PRAGMA writable_schema is not supported");

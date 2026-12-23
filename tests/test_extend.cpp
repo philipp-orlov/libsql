@@ -88,6 +88,15 @@ TEST(scalar_function)
     CHECK_EQ(tst::flatten(db.exec("SELECT type FROM pragma_function_list WHERE name = 'twice'")), std::string("s"));
 }
 
+TEST(function_with_a_quoted_name)
+{
+    tst::Scratch s("extend");
+    Database db = s.open();
+    db.createFunction("two words", 1, [](const Value* const* args, int, Value& out) { out = *args[0]; });
+    CHECK_EQ(tst::only(db.exec("SELECT \"two words\"(7) + \"abs\"(-1)")), std::string("8"));
+    CHECK_THROWS(db.exec("SELECT \"no such\"(1)"), ErrorCode::Unsupported);
+}
+
 TEST(function_replaces_and_goes)
 {
     tst::Scratch s("extend");
@@ -311,6 +320,31 @@ TEST(collation_registered_after_the_open)
     CHECK_EQ(tst::flatten(db.exec("SELECT a FROM t ORDER BY a")), std::string("c;aa;bbb"));
 }
 
+TEST(direct_only_function_not_in_views_and_triggers)
+{
+    tst::Scratch s("extend");
+    Database db = s.open();
+    FunctionOptions direct;
+    direct.directOnly = true;
+    db.createFunction("direct", 0, [](const Value* const*, int, Value& out) { out = Value(std::int64_t(1)); }, direct);
+    db.createFunction("open", 0, [](const Value* const*, int, Value& out) { out = Value(std::int64_t(2)); });
+    db.exec("CREATE TABLE t(a)");
+    db.exec("CREATE TABLE log(a)");
+    db.exec("CREATE VIEW v AS SELECT direct() AS a");
+    db.exec("CREATE VIEW n AS SELECT a FROM (SELECT direct() AS a)");
+    db.exec("CREATE VIEW ok AS SELECT open() AS a");
+    CHECK_EQ(tst::only(db.exec("SELECT direct() + (SELECT a FROM ok)")), std::string("3"));
+    CHECK_THROWS(db.exec("SELECT a FROM v"), ErrorCode::InvalidArgument);
+    CHECK_THROWS(db.exec("SELECT a FROM n"), ErrorCode::InvalidArgument);
+    CHECK_EQ(tst::only(db.exec("SELECT direct()")), std::string("1"));
+    db.exec("CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES (direct()); END");
+    CHECK_THROWS(db.exec("INSERT INTO t VALUES (1)"), ErrorCode::InvalidArgument);
+    db.exec("DROP TRIGGER tr");
+    db.exec("CREATE TRIGGER tr AFTER INSERT ON t WHEN direct() = 1 BEGIN INSERT INTO log VALUES (1); END");
+    CHECK_THROWS(db.exec("INSERT INTO t VALUES (1)"), ErrorCode::InvalidArgument);
+    CHECK_EQ(tst::only(db.exec("SELECT count(*) FROM t")), std::string("0"));
+}
+
 TEST(update_hook_reports_each_row)
 {
     tst::Scratch s("extend");
@@ -326,6 +360,16 @@ TEST(update_hook_reports_each_row)
     db.exec("DELETE FROM t WHERE id = 5");
     db.exec("INSERT INTO w VALUES ('k', 1)");
     CHECK_EQ(seen, std::string("Imain.t:5 Imain.t:6 Umain.t:6 Dmain.t:5 "));
+    seen.clear();
+    db.exec("INSERT OR REPLACE INTO t VALUES (6, 'd')");
+    db.exec("DELETE FROM t");
+    CHECK_EQ(seen, std::string("Imain.t:6 "));
+    CHECK_EQ(tst::only(db.exec("SELECT count(*) FROM t")), std::string("0"));
+    seen.clear();
+    db.exec("INSERT INTO t VALUES (7, 'e')");
+    db.exec("DELETE FROM t RETURNING id");
+    CHECK_EQ(seen, std::string("Imain.t:7 Dmain.t:7 "));
+    seen = "Imain.t:5 Imain.t:6 Umain.t:6 Dmain.t:5 ";
     db.setUpdateHook(nullptr);
     db.exec("INSERT INTO t VALUES (9, 'z')");
     CHECK_EQ(seen, std::string("Imain.t:5 Imain.t:6 Umain.t:6 Dmain.t:5 "));

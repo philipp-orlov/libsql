@@ -93,6 +93,7 @@ enum FunctionFlag : unsigned
     kNeedsCollation = 1u << 2,  ///< reads ctx.collation
     kSubtypeAware = 1u << 3,    ///< reads or sets value subtypes (JSON)
     kNoWindow = 1u << 4,        ///< an aggregate that gives its result once: not usable with OVER
+    kDirectOnly = 1u << 5,      ///< not usable in the schema: views and triggers
 };
 
 /// A function of the caller's (Database::createFunction, createAggregate): one of the two is set.

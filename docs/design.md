@@ -1745,7 +1745,7 @@ Store-reporting pragmas derive values from libnosql where possible:
 `synchronous` reads and sets the durability of the store (`nosql::Env::setDurability`): 2 is `Safe`, 1 and 0
 are `Lazy` with the store's sync thread. The change needs the write slot. With no transaction open on the store
 the pragma makes it at once; else it is kept in `ConnectionState::pendingDurability` and made in
-`TxnImpl::release()`. `wal_checkpoint` calls `Env::sync`.
+`TxnImpl::release()`. `wal_checkpoint` calls `Env::sync`. `fullfsync` reads and sets `Env::flushDriveCache`, at once.
 
 A statement that reads one row by its whole key (`SourceNode::pointGet`) reads it with `nosql::Db::get` and
 opens no cursor. A second open of the source in one run is a join's probe, and uses the cursor.

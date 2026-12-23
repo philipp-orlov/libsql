@@ -27,6 +27,7 @@ short lists; this document has the reasons.
 | `PRAGMA journal_mode` | changes the journal | accepted; reports `wal`; nothing to do |
 | `PRAGMA wal_checkpoint` | copies the log into the file | puts every commit on the disk (`nosql::Env::sync`) |
 | `PRAGMA synchronous` | for one connection; `NORMAL` in WAL mode loses commits only at a power loss | for the store and all its handles; `FULL`, `EXTRA`: each commit is flushed; `NORMAL`, `OFF`: one flush in each sync interval (1 second), and a crash of the process can also lose that interval |
+| `PRAGMA fullfsync` | macOS: off; on, a commit empties the drive's cache | the same, for the store and all its handles; on unless `Options::flushDriveCache(false)` |
 | `VACUUM` | rebuilds the file in place | compacts nothing in place; `VACUUM INTO` copies |
 | `sqlite_schema.rootpage` | root page number | the id of the object |
 | `sqlite_sequence` | a table that SQL can write | kept in the catalog; SQL reads it and cannot write it |

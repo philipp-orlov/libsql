@@ -150,7 +150,8 @@ public:
     bool update(TablePlan& tp, Ctx& c, Conflict mode, const std::string& oldKey,
                 const std::vector<int>* changed, bool fireTriggers = true);
     /// Deletes the row under `key` whose values are in slots[oldBase...].
-    bool remove(TablePlan& tp, Ctx& c, const std::string& key, bool fireTriggers = true);
+    /// `report`: the update hook hears of it (not of a row that REPLACE removes).
+    bool remove(TablePlan& tp, Ctx& c, const std::string& key, bool fireTriggers = true, bool report = true);
 
     /// Loads the row stored under `key` into slots[base...] of `tp`'s table.
     bool loadStored(TablePlan& tp, Ctx& c, std::string_view key, std::size_t base);

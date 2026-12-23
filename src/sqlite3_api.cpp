@@ -1009,6 +1009,7 @@ int createFunction(sqlite3* db, const char* name, int argCount, int textRep, std
     sql::FunctionOptions options;
     options.deterministic = (textRep & SQLITE_DETERMINISTIC) != 0;
     options.window = cb->value != nullptr;
+    options.directOnly = (textRep & SQLITE_DIRECTONLY) != 0;
     return guarded(db, [&] {
         if (remove) {
             db->db.removeFunction(name, argCount);

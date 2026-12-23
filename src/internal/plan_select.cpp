@@ -769,6 +769,17 @@ void Planner::resolveColumn(ExprPtr& ep, Scope& scope, unsigned flags)
     noColumn(e.describe());
 }
 
+void Planner::checkDirect(const FunctionDef& def, const std::string& name, const Scope& scope) const
+{
+    if (!(def.flags & kDirectOnly))
+        return;
+    bool schema = inSchema_ || !viewsInProgress_.empty();
+    for (const Scope* s = &scope; s && !schema; s = s->parent)
+        schema = s->trigger;
+    if (schema)
+        error("unsafe use of " + name + "()");
+}
+
 void Planner::resolveFunction(ExprPtr& ep, Scope& scope, unsigned flags)
 {
     Expr& e = *ep;
@@ -792,6 +803,7 @@ void Planner::resolveFunction(ExprPtr& ep, Scope& scope, unsigned flags)
         error("wrong number of arguments to function " + e.name + "()");
     if ((flags & kOnlyDeterministic) && !(def->flags & kDeterministic))
         error("non-deterministic functions prohibited in this context");
+    checkDirect(*def, e.name, scope);
     if (def->aggregate) {
         if (flags & kInAggregate)
             error("misuse of aggregate function " + e.name + "()");
@@ -909,6 +921,7 @@ void Planner::resolveWindow(Expr& e, Scope& scope, unsigned flags)
         }
         if (!def->aggregate || (def->flags & kNoWindow))
             error(e.name + "() may not be used as a window function");
+        checkDirect(*def, e.name, scope);
         if (e.distinct)
             error("DISTINCT is not supported for window functions");
         w.def = def;
