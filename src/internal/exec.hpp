@@ -28,6 +28,7 @@
 
 #include "internal/ast.hpp"
 #include "internal/catalog.hpp"
+#include "internal/encoding.hpp"
 #include "internal/flat_hash.hpp"
 #include "internal/func.hpp"
 #include "sql/json.hpp"
@@ -41,7 +42,7 @@ inline std::uint64_t nextRun() noexcept
 {
     static std::atomic<std::uint64_t> blocks{0};
     thread_local std::uint64_t next = 0, end = 0;
-    if (next == end) [[unlikely]] {
+    if (SQL_UNLIKELY(next == end)) {
         next = (blocks.fetch_add(1, std::memory_order_relaxed) << 32) | 1;
         end = next - 1 + (std::uint64_t(1) << 32);
     }

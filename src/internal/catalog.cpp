@@ -760,7 +760,7 @@ namespace {
 
 const nosql::Db& Catalog::rows(const Table& t)
 {
-    if (t.position >= schema_->tables.size() || schema_->tables[t.position].get() != &t) [[unlikely]]
+    if (SQL_UNLIKELY(t.position >= schema_->tables.size() || schema_->tables[t.position].get() != &t))
         replacedSchema("table", t.name);
     if (tableHandles_.size() < schema_->tables.size())
         tableHandles_.resize(schema_->tables.size());
@@ -774,7 +774,7 @@ const nosql::Db& Catalog::rows(const Table& t)
 
 const nosql::Db& Catalog::entries(const Index& ix)
 {
-    if (ix.position >= schema_->indexes.size() || schema_->indexes[ix.position].get() != &ix) [[unlikely]]
+    if (SQL_UNLIKELY(ix.position >= schema_->indexes.size() || schema_->indexes[ix.position].get() != &ix))
         replacedSchema("index", ix.name);
     if (indexHandles_.size() < schema_->indexes.size())
         indexHandles_.resize(schema_->indexes.size());
@@ -789,7 +789,7 @@ const nosql::Db& Catalog::entries(const Index& ix)
 
 Catalog::RowidState& Catalog::rowidState(const Table& t)
 {
-    if (t.position >= schema_->tables.size() || schema_->tables[t.position].get() != &t) [[unlikely]]
+    if (SQL_UNLIKELY(t.position >= schema_->tables.size() || schema_->tables[t.position].get() != &t))
         replacedSchema("table", t.name);
     if (rowids_.size() < schema_->tables.size())
         rowids_.resize(schema_->tables.size());

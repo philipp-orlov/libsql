@@ -35,6 +35,13 @@
 #define SQL_ALWAYS_INLINE inline
 #endif
 
+/// For conditions that are hardly ever true. ([[unlikely]] is C++20.)
+#if defined(__GNUC__) || defined(__clang__)
+#define SQL_UNLIKELY(condition) __builtin_expect(static_cast<bool>(condition), false)
+#else
+#define SQL_UNLIKELY(condition) static_cast<bool>(condition)
+#endif
+
 namespace sql::internal {
 
 inline std::string_view viewOf(nosql::Slice s) noexcept

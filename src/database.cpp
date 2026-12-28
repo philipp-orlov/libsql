@@ -1729,7 +1729,7 @@ namespace {
 /// Called on every bind and run: in line, with its error out of the way.
 inline internal::StatementImpl& live(const std::shared_ptr<internal::StatementImpl>& impl)
 {
-    if (!impl) [[unlikely]]
+    if (SQL_UNLIKELY(!impl))
         notPrepared();
     return *impl;
 }
@@ -1862,14 +1862,14 @@ namespace {
 
 Statement& Statement::bind(std::size_t index, Value value)
 {
-    if (remote_) [[unlikely]] {
+    if (SQL_UNLIKELY(remote_)) {
         if (index < 1 || index > remote_->bound.size())
             noParameter(index, remote_->bound.size());
         remote_->bound[index - 1] = std::move(value);
         return *this;
     }
     internal::StatementImpl& s = live(impl_);
-    if (index < 1 || index > s.bound.size()) [[unlikely]]
+    if (SQL_UNLIKELY(index < 1 || index > s.bound.size()))
         noParameter(index, s.bound.size());
     s.bound[index - 1] = std::move(value);
     return *this;
@@ -1877,13 +1877,13 @@ Statement& Statement::bind(std::size_t index, Value value)
 
 Value& Statement::parameter(std::size_t index)
 {
-    if (remote_) [[unlikely]] {
+    if (SQL_UNLIKELY(remote_)) {
         if (index < 1 || index > remote_->bound.size())
             noParameter(index, remote_->bound.size());
         return remote_->bound[index - 1];
     }
     internal::StatementImpl& s = live(impl_);
-    if (index < 1 || index > s.bound.size()) [[unlikely]]
+    if (SQL_UNLIKELY(index < 1 || index > s.bound.size()))
         noParameter(index, s.bound.size());
     return s.bound[index - 1];
 }
