@@ -234,6 +234,8 @@ public:
             memTables_[body_.returnTable] = MemTable{0, body_.returnColumns, {}};
     }
 
+    void typed(bool on) { typed_ = kPostgresql && on; }
+
     ParsedBatch all()
     {
         if (kMssql)
@@ -766,6 +768,7 @@ private:
     int selectNest_ = 0;
     bool into_ = false;
     bool intoTemp_ = false;
+    bool typed_ = false;   ///< ParseOptions::typed
     bool writes_ = false;  ///< the statement being read calls a function that writes (nextval)
     std::uint32_t pgStoredEnd_ = 0;  ///< PostgreSQL: where the text of CREATE TABLE that the catalog keeps ends
     std::string intoSchema_, intoName_;
@@ -777,9 +780,10 @@ private:
 
 }  // namespace
 
-ParsedBatch parse(std::string_view text, const BodyKind* body)
+ParsedBatch parse(std::string_view text, const BodyKind* body, const ParseOptions& options)
 {
     Parser p(text);
+    p.typed(options.typed);
     if (body)
         p.bodyKind(*body);
     return p.all();

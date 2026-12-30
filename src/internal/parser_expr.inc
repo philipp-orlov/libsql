@@ -409,7 +409,13 @@
             BinaryOp op;
             if (acceptPunct("*"))
                 op = BinaryOp::Mul;
-            else if (acceptPunct("/"))
+            else if (typed_ && cur().isPunct("/") && peek().isPunct("/")) {
+                // a // b: the integer quotient.
+                at_ += 2;
+                const std::uint32_t begin = e->begin;
+                e = pgCallOf("div", begin, std::move(e), concat());
+                continue;
+            } else if (acceptPunct("/"))
                 op = BinaryOp::Div;
             else if (acceptPunct("%"))
                 op = BinaryOp::Mod;
@@ -812,7 +818,7 @@
     ExprPtr functionCall(const std::string& fname, std::uint32_t begin)
     {
         // A Transact-SQL build also has the functions of the database, which the planner finds.
-        if (!kStoredFunctions && !knownFunction(fname))
+        if (!kStoredFunctions && !typed_ && !knownFunction(fname))
             throw Error(ErrorCode::Unsupported, "no such function: " + fname);
         expectPunct("(");
         // nextval() and setval() write: the statement that calls one needs a write transaction.

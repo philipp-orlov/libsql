@@ -20,7 +20,7 @@
             return false;
         if (t.isKeyword("WINDOW") && peek().kind == Tok::Identifier && peek(2).isKeyword("AS"))
             return false;
-        if (t.isKeyword("RETURNING"))
+        if (t.isKeyword("RETURNING") || (typed_ && t.isKeyword("QUALIFY")))
             return false;
         if (kMssql && (atStatementStart() || t.isKeyword("OPTION") || t.isKeyword("OUTPUT") || t.isKeyword("OFFSET")))
             return false;
@@ -295,6 +295,8 @@
                 core.windows.push_back(std::move(w));
             } while (acceptPunct(","));
         }
+        if (typed_ && acceptKeyword("QUALIFY"))
+            core.qualify = expr();
         if constexpr (kPostgresql) {
             if (grouping.sets > 0 && pass < 0) {
                 // Read the core again for each grouping set.
@@ -315,9 +317,25 @@
             }
             if (pass >= 0)
                 pgApplyGroupingSet(core, grouping);
-            pgSetReturningColumns(core);
+            if (!typed_)
+                pgSetReturningColumns(core);
         }
         return core;
+    }
+
+    /// Typed parse: EXCLUDE (a, b) or EXCLUDE a, after a star.
+    void excludeColumns(ResultColumn& rc)
+    {
+        if (!typed_ || !acceptKeyword("EXCLUDE"))
+            return;
+        if (!acceptPunct("(")) {
+            rc.exclude.push_back(name());
+            return;
+        }
+        do
+            rc.exclude.push_back(name());
+        while (acceptPunct(","));
+        expectPunct(")");
     }
 
     ResultColumn resultColumn()
@@ -326,6 +344,7 @@
         rc.begin = cur().offset;
         if (acceptPunct("*")) {
             rc.star = true;
+            excludeColumns(rc);
             return rc;
         }
         if (kMssql && selectNest_ == 1 && cur().kind == Tok::Parameter && (peek().isPunct("=") || isCompoundAssign(peek()))) {
@@ -338,6 +357,7 @@
             rc.star = true;
             rc.starTable = take().text;
             at_ += 2;
+            excludeColumns(rc);
             return rc;
         }
         if (cur().kind == Tok::Identifier && peek().isPunct(".") &&
@@ -456,9 +476,16 @@
             if (acceptPunct("(")) {
                 item.kind = FromItem::Kind::Function;
                 if (!cur().isPunct(")")) {
-                    do
+                    do {
+                        if (typed_) {
+                            // f(name => value) and f(name = value).
+                            const bool named = cur().kind == Tok::Identifier && (peek().isPunct("=>") || peek().isPunct("="));
+                            item.argNames.push_back(named ? toLower(take().text) : std::string());
+                            if (named)
+                                ++at_;
+                        }
                         item.args.push_back(expr());
-                    while (acceptPunct(","));
+                    } while (acceptPunct(","));
                 }
                 expectPunct(")");
                 if (kPostgresql && cur().isKeyword("WITH") && peek().isKeyword("ORDINALITY")) {

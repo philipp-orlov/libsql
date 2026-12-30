@@ -239,6 +239,7 @@ struct ResultColumn
     std::string alias;
     bool star = false;
     std::string starTable;  ///< `t.*`; empty for a bare `*`
+    std::vector<std::string> exclude;  ///< typed parse: `* EXCLUDE (a, b)`
     std::uint32_t begin = 0, end = 0;
 };
 
@@ -264,6 +265,7 @@ struct FromItem
     std::string schema, name, alias;
     std::unique_ptr<SelectStmt> subquery;
     std::vector<ExprPtr> args;      ///< table-valued function arguments
+    std::vector<std::string> argNames;  ///< typed parse: the name of each argument, empty for a positional one
     std::vector<FromItem> group;    ///< Group
     /// How this item joins the items before it; ignored on the first.
     JoinType join = JoinType::Inner;
@@ -297,6 +299,10 @@ struct SelectCore
     std::vector<ExprPtr> groupBy;
     ExprPtr having;
     std::vector<NamedWindow> windows;
+    /// Typed parse: GROUP BY ROLLUP, CUBE and GROUPING SETS, as positions in groupBy; GROUP BY ALL; QUALIFY.
+    std::vector<std::vector<std::size_t>> groupingSets;
+    bool groupByAll = false;
+    ExprPtr qualify;
     /// Non-empty for `VALUES (...), (...)`.
     std::vector<std::vector<ExprPtr>> values;
 };
@@ -662,7 +668,19 @@ struct VacuumStmt
 struct ExplainStmt
 {
     bool queryPlan = false;
+    bool analyze = false;  ///< typed parse: EXPLAIN ANALYZE
     std::unique_ptr<StatementNode> statement;
+};
+
+/// Typed parse: COPY table FROM 'file', COPY table TO 'file' and COPY (SELECT ...) TO 'file'.
+struct CopyStmt
+{
+    std::string schema, table;           ///< empty when `select` is set
+    std::vector<std::string> columns;
+    std::unique_ptr<SelectStmt> select;
+    bool from = false;
+    std::string path;
+    std::vector<std::pair<std::string, ExprPtr>> options;  ///< names in lower case; null for an option with no value
 };
 
 /// CREATE or ALTER of a stored procedure or a function (Transact-SQL). The statement's text is what the catalog
@@ -679,7 +697,7 @@ using StatementBody =
     std::variant<SelectStmt, InsertStmt, UpdateStmt, DeleteStmt, CreateTableStmt,
                  CreateIndexStmt, CreateViewStmt, CreateTriggerStmt, DropStmt, AlterTableStmt,
                  TransactionStmt, PragmaStmt, AttachStmt, DetachStmt, AnalyzeStmt, ReindexStmt,
-                 VacuumStmt, ExplainStmt, CreateRoutineStmt>;
+                 VacuumStmt, ExplainStmt, CreateRoutineStmt, CopyStmt>;
 
 /// What a Transact-SQL batch does with one of its statements besides running it. The parser turns IF, WHILE,
 /// TRY and the other control statements into a flat list of statements with jumps between them.

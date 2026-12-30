@@ -192,7 +192,12 @@
         if (visible.empty() || visible == "?column?")
             visible = pgTypeName(t);
         ExprPtr out;
-        if (t.array) {
+        if (typed_) {
+            out = makeExpr(ExprKind::Cast);
+            out->lhs = std::move(x);
+            out->name = t.text;
+            settle(*out);
+        } else if (t.array) {
             out = pgCallOf("pg_array", begin, std::move(x));
         } else if (const int bits = pgIntBits(b)) {
             out = pgCallOf("pg_cast_int", begin, std::move(x), pgInt(bits, begin));
@@ -305,7 +310,7 @@
     ExprPtr pgScale(BinaryOp op, ExprPtr l, ExprPtr r)
     {
         const bool li = pgIsInterval(*l), ri = pgIsInterval(*r);
-        if (op == BinaryOp::Mod || li == ri || (op == BinaryOp::Div && !li))
+        if (typed_ || op == BinaryOp::Mod || li == ri || (op == BinaryOp::Div && !li))
             return binary(op, std::move(l), std::move(r));
         const std::uint32_t begin = l->begin;
         ExprPtr out = li ? pgCallOf("pg_interval_mul", begin, std::move(l), std::move(r), pgInt(op == BinaryOp::Div, begin))
@@ -338,6 +343,8 @@
     /// a + b and a - b with dates, timestamps and intervals: timestamp + interval, date + integer, date - date.
     ExprPtr pgArith(BinaryOp op, ExprPtr l, ExprPtr r)
     {
+        if (typed_)
+            return binary(op, std::move(l), std::move(r));
         const std::uint32_t begin = l->begin;
         const bool li = pgIsInterval(*l), ri = pgIsInterval(*r);
         const auto sign = [&](std::int64_t s) { return pgInt(op == BinaryOp::Sub ? -s : s, begin); };
@@ -969,6 +976,11 @@
     /// are the product of the elements, and the read for set `pass` groups by that set.
     void pgGroupBy(SelectCore& core, int pass, PgGrouping& g)
     {
+        if (typed_ && cur().isKeyword("ALL")) {
+            ++at_;
+            core.groupByAll = true;
+            return;
+        }
         std::vector<ExprPtr> all;
         PgSets sets(1);
         bool special = false;
@@ -988,6 +1000,11 @@
         } while (acceptPunct(","));
         if (!special) {
             core.groupBy = std::move(all);
+            return;
+        }
+        if (typed_) {
+            core.groupBy = std::move(all);
+            core.groupingSets = std::move(sets);
             return;
         }
         g.sets = sets.size();
@@ -1157,6 +1174,8 @@
     /// The functions that PostgreSQL names otherwise, or that take their arguments otherwise.
     void pgAdjustCall(Expr& e)
     {
+        if (typed_)
+            return;
         static const char* const kSame[][2] = {
             {"array_agg", "json_group_array"},      {"json_agg", "json_group_array"},
             {"jsonb_agg", "json_group_array"},      {"json_object_agg", "json_group_object"},
@@ -1367,6 +1386,8 @@
             }
         } else if (t.isKeyword("ALTER")) {
             pgAlter(out);
+        } else if (typed_ && (t.isKeyword("COPY") || t.isKeyword("SET") || t.isKeyword("DESCRIBE"))) {
+            out.push_back(statement());
         } else if (t.isKeyword("SET") || t.isKeyword("RESET")) {
             pgSet(out);
         } else if (t.isKeyword("COMMENT") || t.isKeyword("GRANT") || t.isKeyword("REVOKE") || t.isKeyword("LISTEN") ||
@@ -1400,6 +1421,59 @@
         return peek(k).isKeyword("EXTENSION") || peek(k).isKeyword("SCHEMA") || peek(k).isKeyword("ROLE") ||
                peek(k).isKeyword("USER") || peek(k).isKeyword("COLLATION") || peek(k).isKeyword("DATABASE") ||
                peek(k).isKeyword("LANGUAGE") || peek(k).isKeyword("TABLESPACE");
+    }
+
+    /// Typed parse: SET name = value, DESCRIBE name and SHOW TABLES. The first word is the schema of the PRAGMA.
+    PragmaStmt settingStatement()
+    {
+        PragmaStmt p;
+        p.schema = toLower(take().text);
+        p.name = name();
+        if (p.schema == "set") {
+            if (!acceptKeyword("TO"))
+                expectPunct("=");
+            p.value = pragmaValue();
+        }
+        return p;
+    }
+
+    /// Typed parse: COPY {table [(columns)] | (query)} {TO | FROM} 'file' [[WITH] (option [value], ...)].
+    CopyStmt copyStatement()
+    {
+        ++at_;
+        CopyStmt c;
+        if (acceptPunct("(")) {
+            enter();
+            c.select = std::make_unique<SelectStmt>(selectStatement());
+            leave();
+            expectPunct(")");
+        } else {
+            qualifiedName(c.schema, c.table);
+            if (acceptPunct("(")) {
+                do
+                    c.columns.push_back(name());
+                while (acceptPunct(","));
+                expectPunct(")");
+            }
+        }
+        if (!c.select && acceptKeyword("FROM"))
+            c.from = true;
+        else
+            expectKeyword("TO");
+        if (cur().kind != Tok::String)
+            fail();
+        c.path = take().value.toText();
+        const bool with = acceptKeyword("WITH");
+        if (with && !cur().isPunct("("))
+            fail();
+        if (acceptPunct("(")) {
+            do {
+                const std::string option = toLower(name());
+                c.options.emplace_back(option, cur().isPunct(",") || cur().isPunct(")") ? nullptr : pragmaValue());
+            } while (acceptPunct(","));
+            expectPunct(")");
+        }
+        return c;
     }
 
     /// The forms of one statement that the shared grammar does not read; nothing when the token starts none.
@@ -1484,13 +1558,18 @@
             ++at_;
             if (cur().isPunct("("))
                 skipParenthesized();
+            ExplainStmt e;
+            e.analyze = cur().isKeyword("ANALYZE");
             while (acceptKeyword("ANALYZE") || acceptKeyword("ANALYSE") || acceptKeyword("VERBOSE")) {
             }
-            ExplainStmt e;
             e.queryPlan = true;
             e.statement = std::make_unique<StatementNode>(statement());
             return e;
         }
+        if (typed_ && t.isKeyword("COPY"))
+            return copyStatement();
+        if (typed_ && (t.isKeyword("SET") || t.isKeyword("DESCRIBE") || (t.isKeyword("SHOW") && peek().isKeyword("TABLES"))))
+            return settingStatement();
         if (t.isKeyword("SHOW")) {
             ++at_;
             std::string setting;

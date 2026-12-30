@@ -70,9 +70,19 @@ struct RoutineDef
 /// Reads the head of a stored CREATE PROCEDURE or CREATE FUNCTION text (Transact-SQL or PostgreSQL).
 RoutineDef parseRoutine(std::string_view text);
 
+/// How parse() reads the text.
+struct ParseOptions
+{
+    /// PostgreSQL: keep the types and the operators as written, for a planner with a full type system. Casts keep the
+    /// name of the type, date arithmetic stays a binary operator, functions keep their names and need not exist,
+    /// and grouping sets stay in one core. Also reads COPY, QUALIFY, GROUP BY ALL, * EXCLUDE and named arguments.
+    /// The engine cannot run a tree that this option gives.
+    bool typed = false;
+};
+
 /// Parses every `;`-separated statement in `text`. Throws SyntaxError.
 /// `body`: the text is the body of a table-valued function.
-ParsedBatch parse(std::string_view text, const BodyKind* body = nullptr);
+ParsedBatch parse(std::string_view text, const BodyKind* body = nullptr, const ParseOptions& options = {});
 
 /// Parses exactly one statement (used for stored schema SQL).
 StatementNode parseOne(std::string_view text);
