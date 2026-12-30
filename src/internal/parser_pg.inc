@@ -581,7 +581,8 @@
                 const PgType t = pgType();
                 if (t.base.empty())
                     fail();
-                e = pgConvert(std::move(e), t, e->begin);
+                const std::uint32_t begin = e->begin;
+                e = pgConvert(std::move(e), t, begin);
             } else if (cur().isPunct("[")) {
                 ++at_;
                 ExprPtr index = expr();
@@ -2891,7 +2892,8 @@
             sel->cores[0].columns[0].expr) {
             const ArenaScope scope(last.arena.get());
             ResultColumn& rc = sel->cores[0].columns[0];
-            rc.expr = pgConvert(std::move(rc.expr), pgTypeOf(body_.pgReturnType), rc.expr->begin);
+            const std::uint32_t begin = rc.expr->begin;
+            rc.expr = pgConvert(std::move(rc.expr), pgTypeOf(body_.pgReturnType), begin);
         }
         last.step = std::make_unique<ScriptStep>();
         last.step->kind = ScriptStep::Kind::Return;
