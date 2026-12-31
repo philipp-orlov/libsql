@@ -75,8 +75,10 @@
             }
             if (s.cores.size() >= kMaxCompound)
                 failWith("too many terms in compound SELECT");
+            const bool all = typed_ && (op == CompoundOp::Intersect || op == CompoundOp::Except) && acceptKeyword("ALL");
             s.ops.push_back(op);
             s.cores.push_back(selectCore());
+            s.cores.back().compoundAll = all;
             takeGroupingCores();
         }
         --selectNest_;

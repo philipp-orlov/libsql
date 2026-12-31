@@ -118,6 +118,26 @@ TEST(copyAndSettingsAreRead)
     CHECK(!std::get<ExplainStmt>(b.statements[6].body).analyze);
 }
 
+TEST(windowsSetsCastsAndIntervalsAreRead)
+{
+    ParsedBatch b = typed("SELECT lag(a IGNORE NULLS) OVER w, first_value(a) IGNORE NULLS OVER (ORDER BY b), lag(a RESPECT NULLS) OVER w, TRY_CAST(a AS int), "
+                          "CAST(a AS int), INTERVAL 5 DAY, INTERVAL (a + 1) MONTHS, INTERVAL -2 hour, INTERVAL '3' DAY FROM t WINDOW w AS (ORDER BY b)");
+    const auto column = [&](std::size_t i) -> const Expr& { return *core(b).columns[i].expr; };
+    CHECK(column(0).window->ignoreNulls && column(1).window->ignoreNulls && !column(2).window->ignoreNulls);
+    CHECK(column(3).kind == ExprKind::Cast && column(3).distinct);
+    CHECK(column(4).kind == ExprKind::Cast && !column(4).distinct);
+    CHECK_EQ(column(5).name, "to_days");
+    CHECK_EQ(column(6).name, "to_months");
+    CHECK_EQ(column(7).name, "to_hours");
+    CHECK_EQ(column(7).list.at(0)->literal.toInteger(), -2);
+    CHECK(column(8).kind == ExprKind::Cast);
+    b = typed("SELECT 1 EXCEPT ALL SELECT 2 INTERSECT SELECT 3 INTERSECT ALL SELECT 4");
+    const SelectStmt& s = std::get<SelectStmt>(b.statements[0].body);
+    CHECK(s.cores[1].compoundAll && !s.cores[2].compoundAll && s.cores[3].compoundAll);
+    CHECK_THROWS(typed("SELECT lag(a) IGNORE NULLS FROM t"), ErrorCode::SyntaxError);
+    CHECK_THROWS(typed("SELECT INTERVAL 5 bananas"), ErrorCode::SyntaxError);
+}
+
 TEST(withoutTheOptionNothingChanges)
 {
     CHECK_THROWS(parse("COPY t FROM 'x.csv'"), ErrorCode::Unsupported);

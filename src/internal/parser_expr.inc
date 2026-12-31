@@ -617,6 +617,11 @@
             }
             if (t.isKeyword("CAST") && peek().isPunct("("))
                 return castExpr();
+            if (typed_ && t.isKeyword("TRY_CAST") && peek().isPunct("(")) {
+                ExprPtr e = castExpr();
+                e->distinct = true;
+                return e;
+            }
             if (t.isKeyword("CASE"))
                 return caseExpr();
             if (t.isKeyword("EXISTS") && peek().isPunct("(")) {
@@ -841,7 +846,17 @@
                 e->orderBy = orderTerms();
             }
         }
+        // IGNORE NULLS is inside or after the parentheses.
+        bool ignoreNulls = false;
+        const auto nulls = [&] {
+            if (typed_ && (cur().isKeyword("IGNORE") || cur().isKeyword("RESPECT")) && peek().isKeyword("NULLS")) {
+                ignoreNulls = cur().isKeyword("IGNORE");
+                at_ += 2;
+            }
+        };
+        nulls();
         expectPunct(")");
+        nulls();
         if (kPostgresql && cur().isKeyword("WITHIN") && peek().isKeyword("GROUP")) {
             // percentile_cont(f) WITHIN GROUP (ORDER BY x [DESC]): pg_percentile_cont(x, f, desc); mode() likewise.
             at_ += 2;
@@ -893,6 +908,9 @@
                 e->window->unit = FrameUnit::Range;
                 e->literal = Value(std::int64_t(1));  // marks "OVER name" (no parentheses)
             }
+            e->window->ignoreNulls = ignoreNulls;
+        } else if (ignoreNulls) {
+            failWith("IGNORE NULLS needs OVER");
         }
         e->begin = begin;
         e->end = prevEnd();

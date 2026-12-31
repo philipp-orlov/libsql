@@ -152,6 +152,7 @@ struct WindowSpec
     FrameBound endKind = FrameBound::CurrentRow;
     ExprPtr startExpr, endExpr;
     FrameExclude exclude = FrameExclude::NoOthers;
+    bool ignoreNulls = false;  ///< Typed parse: f(x IGNORE NULLS) OVER ...
 };
 
 /// One node for every expression shape. Only the fields its `kind` names are
@@ -303,6 +304,7 @@ struct SelectCore
     std::vector<std::vector<std::size_t>> groupingSets;
     bool groupByAll = false;
     ExprPtr qualify;
+    bool compoundAll = false;  ///< Typed parse: INTERSECT ALL or EXCEPT ALL is before this SELECT
     /// Non-empty for `VALUES (...), (...)`.
     std::vector<std::vector<ExprPtr>> values;
 };

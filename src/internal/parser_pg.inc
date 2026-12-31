@@ -706,6 +706,22 @@
             expectPunct("]");
             return pgNamed(pgCall("json_array", begin, std::move(items)), "array");
         }
+        // Typed parse, INTERVAL 5 DAY and INTERVAL (x) DAY: to_days(x).
+        if (typed_ && t.isKeyword("INTERVAL") && (peek().kind == Tok::Number || peek().isPunct("(") || peek().isPunct("-"))) {
+            ++at_;
+            const bool negative = acceptPunct("-");
+            if (negative && cur().kind != Tok::Number)
+                fail();
+            ExprPtr n = primary();
+            if (negative)
+                n = literal(Value(-n->literal.toInteger()), begin);
+            std::string unit = cur().kind == Tok::Identifier ? toLower(take().text) : std::string();
+            if (!unit.empty() && unit.back() != 's')
+                unit += 's';
+            if (!pgIs(unit, {"years", "quarters", "months", "weeks", "days", "hours", "minutes", "seconds", "milliseconds", "microseconds"}))
+                fail();
+            return pgCallOf(("to_" + unit).c_str(), begin, std::move(n));
+        }
         // A typed literal: DATE '2024-01-01', TIMESTAMP '...', INTERVAL '1 day', JSONB '{}'.
         if (!call && !t.reserved && pgTypedLiteralAhead()) {
             const PgType type = pgType();
