@@ -607,6 +607,11 @@
                     fail();
                 const std::uint32_t begin = e->begin;
                 e = pgConvert(std::move(e), t, begin);
+            } else if (typed_ && cur().isKeyword("AT") && peek().isKeyword("TIME") && peek(2).isKeyword("ZONE")) {
+                at_ += 3;
+                const std::uint32_t begin = e->begin;
+                ExprPtr zone = primary();
+                e = pgCallOf("timezone", begin, std::move(zone), std::move(e));
             } else if (cur().isPunct("[")) {
                 ++at_;
                 if (typed_) {
@@ -1481,6 +1486,12 @@
     {
         PragmaStmt p;
         p.schema = toLower(take().text);
+        if (p.schema == "set" && cur().isKeyword("TIME") && peek().isKeyword("ZONE")) {
+            at_ += 2;
+            p.name = "timezone";
+            p.value = pragmaValue();
+            return p;
+        }
         p.name = name();
         if (p.schema == "set") {
             p.name = toLower(p.name);

@@ -294,6 +294,21 @@ TEST(operatorsOfLikeAndPrefix)
     CHECK(c.at(5).expr->kind == ExprKind::Unary);
 }
 
+TEST(timeZones)
+{
+    const ParsedBatch b = typed("SELECT a::date AT TIME ZONE 'UTC' + b, a AT TIME ZONE 'UTC' AT TIME ZONE z, a AT; SET TIME ZONE 'UTC'; SET TimeZone = 'UTC'");
+    const auto& c = core(b).columns;
+    CHECK(c.at(0).expr->kind == ExprKind::Binary && c[0].expr->lhs->name == "timezone");
+    CHECK_EQ(c[0].expr->lhs->list.size(), 2u);
+    CHECK_EQ(c.at(1).expr->name, "timezone");
+    CHECK_EQ(c[1].expr->list.at(1)->name, "timezone");
+    CHECK_EQ(c.at(2).alias, "AT");
+    for (std::size_t i = 1; i < 3; ++i) {
+        CHECK_EQ(std::get<PragmaStmt>(b.statements.at(i).body).schema, "set");
+        CHECK_EQ(std::get<PragmaStmt>(b.statements[i].body).name, "timezone");
+    }
+}
+
 TEST(withoutTheOptionNothingChanges)
 {
     CHECK_THROWS(parse("COPY t FROM 'x.csv'"), ErrorCode::Unsupported);
