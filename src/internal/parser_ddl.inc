@@ -201,6 +201,9 @@
     ExprPtr defaultValue()
     {
         const std::uint32_t begin = cur().offset;
+        // Typed parse: an operator needs no parentheses. The words after it, as in DEFAULT 1 NOT NULL, are not a part of it.
+        if (typed_)
+            return bitwise();
         if (cur().isPunct("(")) {
             ++at_;
             ExprPtr e = expr();

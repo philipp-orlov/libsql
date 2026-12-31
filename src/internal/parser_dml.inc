@@ -132,7 +132,7 @@
         qualifiedName(s.schema, s.table);
         if (acceptKeyword("AS"))
             s.alias = name();
-        if (acceptPunct("(")) {
+        if (!(typed_ && isSelect(peek())) && acceptPunct("(")) {
             do
                 s.columns.push_back(name());
             while (acceptPunct(","));
@@ -147,7 +147,7 @@
             ++at_;
             expectKeyword("VALUES");
             s.defaultValues = true;
-        } else if (atSelect()) {
+        } else if (atSelect() || atSelectInParens(true)) {
             s.select = std::make_unique<SelectStmt>(selectStatement());
         } else {
             fail();

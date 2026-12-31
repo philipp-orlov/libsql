@@ -21,9 +21,9 @@ ParsedBatch typed(const std::string& text)
 }
 
 /// The first select core of the one statement of a batch.
-const SelectCore& core(const ParsedBatch& b)
+const SelectCore& core(const ParsedBatch& b, std::size_t statement = 0)
 {
-    return std::get<SelectStmt>(b.statements.at(0).body).cores.at(0);
+    return std::get<SelectStmt>(b.statements.at(statement).body).cores.at(0);
 }
 
 }  // namespace
@@ -266,6 +266,20 @@ TEST(describeSummarizePrepareAndReplaceAreRead)
     CHECK(std::get<CreateTableStmt>(b.statements.at(7).body).replace && std::get<CreateTableStmt>(b.statements[7].body).asSelect);
     CHECK(std::get<CreateTableStmt>(b.statements.at(8).body).replace && std::get<CreateTableStmt>(b.statements[8].body).temp);
     CHECK_EQ(std::get<InsertStmt>(b.statements.at(9).body).returning.at(1).alias, "b");
+}
+
+TEST(defaultsAndInsertsNeedFewerParentheses)
+{
+    ParsedBatch b = typed("CREATE TABLE t (a VARCHAR DEFAULT 'x' || 'y' NOT NULL, b INT DEFAULT (1 + 2) * 3, c INT DEFAULT -1); INSERT INTO t (SELECT 1, 2, 3); "
+                          "INSERT INTO t BY NAME (SELECT 1 AS b); (SELECT 1) UNION ALL (SELECT 2 LIMIT 1); SELECT ((SELECT 1) + 1), 1 IN ((SELECT 1) UNION (SELECT 2)); (SELECT 1) ORDER BY 1");
+    const auto& t = std::get<CreateTableStmt>(b.statements.at(0).body);
+    CHECK(t.columns.at(0).notNull && t.columns[0].defaultExpr->kind == ExprKind::Binary);
+    CHECK(t.columns.at(1).defaultExpr && t.columns.at(2).defaultExpr);
+    CHECK(std::get<InsertStmt>(b.statements.at(1).body).columns.empty() && std::get<InsertStmt>(b.statements[1].body).select);
+    CHECK_EQ(std::get<SelectStmt>(b.statements.at(3).body).cores.size(), 2u);
+    CHECK(core(b, 4).columns.at(0).expr->kind == ExprKind::Binary && core(b, 4).columns.at(1).expr->kind == ExprKind::InSelect);
+    CHECK_EQ(std::get<SelectStmt>(b.statements.at(5).body).order.size(), 1u);
+    CHECK(std::get<InsertStmt>(b.statements.at(2).body).byName && std::get<InsertStmt>(b.statements[2].body).select);
 }
 
 TEST(withoutTheOptionNothingChanges)

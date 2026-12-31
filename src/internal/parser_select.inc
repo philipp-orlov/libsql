@@ -31,7 +31,29 @@
     }
 
     /// A SELECT starts here. In a typed parse it can start with FROM.
-    bool atSelect() const { return isSelect(cur()); }
+    bool atSelect() const { return isSelect(cur()) || atSelectInParens(false); }
+    /// Typed parse: is there a query in parentheses, with UNION, EXCEPT or INTERSECT after them? With `alone`, they can
+    /// be the complete query, or ORDER BY, LIMIT or OFFSET can follow.
+    bool atSelectInParens(bool alone) const
+    {
+        if (!typed_ || !cur().isPunct("("))
+            return false;
+        std::size_t i = at_;
+        while (toks_[i].isPunct("("))
+            ++i;
+        if (!isSelect(toks_[i]))
+            return false;
+        std::size_t depth = 0;
+        for (i = at_; toks_[i].kind != Tok::End; ++i) {
+            depth += toks_[i].isPunct("(");
+            if (toks_[i].isPunct(")") && --depth == 0)
+                break;
+        }
+        const Token& next = toks_[std::min(i + 1, toks_.size() - 1)];
+        return next.isKeyword("UNION") || next.isKeyword("EXCEPT") || next.isKeyword("INTERSECT") ||
+               (alone && (next.kind == Tok::End || next.isPunct(";") || next.isKeyword("ORDER") || next.isKeyword("LIMIT") ||
+                          next.isKeyword("OFFSET") || next.isKeyword("RETURNING")));
+    }
     bool isSelect(const Token& t) const
     {
         return t.isKeyword("SELECT") || t.isKeyword("VALUES") || t.isKeyword("WITH") || (typed_ && t.isKeyword("FROM"));
@@ -222,6 +244,19 @@
     SelectCore selectCore(ExprPtr* top = nullptr)
     {
         SelectCore core;
+        if (typed_ && cur().isPunct("(")) {
+            // (query): SELECT * FROM (query).
+            ++at_;
+            FromItem item;
+            item.kind = FromItem::Kind::Subquery;
+            item.subquery = std::make_unique<SelectStmt>(selectStatement());
+            expectPunct(")");
+            ResultColumn star;
+            star.star = true;
+            core.columns.push_back(std::move(star));
+            core.from.push_back(std::move(item));
+            return core;
+        }
         if (acceptKeyword("VALUES")) {
             do {
                 expectPunct("(");

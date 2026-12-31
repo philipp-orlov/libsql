@@ -484,7 +484,7 @@ private:
         }
         if (t.isKeyword("WITH")) {
             auto with = withClause();
-            if (atSelect())
+            if (atSelect() || atSelectInParens(true))
                 return selectAfterWith(std::move(with));
             if (cur().isKeyword("INSERT") || cur().isKeyword("REPLACE"))
                 return insert(std::move(with));
@@ -494,7 +494,7 @@ private:
                 return remove(std::move(with));
             fail();
         }
-        if (atSelect()) {
+        if (atSelect() || atSelectInParens(true)) {
             SelectStmt sel = selectStatement();
             if (into_) {
                 // SELECT ... INTO name: a new table with the rows.
