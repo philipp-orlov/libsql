@@ -138,6 +138,16 @@ TEST(windowsSetsCastsAndIntervalsAreRead)
     CHECK_THROWS(typed("SELECT INTERVAL 5 bananas"), ErrorCode::SyntaxError);
 }
 
+TEST(concatIsBelowArithmetic)
+{
+    ParsedBatch b = typed("SELECT 'a' || x % 9 + 1 || 'b' = 'c'");
+    const Expr& eq = *core(b).columns[0].expr;
+    CHECK(eq.kind == ExprKind::Binary && BinaryOp(eq.op) == BinaryOp::Eq);
+    CHECK(BinaryOp(eq.lhs->op) == BinaryOp::Concat);
+    CHECK(BinaryOp(eq.lhs->lhs->op) == BinaryOp::Concat);
+    CHECK(BinaryOp(eq.lhs->lhs->rhs->op) == BinaryOp::Add);
+}
+
 TEST(withoutTheOptionNothingChanges)
 {
     CHECK_THROWS(parse("COPY t FROM 'x.csv'"), ErrorCode::Unsupported);

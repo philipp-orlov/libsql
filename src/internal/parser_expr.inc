@@ -362,10 +362,12 @@
     {
         ExprPtr e = additive();
         for (;;) {
-            if (!(cur().ops & kOpBitwise))
+            if (!(cur().ops & (typed_ ? kOpBitwise | kOpConcat : kOpBitwise)))
                 return e;
             BinaryOp op;
-            if (acceptPunct("&"))
+            if (typed_ && acceptPunct("||"))  // below + and -, as in PostgreSQL
+                op = BinaryOp::Concat;
+            else if (acceptPunct("&"))
                 op = BinaryOp::BitAnd;
             else if (acceptPunct("|"))
                 op = BinaryOp::BitOr;
@@ -433,6 +435,8 @@
         ExprPtr e = collate();
         for (;;) {
             if (!(cur().ops & kOpConcat))
+                return e;
+            if (typed_ && cur().isPunct("||"))
                 return e;
             if (acceptPunct("||")) {
                 e = binary(BinaryOp::Concat, std::move(e), collate());
