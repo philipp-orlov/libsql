@@ -366,6 +366,12 @@
             if (!(cur().ops & (typed_ ? kOpBitwise | kOpConcat : kOpBitwise)))
                 return e;
             BinaryOp op;
+            if (typed_ && cur().isPunct("^@")) {  // starts_with
+                ++at_;
+                const std::uint32_t begin = e->begin;
+                e = pgCallOf("^@", begin, std::move(e), additive());
+                continue;
+            }
             if (typed_ && acceptPunct("||"))  // below + and -, as in PostgreSQL
                 op = BinaryOp::Concat;
             else if (acceptPunct("&"))
@@ -653,7 +659,7 @@
             }
             if (t.isKeyword("RAISE") && peek().isPunct("("))
                 return raiseExpr();
-            if (t.reserved)
+            if (t.reserved && !(typed_ && t.isKeyword("ADD") && peek().isPunct("(")))
                 fail();
         }
         ++at_;

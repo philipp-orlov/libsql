@@ -202,9 +202,10 @@ std::uint16_t punctOps(std::string_view p) noexcept
         return kOpMultiplicative;
     if (p == "||" || p == "->" || p == "->>")
         return kOpConcat;
-    if (kPostgresql && (p == "~" || p == "~*" || p == "!~" || p == "!~*" || p == "@>" || p == "<@" || p == "&&"))
+    if (kPostgresql && (p == "~" || p == "~*" || p == "!~" || p == "!~*" || p == "~~" || p == "!~~" || p == "~~*" || p == "!~~*" ||
+                        p == "~~~" || p == "@>" || p == "<@" || p == "&&"))
         return kOpEquality;
-    if (kPostgresql && (p == "^" || p == "#>" || p == "#>>" || p == "#-"))
+    if (kPostgresql && (p == "^" || p == "^@" || p == "#>" || p == "#>>" || p == "#-"))
         return kOpConcat;
     if (kPostgresql && (p == "?|" || p == "?&"))
         return kOpEquality;
@@ -631,12 +632,13 @@ void tokenizeInto(std::string_view text, std::vector<Token>& out, bool typed)
                 case '[': case ']': case '^':
                     if (!kPostgresql)
                         unrecognized(text, start, start + 1);
+                    len = c == '^' && n1 == '@' ? 2 : 1;
                     break;
                 case '<': len = (n1 == '>' || n1 == '=' || n1 == '<' || (kPostgresql && n1 == '@')) ? 2 : 1; break;
                 case '>': len = (n1 == '=' || n1 == '>') ? 2 : 1; break;
                 case '!':
                     if (kPostgresql && n1 == '~') {
-                        len = n2 == '*' ? 3 : 2;
+                        len = n2 == '*' ? 3 : n2 == '~' ? (i + 3 < text.size() && text[i + 3] == '*' ? 4 : 3) : 2;
                         break;
                     }
                     if (kMssql && (n1 == '<' || n1 == '>')) {
@@ -657,7 +659,7 @@ void tokenizeInto(std::string_view text, std::vector<Token>& out, bool typed)
                     len = kMssql && n1 == '=' ? 2 : 1;
                     break;
                 case '.': len = kPostgresql && n1 == '.' ? 2 : 1; break;
-                case '~': len = kPostgresql && n1 == '*' ? 2 : 1; break;
+                case '~': len = !kPostgresql ? 1 : n1 == '*' ? 2 : n1 == '~' ? (n2 == '*' || n2 == '~' ? 3 : 2) : 1; break;
                 case '&': len = kPostgresql && n1 == '&' ? 2 : 1; break;
                 case '(': case ')': case ',': case ';': break;
                 default: unrecognized(text, start, start + 1);

@@ -282,6 +282,18 @@ TEST(defaultsAndInsertsNeedFewerParentheses)
     CHECK(std::get<InsertStmt>(b.statements.at(2).body).byName && std::get<InsertStmt>(b.statements[2].body).select);
 }
 
+TEST(operatorsOfLikeAndPrefix)
+{
+    const ParsedBatch b = typed("SELECT a ~~ 'x%', a !~~* 'x%' ESCAPE '!', a ~~~ 'x*', a ^@ 'b' || 'c', add(1, 2), a !~ 'x'");
+    const auto& c = core(b).columns;
+    CHECK(c.at(0).expr->kind == ExprKind::Like && !c[0].expr->negated && !c[0].expr->distinct);
+    CHECK(c.at(1).expr->kind == ExprKind::Like && c[1].expr->negated && c[1].expr->distinct && c[1].expr->extra);
+    CHECK(c.at(2).expr->kind == ExprKind::Like && LikeKind(c[2].expr->op) == LikeKind::Glob);
+    CHECK(c.at(3).expr->kind == ExprKind::Binary && c[3].expr->lhs->name == "^@");
+    CHECK_EQ(c.at(4).expr->name, "add");
+    CHECK(c.at(5).expr->kind == ExprKind::Unary);
+}
+
 TEST(withoutTheOptionNothingChanges)
 {
     CHECK_THROWS(parse("COPY t FROM 'x.csv'"), ErrorCode::Unsupported);

@@ -503,7 +503,7 @@
         return sel;
     }
 
-    /// The operators of PostgreSQL at the level of =: ILIKE, SIMILAR TO, ~ ~* !~ !~*. True when one was read.
+    /// The operators of PostgreSQL at the level of =: ILIKE, SIMILAR TO, ~ ~* !~ !~*, ~~ and others. True when one was read.
     bool pgEqualityOp(ExprPtr& e)
     {
         const std::uint32_t begin = e->begin;
@@ -554,6 +554,24 @@
             e = pgCallOf(op == "?" ? "pg_jsonb_exists" : op == "?|" ? "pg_jsonb_exists_any" : "pg_jsonb_exists_all", begin,
                          std::move(e), std::move(rhs));
             pgNames_[e.get()] = "?column?";
+            return true;
+        }
+        // a ~~ b is a LIKE b; with a star, ILIKE. Typed parse: a ~~~ b is a GLOB b.
+        const std::string_view like = cur().kind == Tok::Punct ? std::string_view(cur().text) : std::string_view();
+        if (!negated && typed_ && (like == "~~" || like == "!~~" || like == "~~*" || like == "!~~*" || like == "~~~")) {
+            ExprPtr x = makeExpr(ExprKind::Like);
+            x->op = std::uint8_t(like == "~~~" ? LikeKind::Glob : LikeKind::Like);
+            x->negated = like[0] == '!';
+            x->distinct = like.back() == '*';
+            x->begin = begin;
+            ++at_;
+            x->lhs = std::move(e);
+            x->rhs = relational();
+            if (acceptKeyword("ESCAPE"))
+                x->extra = bitwise();
+            x->end = prevEnd();
+            settle(*x);
+            e = std::move(x);
             return true;
         }
         if (!negated && (cur().isPunct("~") || cur().isPunct("~*") || cur().isPunct("!~") || cur().isPunct("!~*"))) {
