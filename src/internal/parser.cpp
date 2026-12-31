@@ -203,10 +203,11 @@ void returnTokens(std::vector<Token>& v) noexcept
 class Parser
 {
 public:
-    explicit Parser(std::string_view text) : text_(checked(text)), toks_(borrowTokens())
+    explicit Parser(std::string_view text, bool typed = false)
+        : text_(checked(text)), toks_(borrowTokens()), typed_(kPostgresql && typed)
     {
         try {
-            tokenizeInto(text_, toks_);
+            tokenizeInto(text_, toks_, typed_);
         } catch (...) {
             returnTokens(toks_);
             throw;
@@ -233,8 +234,6 @@ public:
         if (!body_.returnTable.empty())
             memTables_[body_.returnTable] = MemTable{0, body_.returnColumns, {}};
     }
-
-    void typed(bool on) { typed_ = kPostgresql && on; }
 
     ParsedBatch all()
     {
@@ -782,8 +781,7 @@ private:
 
 ParsedBatch parse(std::string_view text, const BodyKind* body, const ParseOptions& options)
 {
-    Parser p(text);
-    p.typed(options.typed);
+    Parser p(text, options.typed);
     if (body)
         p.bodyKind(*body);
     return p.all();

@@ -110,7 +110,7 @@ const char* spell(BinaryOp op) noexcept;
 
 struct OrderTerm
 {
-    ExprPtr expr;
+    ExprPtr expr;  ///< typed parse: a Column with `star` for ORDER BY ALL
     bool desc = false;
     std::uint8_t nulls = 0;  ///< 0 default, 1 NULLS FIRST, 2 NULLS LAST
     /// Resolved: the result column this term names (alias or position), or -1.
@@ -166,7 +166,7 @@ struct Expr
     ExprKind kind = ExprKind::Literal;
     std::uint8_t op = 0;  ///< UnaryOp, BinaryOp, LikeKind or RaiseKind
     bool negated = false; ///< Is (IS NOT), InList, InSelect, Between, Like, Exists
-    bool distinct = false;  ///< Aggregate/Window: f(DISTINCT x)
+    bool distinct = false;  ///< Aggregate/Window: f(DISTINCT x). Typed parse: TRY_CAST, ILIKE, IS DISTINCT FROM
     bool star = false;      ///< count(*)
     bool inArena = false;   ///< allocated in a statement's arena (makeExpr)
 

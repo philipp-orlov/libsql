@@ -351,7 +351,7 @@ std::vector<Token> tokenize(std::string_view text)
     return out;
 }
 
-void tokenizeInto(std::string_view text, std::vector<Token>& out)
+void tokenizeInto(std::string_view text, std::vector<Token>& out, bool keepCase)
 {
     out.clear();
     out.reserve(text.size() / 3 + 4);
@@ -473,7 +473,7 @@ void tokenizeInto(std::string_view text, std::vector<Token>& out)
                 ++i;
             t.kind = Tok::Identifier;
             t.text.assign(text.data() + (start), i - start);
-            if (kFoldNamesToLower)
+            if (kFoldNamesToLower && !keepCase)
                 for (char& ch : t.text)
                     ch = ch >= 'A' && ch <= 'Z' ? char(ch + 32) : ch;
         } else if (c == '"' || (c == '`' && !kPostgresql)) {

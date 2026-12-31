@@ -122,7 +122,7 @@
                     distinct = true;
                 }
                 // `x IS TRUE` is a truth test of x (2 and 0.5 are true), not `x IS 1`: coalesce((x + 0) <> 0, 0).
-                if (!distinct && (cur().isKeyword("TRUE") || cur().isKeyword("FALSE")) && !peek().isPunct(".") &&
+                if (!typed_ && !distinct && (cur().isKeyword("TRUE") || cur().isKeyword("FALSE")) && !peek().isPunct(".") &&
                     !peek().isPunct("(")) {
                     const bool wantTrue = cur().isKeyword("TRUE");
                     ++at_;
@@ -152,6 +152,7 @@
                 ExprPtr r = relational();
                 ExprPtr x = makeExpr(ExprKind::Is);
                 x->negated = negated;
+                x->distinct = distinct;
                 x->begin = begin;
                 x->end = r->end;
                 x->lhs = std::move(e);
@@ -415,7 +416,7 @@
                 // a // b: the integer quotient.
                 at_ += 2;
                 const std::uint32_t begin = e->begin;
-                e = pgCallOf("div", begin, std::move(e), concat());
+                e = pgCallOf("//", begin, std::move(e), concat());
                 continue;
             } else if (acceptPunct("/"))
                 op = BinaryOp::Div;
@@ -434,6 +435,15 @@
     {
         ExprPtr e = collate();
         for (;;) {
+            if (typed_ && (cur().isPunct("^") || (cur().isPunct("*") && peek().isPunct("*")))) {
+                // a ^ b and a ** b, from left to right.
+                const bool stars = cur().isPunct("*");
+                at_ += stars ? 2 : 1;
+                const std::uint32_t begin = e->begin;
+                ExprPtr r = collate();
+                e = pgCallOf(stars ? "**" : "^", begin, std::move(e), std::move(r));
+                continue;
+            }
             if (!(cur().ops & kOpConcat))
                 return e;
             if (typed_ && cur().isPunct("||"))

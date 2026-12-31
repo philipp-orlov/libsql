@@ -172,7 +172,15 @@
         std::vector<OrderTerm> out;
         do {
             OrderTerm term;
-            term.expr = expr();
+            if (typed_ && cur().isKeyword("ALL")) {
+                term.expr = makeExpr(ExprKind::Column);
+                term.expr->star = true;
+                term.expr->begin = cur().offset;
+                ++at_;
+                term.expr->end = prevEnd();
+            } else {
+                term.expr = expr();
+            }
             if (acceptKeyword("DESC"))
                 term.desc = true;
             else
@@ -184,7 +192,7 @@
                     term.nulls = 2;
                 else
                     fail();
-            } else if (kPostgresql) {
+            } else if (kPostgresql && !typed_) {
                 // PostgreSQL sorts NULL as larger than any value: last when ascending, first when descending.
                 term.nulls = term.desc ? 1 : 2;
             }
@@ -380,7 +388,7 @@
                 fail();
         } else if (atAlias()) {
             rc.alias = alias();
-        } else if (kExpressionColumnNames && rc.expr->kind != ExprKind::Column) {
+        } else if (kExpressionColumnNames && !typed_ && rc.expr->kind != ExprKind::Column) {
             rc.alias = pgAlias(*rc.expr);
         }
         return rc;
@@ -526,11 +534,11 @@
                  item.name.size() > body_.trigger.size() && item.name.compare(item.name.size() - body_.trigger.size() - 1,
                                                                              std::string::npos, "#" + body_.trigger) == 0)
             item.alias = item.name.substr(0, item.name.size() - body_.trigger.size() - 1);
-        if ((kMssql || kPostgresql) && item.kind == FromItem::Kind::Subquery && !item.alias.empty() && cur().isPunct("("))
+        if ((kMssql || kPostgresql) && item.kind == FromItem::Kind::Subquery && !typed_ && !item.alias.empty() && cur().isPunct("("))
             derivedColumns(item);
         // f(x) AS t(a, b) and t AS x(a, b): the names of the columns, in order. f(x) AS t names the one column of a
         // function of one column t.
-        if (kPostgresql && (item.kind == FromItem::Kind::Function || item.kind == FromItem::Kind::Table) &&
+        if (kPostgresql && (item.kind == FromItem::Kind::Function || item.kind == FromItem::Kind::Table || typed_) &&
             !item.alias.empty()) {
             if (acceptPunct("(")) {
                 do

@@ -517,8 +517,9 @@
             x->op = std::uint8_t(LikeKind::Like);
             x->negated = negated;
             x->begin = begin;
-            x->lhs = pgCallOf("lower", begin, std::move(e));
-            x->rhs = pgCallOf("lower", begin, relational());
+            x->distinct = typed_;
+            x->lhs = typed_ ? std::move(e) : pgCallOf("lower", begin, std::move(e));
+            x->rhs = typed_ ? relational() : pgCallOf("lower", begin, relational());
             if (acceptKeyword("ESCAPE"))
                 x->extra = bitwise();
             x->end = prevEnd();
@@ -1446,6 +1447,7 @@
         p.schema = toLower(take().text);
         p.name = name();
         if (p.schema == "set") {
+            p.name = toLower(p.name);
             if (!acceptKeyword("TO"))
                 expectPunct("=");
             p.value = pragmaValue();

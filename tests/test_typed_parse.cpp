@@ -34,7 +34,7 @@ TEST(castsKeepTheNameOfTheType)
     const SelectCore& c = core(b);
     CHECK(c.columns[0].expr->kind == ExprKind::Cast);
     CHECK_EQ(c.columns[0].expr->name, "decimal(15,2)");
-    CHECK_EQ(c.columns[0].alias, "a");
+    CHECK(c.columns[0].alias.empty());
     CHECK_EQ(c.columns[1].expr->name, "varchar(10)");
     CHECK_EQ(c.columns[2].expr->name, "DATE");
     CHECK_EQ(c.columns[2].expr->lhs->literal.toText(), "1998-12-01");
@@ -49,7 +49,57 @@ TEST(arithmeticStaysArithmetic)
     CHECK(c.columns[0].expr->kind == ExprKind::Binary);
     CHECK(BinaryOp(c.columns[0].expr->op) == BinaryOp::Sub);
     CHECK(c.columns[1].expr->kind == ExprKind::Binary);
-    CHECK_EQ(c.columns[2].expr->name, "div");
+    CHECK_EQ(c.columns[2].expr->name, "//");
+}
+
+TEST(powersGoFromLeftToRight)
+{
+    const ParsedBatch b = typed("SELECT a ^ b ** c * d");
+    const Expr& product = *core(b).columns[0].expr;
+    CHECK(BinaryOp(product.op) == BinaryOp::Mul);
+    CHECK_EQ(product.lhs->name, "**");
+    CHECK_EQ(product.lhs->list[0]->name, "^");
+}
+
+TEST(namesKeepTheirCase)
+{
+    const ParsedBatch b = typed("SELECT Total, MyCol AS MyName FROM MyTable");
+    const SelectCore& c = core(b);
+    CHECK_EQ(c.columns[0].expr->name, "Total");
+    CHECK_EQ(c.columns[1].expr->name, "MyCol");
+    CHECK_EQ(c.columns[1].alias, "MyName");
+    CHECK_EQ(c.from[0].name, "MyTable");
+}
+
+TEST(predicatesAreAsWritten)
+{
+    const ParsedBatch b = typed("SELECT a IS TRUE, a IS NOT FALSE, a IS NOT DISTINCT FROM b, a ILIKE 'x%', a NOT LIKE 'x%'");
+    const SelectCore& c = core(b);
+    CHECK(c.columns[0].expr->kind == ExprKind::Is && !c.columns[0].expr->distinct && !c.columns[0].expr->negated);
+    CHECK(c.columns[1].expr->kind == ExprKind::Is && c.columns[1].expr->negated);
+    CHECK(c.columns[2].expr->kind == ExprKind::Is && c.columns[2].expr->distinct);
+    CHECK(c.columns[3].expr->kind == ExprKind::Like && c.columns[3].expr->distinct);
+    CHECK(c.columns[3].expr->lhs->kind == ExprKind::Column);
+    CHECK(c.columns[4].expr->kind == ExprKind::Like && !c.columns[4].expr->distinct);
+}
+
+TEST(orderByAllAndNullsAreAsWritten)
+{
+    const ParsedBatch b = typed("SELECT a FROM t ORDER BY ALL DESC NULLS FIRST");
+    const std::vector<OrderTerm>& all = std::get<SelectStmt>(b.statements.at(0).body).order;
+    CHECK(all.size() == 1 && all[0].expr->star && all[0].desc && all[0].nulls == 1);
+    const ParsedBatch d = typed("SELECT a FROM t ORDER BY a DESC, b");
+    for (const OrderTerm& t : std::get<SelectStmt>(d.statements.at(0).body).order)
+        CHECK_EQ(int(t.nulls), 0);
+}
+
+TEST(aDerivedTableKeepsItsColumnNames)
+{
+    const ParsedBatch b = typed("SELECT * FROM (VALUES (1, 2)) t(a), (SELECT * FROM u) v(b, c)");
+    const SelectCore& c = core(b);
+    CHECK_EQ(c.from[0].columnNames.size(), 1u);
+    CHECK_EQ(c.from[1].columnNames.at(1), "c");
+    CHECK_EQ(c.from[0].subquery->cores.at(0).values.size(), 1u);
 }
 
 TEST(callsKeepTheirNames)

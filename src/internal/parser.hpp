@@ -75,7 +75,7 @@ struct ParseOptions
 {
     /// PostgreSQL: keep the types and the operators as written, for a planner with a full type system. Casts keep the
     /// name of the type, date arithmetic stays a binary operator, functions keep their names and need not exist,
-    /// and grouping sets stay in one core. Also reads COPY, QUALIFY, GROUP BY ALL, * EXCLUDE and named arguments.
+    /// names keep their case, and grouping sets stay in one core. Also reads COPY, QUALIFY, GROUP BY ALL, * EXCLUDE and named arguments.
     /// The engine cannot run a tree that this option gives.
     bool typed = false;
 };
