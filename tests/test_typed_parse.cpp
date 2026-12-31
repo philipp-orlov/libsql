@@ -198,6 +198,76 @@ TEST(concatIsBelowArithmetic)
     CHECK(BinaryOp(eq.lhs->lhs->rhs->op) == BinaryOp::Add);
 }
 
+TEST(selectCanStartWithFrom)
+{
+    ParsedBatch b = typed("FROM t; FROM t SELECT DISTINCT a WHERE b > 1; SELECT x FROM (FROM t LIMIT 3) q WHERE x IN (FROM u); INSERT INTO t BY NAME FROM u; SELECT a, b, FROM t");
+    CHECK(core(b).columns.at(0).star && core(b).from.size() == 1 && !core(b).where);
+    const SelectCore& second = std::get<SelectStmt>(b.statements[1].body).cores[0];
+    CHECK(second.distinct && second.where && second.columns.at(0).expr->name == "a");
+    CHECK(std::get<InsertStmt>(b.statements[3].body).byName);
+    CHECK_EQ(std::get<SelectStmt>(b.statements[4].body).cores[0].columns.size(), 2u);
+    CHECK_THROWS(typed("FROM t WHERE a SELECT b"), ErrorCode::SyntaxError);
+    CHECK_THROWS(parse("FROM t"), ErrorCode::SyntaxError);
+}
+
+TEST(starsHaveOptions)
+{
+    ParsedBatch b = typed("SELECT * EXCLUDE (a) REPLACE (b + 1 AS b, 2 AS c) RENAME (d AS e), t.* REPLACE 1 AS x, * NOT ILIKE 'a%', "
+                          "COLUMNS('x.*') + 1, COLUMNS(t.* EXCLUDE (a, b)), n: 1 + 2 FROM t");
+    const std::vector<ResultColumn>& c = core(b).columns;
+    CHECK_EQ(c.size(), 6u);
+    CHECK(c[0].exclude.at(0) == "a" && c[0].replace.at(1).first == "c" && c[0].rename.at(0).second == "e");
+    CHECK(c[1].starTable == "t" && c[1].replace.size() == 1);
+    CHECK(c[2].like && c[2].like->negated && c[2].like->distinct && c[2].like->rhs->literal.toText() == "a%");
+    CHECK(c[3].expr->lhs->name == "columns" && !c[3].expr->lhs->star);
+    CHECK(c[4].expr->star && c[4].expr->table == "t" && c[4].expr->list.size() == 2);
+    CHECK_EQ(c[5].alias, "n");
+}
+
+TEST(limitsSamplesAndJoinsOfDuckdbAreRead)
+{
+    ParsedBatch b = typed("SELECT 1 UNION ALL BY NAME SELECT 2 LIMIT 10% OFFSET 2; SELECT * FROM t LIMIT 5 + 5 PERCENT; "
+                          "SELECT * FROM t TABLESAMPLE reservoir(20 ROWS) REPEATABLE (42), u SEMI JOIN v USING (a) ANTI JOIN w ON a = b "
+                          "POSITIONAL JOIN x WHERE a USING SAMPLE 10% (bernoulli, 7)");
+    const SelectStmt& s = std::get<SelectStmt>(b.statements[0].body);
+    CHECK(s.limitPercent && s.offset && s.cores[1].byName && s.ops[0] == CompoundOp::UnionAll);
+    CHECK(std::get<SelectStmt>(b.statements[1].body).limitPercent);
+    const SelectCore& c = std::get<SelectStmt>(b.statements[2].body).cores[0];
+    CHECK(c.from.at(0).sample && !c.from[0].sample->percent && c.from[0].sample->method == "reservoir" && c.from[0].sample->seed);
+    CHECK(c.from.at(2).join == JoinType::Semi && c.from.at(3).join == JoinType::Anti && c.from.at(4).join == JoinType::Positional);
+    CHECK(c.where && c.sample && c.sample->percent && c.sample->method == "bernoulli" && c.sample->seed);
+}
+
+TEST(methodsSlicesAndUnderscoresAreRead)
+{
+    ParsedBatch b = typed("SELECT s.upper().left(2), t.s.lower(), ('a' || 'b').length(), s[1:2], s[:-1], s[2:], s[3], 1_000.5, 1_000");
+    const auto column = [&](std::size_t i) -> const Expr& { return *core(b).columns.at(i).expr; };
+    CHECK(column(0).name == "left" && column(0).list.size() == 2 && column(0).list[0]->name == "upper");
+    CHECK(column(1).name == "lower" && column(1).list.at(0)->table == "t");
+    CHECK_EQ(column(2).name, "length");
+    CHECK(column(3).name == "array_slice" && column(3).list.size() == 3);
+    CHECK(column(4).list.at(1)->literal.type() == Type::Null && column(5).list.at(2)->literal.type() == Type::Null);
+    CHECK(column(6).name == "array_extract" && column(6).list.size() == 2);
+    CHECK_EQ(column(7).literal.toReal(), 1000.5);
+    CHECK_EQ(column(8).literal.toInteger(), 1000);
+}
+
+TEST(describeSummarizePrepareAndReplaceAreRead)
+{
+    ParsedBatch b = typed("DESCRIBE SELECT 1; SUMMARIZE t; DESCRIBE t; PREPARE p AS SELECT ?, $2, $2; EXECUTE p(1, 2); EXECUTE q(a := 1); DEALLOCATE p; "
+                          "CREATE OR REPLACE TABLE t AS FROM u; CREATE OR REPLACE TEMP TABLE t (a INT); INSERT INTO t VALUES (1) RETURNING *, a + 1 AS b");
+    CHECK(!std::get<DescribeStmt>(b.statements.at(0).body).summarize);
+    CHECK(std::get<DescribeStmt>(b.statements.at(1).body).summarize && std::get<DescribeStmt>(b.statements[1].body).select);
+    CHECK_EQ(std::get<PragmaStmt>(b.statements.at(2).body).schema, "describe");
+    CHECK_EQ(std::get<PrepareStmt>(b.statements.at(3).body).parameters.size(), 2u);
+    CHECK_EQ(std::get<ExecuteStmt>(b.statements.at(4).body).args.size(), 2u);
+    CHECK_EQ(std::get<ExecuteStmt>(b.statements.at(5).body).argNames.at(0), "a");
+    CHECK(std::get<ExecuteStmt>(b.statements.at(6).body).deallocate);
+    CHECK(std::get<CreateTableStmt>(b.statements.at(7).body).replace && std::get<CreateTableStmt>(b.statements[7].body).asSelect);
+    CHECK(std::get<CreateTableStmt>(b.statements.at(8).body).replace && std::get<CreateTableStmt>(b.statements[8].body).temp);
+    CHECK_EQ(std::get<InsertStmt>(b.statements.at(9).body).returning.at(1).alias, "b");
+}
+
 TEST(withoutTheOptionNothingChanges)
 {
     CHECK_THROWS(parse("COPY t FROM 'x.csv'"), ErrorCode::Unsupported);

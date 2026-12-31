@@ -375,8 +375,6 @@
         return (cur().isKeyword("ANY") || cur().isKeyword("SOME") || cur().isKeyword("ALL")) && peek().isPunct("(");
     }
 
-    static bool pgSelectAhead(const Token& t) { return t.isKeyword("SELECT") || t.isKeyword("WITH") || t.isKeyword("VALUES"); }
-
     /// x op ANY (subquery | array) and x op ALL (...). = ANY is IN and <> ALL is NOT IN; another operator is an
     /// EXISTS over the rows. An array is a JSON array or a PostgreSQL array text ('{1,2}'): unnest gives its elements.
     ExprPtr pgQuantified(ExprPtr lhs, BinaryOp op)
@@ -393,7 +391,7 @@
         at_ += 2;
         if ((op == BinaryOp::Eq && !all) || (op == BinaryOp::Ne && all)) {
             const bool negated = all;
-            if (pgSelectAhead(cur())) {
+            if (atSelect()) {
                 ExprPtr x = makeExpr(ExprKind::InSelect);
                 x->negated = negated;
                 x->begin = begin;
@@ -436,7 +434,7 @@
         }
         // EXISTS (SELECT 1 FROM (rows) AS pg_q (v) WHERE x op v), and NOT EXISTS (... WHERE NOT (x op v)) for ALL.
         std::unique_ptr<SelectStmt> rows;
-        if (pgSelectAhead(cur())) {
+        if (atSelect()) {
             enter();
             rows = std::make_unique<SelectStmt>(selectStatement());
             leave();
@@ -581,7 +579,7 @@
         return n;
     }
 
-    /// x::type and x[i] after a primary expression.
+    /// x::type and x[i] after a primary expression. Typed parse: x[a:b], and x.f(y).
     ExprPtr pgPostfix(ExprPtr e)
     {
         for (;;) {
@@ -593,6 +591,20 @@
                 e = pgConvert(std::move(e), t, begin);
             } else if (cur().isPunct("[")) {
                 ++at_;
+                if (typed_) {
+                    const std::uint32_t begin = e->begin;
+                    const auto bound = [&](const char* after) { return cur().isPunct(after) ? literal(Value(), cur().offset) : expr(); };
+                    ExprPtr from = bound(":");
+                    if (acceptPunct(":")) {
+                        ExprPtr to = bound("]");
+                        e = pgCallOf("array_slice", begin, std::move(e), std::move(from), std::move(to));
+                    } else {
+                        e = pgCallOf("array_extract", begin, std::move(e), std::move(from));
+                    }
+                    expectPunct("]");
+                    e->end = prevEnd();
+                    continue;
+                }
                 ExprPtr index = expr();
                 if (acceptPunct(":"))
                     throw Error(ErrorCode::Unsupported, "array slices are not supported");
@@ -603,6 +615,11 @@
                     visible = e->name;
                 e = pgCallOf("pg_array_get", begin, std::move(e), std::move(index));
                 pgNames_[e.get()] = visible.empty() ? "?column?" : visible;
+            } else if (atMethod()) {
+                ++at_;
+                const std::string f = take().text;
+                const std::uint32_t begin = e->begin;
+                e = functionCall(f, begin, std::move(e));
             } else {
                 return e;
             }
@@ -1324,7 +1341,7 @@
         } else if (t.isKeyword("CREATE") && pgRoutineAhead()) {
             pgCreateRoutine(out);
         } else if (t.isKeyword("CREATE") && peek().isKeyword("OR") && peek(2).isKeyword("REPLACE") &&
-                   (peek(3).isKeyword("VIEW") || peek(3).isKeyword("TEMP") || peek(3).isKeyword("TEMPORARY"))) {
+                   (peek(3).isKeyword("VIEW") || ((peek(3).isKeyword("TEMP") || peek(3).isKeyword("TEMPORARY")) && !(typed_ && peek(4).isKeyword("TABLE"))))) {
             // CREATE OR REPLACE VIEW: the view of that name goes first.
             const std::size_t mark = at_;
             at_ += 3;
@@ -1403,7 +1420,8 @@
             }
         } else if (t.isKeyword("ALTER")) {
             pgAlter(out);
-        } else if (typed_ && (t.isKeyword("COPY") || t.isKeyword("SET") || t.isKeyword("DESCRIBE"))) {
+        } else if (typed_ && (t.isKeyword("COPY") || t.isKeyword("SET") || t.isKeyword("DESCRIBE") || t.isKeyword("PREPARE") || t.isKeyword("EXECUTE") ||
+                              t.isKeyword("DEALLOCATE"))) {
             out.push_back(statement());
         } else if (t.isKeyword("SET") || t.isKeyword("RESET")) {
             pgSet(out);
@@ -1453,6 +1471,65 @@
             p.value = pragmaValue();
         }
         return p;
+    }
+
+    /// Typed parse: DESCRIBE SELECT ..., SUMMARIZE SELECT ... and SUMMARIZE t. Nothing for DESCRIBE t.
+    std::optional<StatementBody> describeStatement()
+    {
+        DescribeStmt d;
+        d.summarize = cur().isKeyword("SUMMARIZE");
+        ++at_;
+        if (atSelect()) {
+            d.select = std::make_unique<SelectStmt>(selectStatement());
+        } else if (d.summarize) {
+            d.select = std::make_unique<SelectStmt>();
+            SelectCore core;
+            core.columns.emplace_back().star = true;
+            core.from.push_back(fromItem());
+            d.select->cores.push_back(std::move(core));
+        } else {
+            --at_;
+            return std::nullopt;
+        }
+        return d;
+    }
+
+    /// Typed parse: PREPARE name AS statement.
+    PrepareStmt prepareStatement()
+    {
+        ++at_;
+        PrepareStmt p;
+        p.name = name();
+        expectKeyword("AS");
+        const std::size_t count = std::exchange(maxParam_, 0);
+        auto named = std::exchange(namedParams_, {});
+        auto names = std::exchange(paramNames_, {});
+        p.statement = std::make_unique<StatementNode>(statement());
+        p.parameters = std::exchange(paramNames_, std::move(names));
+        namedParams_ = std::move(named);
+        maxParam_ = count;
+        return p;
+    }
+
+    /// Typed parse: EXECUTE name [(value, name := value)] and DEALLOCATE [PREPARE] name.
+    ExecuteStmt executeStatement()
+    {
+        ExecuteStmt e;
+        e.deallocate = take().isKeyword("DEALLOCATE");
+        if (e.deallocate)
+            acceptKeyword("PREPARE");
+        e.name = name();
+        if (!e.deallocate && acceptPunct("(") && !acceptPunct(")")) {
+            do {
+                const bool isNamed = cur().kind == Tok::Identifier && (peek().isPunct(":=") || peek().isPunct("=>"));
+                e.argNames.push_back(isNamed ? take().text : std::string());
+                if (isNamed)
+                    ++at_;
+                e.args.push_back(expr());
+            } while (acceptPunct(","));
+            expectPunct(")");
+        }
+        return e;
     }
 
     /// Typed parse: COPY {table [(columns)] | (query)} {TO | FROM} 'file' [[WITH] (option [value], ...)].
@@ -1586,6 +1663,13 @@
         }
         if (typed_ && t.isKeyword("COPY"))
             return copyStatement();
+        if (typed_ && (t.isKeyword("DESCRIBE") || t.isKeyword("SUMMARIZE")))
+            if (std::optional<StatementBody> d = describeStatement())
+                return d;
+        if (typed_ && t.isKeyword("PREPARE"))
+            return prepareStatement();
+        if (typed_ && (t.isKeyword("EXECUTE") || t.isKeyword("DEALLOCATE")))
+            return executeStatement();
         if (typed_ && (t.isKeyword("SET") || t.isKeyword("DESCRIBE") || (t.isKeyword("SHOW") && peek().isKeyword("TABLES"))))
             return settingStatement();
         if (t.isKeyword("SHOW")) {
@@ -1644,7 +1728,15 @@
                     s.limit.reset();
                     continue;
                 }
+                if (typed_ && cur().kind == Tok::Number && peek().isPunct("%")) {
+                    s.limit = primary();
+                    ++at_;
+                    s.limitPercent = true;
+                    continue;
+                }
                 s.limit = expr();
+                if (typed_ && acceptKeyword("PERCENT"))
+                    s.limitPercent = true;
                 if (acceptPunct(",")) {
                     s.offset = std::move(s.limit);
                     s.limit = expr();
@@ -3715,8 +3807,8 @@
             throw Error(ErrorCode::Unsupported, "FOREACH ... SLICE is not supported");
         expectKeyword("IN");
         plScopes_.push_back(PlScope{label, {}});
-        const bool query = foreach || pgSelectAhead(cur()) || cur().isKeyword("EXECUTE") ||
-                           (cur().isPunct("(") && pgSelectAhead(peek())) ||
+        const bool query = foreach || atSelect() || cur().isKeyword("EXECUTE") ||
+                           (cur().isPunct("(") && isSelect(peek())) ||
                            (cur().kind == Tok::Identifier && plCursors_.count(toLower(cur().text)) &&
                             peek().isKeyword("LOOP"));
         if (!query) {

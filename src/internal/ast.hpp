@@ -240,7 +240,11 @@ struct ResultColumn
     std::string alias;
     bool star = false;
     std::string starTable;  ///< `t.*`; empty for a bare `*`
-    std::vector<std::string> exclude;  ///< typed parse: `* EXCLUDE (a, b)`
+    /// Typed parse: `* EXCLUDE (a, b)`, `* REPLACE (e AS a)`, `* RENAME (a AS b)`, and `* [NOT] LIKE 'a%'`: a Like without lhs.
+    std::vector<std::string> exclude;
+    std::vector<std::pair<std::string, ExprPtr>> replace;
+    std::vector<std::pair<std::string, std::string>> rename;
+    ExprPtr like;
     std::uint32_t begin = 0, end = 0;
 };
 
@@ -251,6 +255,18 @@ enum class JoinType : std::uint8_t
     Right,
     Full,
     Cross,
+    Semi,        ///< typed parse, as the ones after it
+    Anti,
+    Positional,
+};
+
+/// Typed parse: TABLESAMPLE and USING SAMPLE.
+struct SampleClause
+{
+    ExprPtr size;
+    bool percent = false;
+    std::string method;  ///< in lower case; empty when not given
+    ExprPtr seed;
 };
 
 struct FromItem
@@ -281,6 +297,7 @@ struct FromItem
     bool ordinality = false;
     bool aliasNamesColumn = false;
     std::vector<std::string> columnNames;
+    std::unique_ptr<SampleClause> sample;
 };
 
 struct NamedWindow
@@ -305,6 +322,8 @@ struct SelectCore
     bool groupByAll = false;
     ExprPtr qualify;
     bool compoundAll = false;  ///< Typed parse: INTERSECT ALL or EXCEPT ALL is before this SELECT
+    bool byName = false;       ///< Typed parse: UNION [ALL] BY NAME is before this SELECT
+    std::unique_ptr<SampleClause> sample;
     /// Non-empty for `VALUES (...), (...)`.
     std::vector<std::vector<ExprPtr>> values;
 };
@@ -338,6 +357,7 @@ struct SelectStmt
     std::vector<CompoundOp> ops;  ///< between cores; cores.size() - 1 entries
     std::vector<OrderTerm> order;
     ExprPtr limit, offset;
+    bool limitPercent = false;  ///< Typed parse: LIMIT n%
     std::optional<JsonOptions> forJson;
 };
 
@@ -383,6 +403,7 @@ struct InsertStmt
     std::string schema, table, alias;
     std::vector<std::string> columns;
     bool defaultValues = false;
+    bool byName = false;  ///< Typed parse: INSERT INTO t BY NAME
     std::unique_ptr<SelectStmt> select;  ///< VALUES arrive as a select of one VALUES core
     std::vector<Upsert> upserts;
     std::vector<ResultColumn> returning;
@@ -507,6 +528,7 @@ struct CreateTableStmt
     std::vector<TableConstraint> constraints;
     bool withoutRowid = false;
     bool strict = false;
+    bool replace = false;  ///< Typed parse: CREATE OR REPLACE TABLE
     std::unique_ptr<SelectStmt> asSelect;
 };
 
@@ -685,6 +707,30 @@ struct CopyStmt
     std::vector<std::pair<std::string, ExprPtr>> options;  ///< names in lower case; null for an option with no value
 };
 
+/// Typed parse: DESCRIBE of a query, and SUMMARIZE of a query or a table.
+struct DescribeStmt
+{
+    bool summarize = false;
+    std::unique_ptr<SelectStmt> select;
+};
+
+/// Typed parse: PREPARE name AS statement. The numbers of its parameters start at 0.
+struct PrepareStmt
+{
+    std::string name;
+    std::unique_ptr<StatementNode> statement;
+    std::vector<std::string> parameters;  ///< the spelling of each one; empty for ?
+};
+
+/// Typed parse: EXECUTE name [(value, name := value)] and DEALLOCATE [PREPARE] name.
+struct ExecuteStmt
+{
+    bool deallocate = false;
+    std::string name;
+    std::vector<ExprPtr> args;
+    std::vector<std::string> argNames;  ///< empty for a value by position
+};
+
 /// CREATE or ALTER of a stored procedure or a function (Transact-SQL). The statement's text is what the catalog
 /// keeps; parseRoutine() reads the parameters and the body from it.
 struct CreateRoutineStmt
@@ -699,7 +745,7 @@ using StatementBody =
     std::variant<SelectStmt, InsertStmt, UpdateStmt, DeleteStmt, CreateTableStmt,
                  CreateIndexStmt, CreateViewStmt, CreateTriggerStmt, DropStmt, AlterTableStmt,
                  TransactionStmt, PragmaStmt, AttachStmt, DetachStmt, AnalyzeStmt, ReindexStmt,
-                 VacuumStmt, ExplainStmt, CreateRoutineStmt, CopyStmt>;
+                 VacuumStmt, ExplainStmt, CreateRoutineStmt, CopyStmt, DescribeStmt, PrepareStmt, ExecuteStmt>;
 
 /// What a Transact-SQL batch does with one of its statements besides running it. The parser turns IF, WHILE,
 /// TRY and the other control statements into a flat list of statements with jumps between them.

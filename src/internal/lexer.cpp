@@ -351,7 +351,7 @@ std::vector<Token> tokenize(std::string_view text)
     return out;
 }
 
-void tokenizeInto(std::string_view text, std::vector<Token>& out, bool keepCase)
+void tokenizeInto(std::string_view text, std::vector<Token>& out, bool typed)
 {
     out.clear();
     out.reserve(text.size() / 3 + 4);
@@ -458,6 +458,11 @@ void tokenizeInto(std::string_view text, std::vector<Token>& out, bool keepCase)
             t.kind = Tok::Punct;
             t.text.assign(text.data() + i, 2);
             i += 2;
+        } else if (typed && c == ':') {
+            // x[a:b], and name: value.
+            t.kind = Tok::Punct;
+            t.text = ":";
+            ++i;
         } else if (kMssql && (c == '#' || (c == '@' && i + 1 < text.size() && text[i + 1] == '@'))) {
             // #temp and ##temp are table names; @@name is a function with no arguments.
             while (i < text.size() && (text[i] == c))
@@ -473,7 +478,7 @@ void tokenizeInto(std::string_view text, std::vector<Token>& out, bool keepCase)
                 ++i;
             t.kind = Tok::Identifier;
             t.text.assign(text.data() + (start), i - start);
-            if (kFoldNamesToLower && !keepCase)
+            if (kFoldNamesToLower && !typed)
                 for (char& ch : t.text)
                     ch = ch >= 'A' && ch <= 'Z' ? char(ch + 32) : ch;
         } else if (c == '"' || (c == '`' && !kPostgresql)) {
@@ -519,12 +524,14 @@ void tokenizeInto(std::string_view text, std::vector<Token>& out, bool keepCase)
                 t.value = Value(std::int64_t(v));
             } else {
                 bool fractional = false;
-                while (i < text.size() && isDigit(text[i]))
+                // Typed parse: 1_000.
+                const auto isPart = [&] { return isDigit(text[i]) || (typed && text[i] == '_' && isDigit(text[i - 1]) && i + 1 < text.size() && isDigit(text[i + 1])); };
+                while (i < text.size() && isPart())
                     ++i;
                 if (i < text.size() && text[i] == '.' && !(kPostgresql && i + 1 < text.size() && text[i + 1] == '.')) {
                     fractional = true;
                     ++i;
-                    while (i < text.size() && isDigit(text[i]))
+                    while (i < text.size() && isPart())
                         ++i;
                 }
                 if (i < text.size() && (text[i] == 'e' || text[i] == 'E')) {
@@ -545,7 +552,14 @@ void tokenizeInto(std::string_view text, std::vector<Token>& out, bool keepCase)
                         ++i;
                     unrecognized(text, start, i);
                 }
-                const std::string_view digits = text.substr(start, i - start);
+                std::string_view digits = text.substr(start, i - start);
+                std::string plain;
+                if (digits.find('_') != std::string_view::npos) {
+                    for (const char d : digits)
+                        if (d != '_')
+                            plain += d;
+                    digits = plain;
+                }
                 std::int64_t iv = 0;
                 double dv = 0;
                 if (!fractional && parseNumber(digits, iv, dv, true) == NumKind::Integer) {

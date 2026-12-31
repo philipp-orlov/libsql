@@ -27,7 +27,9 @@
         do {
             ResultColumn rc;
             rc.begin = cur().offset;
-            if (acceptPunct("*")) {
+            if (typed_) {
+                rc = resultColumn();
+            } else if (acceptPunct("*")) {
                 rc.star = true;
             } else {
                 rc.expr = expr();
@@ -136,13 +138,16 @@
             while (acceptPunct(","));
             expectPunct(")");
         }
+        if (typed_ && cur().isKeyword("BY") && peek().isKeyword("NAME")) {
+            at_ += 2;
+            s.byName = true;
+        }
         std::vector<ResultColumn> output = outputClause(true, false);
         if (cur().isKeyword("DEFAULT")) {
             ++at_;
             expectKeyword("VALUES");
             s.defaultValues = true;
-        } else if (cur().isKeyword("VALUES") || cur().isKeyword("SELECT") ||
-                   cur().isKeyword("WITH")) {
+        } else if (atSelect()) {
             s.select = std::make_unique<SelectStmt>(selectStatement());
         } else {
             fail();

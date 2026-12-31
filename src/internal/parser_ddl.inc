@@ -7,6 +7,15 @@
     {
         expectKeyword("CREATE");
         bool temp = false;
+        if (typed_ && cur().isKeyword("OR") && peek().isKeyword("REPLACE") &&
+            (peek(2).isKeyword("TABLE") || ((peek(2).isKeyword("TEMP") || peek(2).isKeyword("TEMPORARY")) && peek(3).isKeyword("TABLE")))) {
+            at_ += 2;
+            temp = acceptKeyword("TEMP") || acceptKeyword("TEMPORARY");
+            ++at_;
+            CreateTableStmt s = createTable(temp);
+            s.replace = true;
+            return s;
+        }
         if (kPostgresql) {
             // CREATE OR REPLACE VIEW: the batch drops the view first (pgStatement).
             if (cur().isKeyword("OR") && peek().isKeyword("REPLACE") &&

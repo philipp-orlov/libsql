@@ -257,7 +257,7 @@
     {
         const std::uint32_t begin = lhs->begin;
         if (acceptPunct("(")) {
-            if (cur().isKeyword("SELECT") || cur().isKeyword("VALUES") || cur().isKeyword("WITH")) {
+            if (atSelect()) {
                 ExprPtr x = makeExpr(ExprKind::InSelect);
                 x->negated = negated;
                 x->begin = begin;
@@ -636,6 +636,8 @@
                 e->distinct = true;
                 return e;
             }
+            if (typed_ && t.isKeyword("COLUMNS") && peek().isPunct("("))
+                return columnsCall();
             if (t.isKeyword("CASE"))
                 return caseExpr();
             if (t.isKeyword("EXISTS") && peek().isPunct("(")) {
@@ -659,10 +661,10 @@
             return functionCall(t.text, begin);
         ExprPtr e = makeExpr(ExprKind::Column);
         e->name = t.text;
-        if (acceptPunct(".")) {
+        if (!atMethod() && acceptPunct(".")) {
             e->table = std::move(e->name);
             e->name = name();
-            if (acceptPunct(".")) {
+            if (!atMethod() && acceptPunct(".")) {
                 e->schema = std::move(e->table);
                 e->table = std::move(e->name);
                 e->name = name();
@@ -678,11 +680,14 @@
         return e;
     }
 
+    /// Typed parse: .f( after an expression.
+    bool atMethod() const { return typed_ && cur().isPunct(".") && peek().kind == Tok::Identifier && peek(2).isPunct("("); }
+
     ExprPtr parenthesized()
     {
         const std::uint32_t begin = cur().offset;
         expectPunct("(");
-        if (cur().isKeyword("SELECT") || cur().isKeyword("VALUES") || cur().isKeyword("WITH")) {
+        if (atSelect()) {
             ExprPtr e = makeExpr(ExprKind::Subquery);
             e->select = std::make_unique<SelectStmt>(selectStatement());
             expectPunct(")");
@@ -834,7 +839,8 @@
         return e;
     }
 
-    ExprPtr functionCall(const std::string& fname, std::uint32_t begin)
+    /// `first`: x of x.f(y), which is f(x, y).
+    ExprPtr functionCall(const std::string& fname, std::uint32_t begin, ExprPtr first = nullptr)
     {
         // A Transact-SQL build also has the functions of the database, which the planner finds.
         if (!kStoredFunctions && !typed_ && !knownFunction(fname))
@@ -845,6 +851,8 @@
             writes_ = true;
         ExprPtr e = makeExpr(ExprKind::Function);
         e->name = fname;
+        if (first)
+            e->list.push_back(std::move(first));
         if (acceptPunct("*")) {
             e->star = true;
         } else if (!cur().isPunct(")")) {

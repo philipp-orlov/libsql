@@ -20,7 +20,7 @@
             return false;
         if (t.isKeyword("WINDOW") && peek().kind == Tok::Identifier && peek(2).isKeyword("AS"))
             return false;
-        if (t.isKeyword("RETURNING") || (typed_ && t.isKeyword("QUALIFY")))
+        if (t.isKeyword("RETURNING") || (typed_ && (t.isKeyword("QUALIFY") || t.isKeyword("TABLESAMPLE"))) || atTypedJoin())
             return false;
         if (kMssql && (atStatementStart() || t.isKeyword("OPTION") || t.isKeyword("OUTPUT") || t.isKeyword("OFFSET")))
             return false;
@@ -28,6 +28,20 @@
                             t.isKeyword("LIMIT") || t.isKeyword("INTO") || t.isKeyword("THEN") || t.isKeyword("USING")))
             return false;
         return true;
+    }
+
+    /// A SELECT starts here. In a typed parse it can start with FROM.
+    bool atSelect() const { return isSelect(cur()); }
+    bool isSelect(const Token& t) const
+    {
+        return t.isKeyword("SELECT") || t.isKeyword("VALUES") || t.isKeyword("WITH") || (typed_ && t.isKeyword("FROM"));
+    }
+
+    /// Typed parse: the words of a join that are not in the shared grammar.
+    bool atTypedJoin() const
+    {
+        const Token& t = cur();
+        return typed_ && peek().isKeyword("JOIN") && (t.isKeyword("SEMI") || t.isKeyword("ANTI") || t.isKeyword("POSITIONAL"));
     }
 
     std::string alias()
@@ -73,12 +87,16 @@
             } else {
                 break;
             }
+            const bool byName = typed_ && (op == CompoundOp::Union || op == CompoundOp::UnionAll) && cur().isKeyword("BY") && peek().isKeyword("NAME");
+            if (byName)
+                at_ += 2;
             if (s.cores.size() >= kMaxCompound)
                 failWith("too many terms in compound SELECT");
             const bool all = typed_ && (op == CompoundOp::Intersect || op == CompoundOp::Except) && acceptKeyword("ALL");
             s.ops.push_back(op);
             s.cores.push_back(selectCore());
             s.cores.back().compoundAll = all;
+            s.cores.back().byName = byName;
             takeGroupingCores();
         }
         --selectNest_;
@@ -224,18 +242,23 @@
         const std::size_t startToken = at_;
         const bool intoBefore = into_;
         PgGrouping grouping;
-        if (!(kPostgresql && plpgsql_ && selectNest_ == 1 && acceptKeyword("PERFORM")))
+        // Typed parse: FROM t SELECT a WHERE b, and FROM t alone, which is SELECT *.
+        const bool fromFirst = typed_ && acceptKeyword("FROM");
+        if (fromFirst)
+            core.from = fromClause();
+        const bool selects = !fromFirst || cur().isKeyword("SELECT");
+        if (!(kPostgresql && plpgsql_ && selectNest_ == 1 && acceptKeyword("PERFORM")) && selects)
             expectKeyword("SELECT");
-        if (kPostgresql && cur().isKeyword("DISTINCT") && peek().isKeyword("ON")) {
+        if (kPostgresql && selects && cur().isKeyword("DISTINCT") && peek().isKeyword("ON")) {
             at_ += 2;
             expectPunct("(");
             do
                 core.distinctOn.push_back(expr());
             while (acceptPunct(","));
             expectPunct(")");
-        } else if (acceptKeyword("DISTINCT"))
+        } else if (selects && acceptKeyword("DISTINCT"))
             core.distinct = true;
-        else
+        else if (selects)
             acceptKeyword("ALL");
         if (kMssql && cur().isKeyword("TOP")) {
             ++at_;
@@ -255,9 +278,13 @@
                 throw Error(ErrorCode::Unsupported, "TOP is supported in the first SELECT of a statement only");
             *top = std::move(n);
         }
-        do
-            core.columns.push_back(resultColumn());
-        while (acceptPunct(","));
+        if (selects) {
+            do
+                core.columns.push_back(resultColumn());
+            while (acceptPunct(",") && !(typed_ && cur().isKeyword("FROM")));
+        } else {
+            core.columns.emplace_back().star = true;
+        }
         if (kMssql && selectNest_ == 1 && !into_ && cur().isKeyword("INTO")) {
             ++at_;
             into_ = true;
@@ -278,7 +305,7 @@
                 qualifiedName(intoSchema_, intoName_);
             }
         }
-        if (acceptKeyword("FROM"))
+        if (!fromFirst && acceptKeyword("FROM"))
             core.from = fromClause();
         if (acceptKeyword("WHERE"))
             core.where = expr();
@@ -307,6 +334,10 @@
         }
         if (typed_ && acceptKeyword("QUALIFY"))
             core.qualify = expr();
+        if (typed_ && cur().isKeyword("USING") && peek().isKeyword("SAMPLE")) {
+            at_ += 2;
+            core.sample = sampleClause();
+        }
         if constexpr (kPostgresql) {
             if (grouping.sets > 0 && pass < 0) {
                 // Read the core again for each grouping set.
@@ -333,19 +364,111 @@
         return core;
     }
 
-    /// Typed parse: EXCLUDE (a, b) or EXCLUDE a, after a star.
-    void excludeColumns(ResultColumn& rc)
+    /// Typed parse: `10 ROWS`, `10%`, `10% (bernoulli, 42)` and `reservoir(10 ROWS) REPEATABLE (42)`.
+    std::unique_ptr<SampleClause> sampleClause()
     {
-        if (!typed_ || !acceptKeyword("EXCLUDE"))
-            return;
+        auto s = std::make_unique<SampleClause>();
+        const auto size = [&] {
+            s->size = primary();
+            s->percent = acceptPunct("%") || acceptKeyword("PERCENT");
+            if (!s->percent)
+                acceptKeyword("ROWS");
+        };
+        if (cur().kind == Tok::Identifier) {
+            s->method = toLower(take().text);
+            expectPunct("(");
+            size();
+            expectPunct(")");
+        } else {
+            size();
+            if (acceptPunct("(")) {
+                s->method = toLower(name());
+                if (acceptPunct(","))
+                    s->seed = primary();
+                expectPunct(")");
+            }
+        }
+        if (acceptKeyword("REPEATABLE")) {
+            expectPunct("(");
+            s->seed = primary();
+            expectPunct(")");
+        }
+        return s;
+    }
+
+    /// Typed parse: f for each item of `(a, b)`, or for one item without parentheses.
+    template <class F>
+    void oneOrMany(F&& f)
+    {
         if (!acceptPunct("(")) {
-            rc.exclude.push_back(name());
+            f();
             return;
         }
         do
-            rc.exclude.push_back(name());
+            f();
         while (acceptPunct(","));
         expectPunct(")");
+    }
+
+    /// Typed parse: what can be after a star: EXCLUDE, REPLACE, RENAME, or LIKE.
+    void starOptions(ResultColumn& rc)
+    {
+        if (!typed_)
+            return;
+        if (acceptKeyword("EXCLUDE"))
+            oneOrMany([&] { rc.exclude.push_back(name()); });
+        if (acceptKeyword("REPLACE"))
+            oneOrMany([&] {
+                ExprPtr e = expr();
+                expectKeyword("AS");
+                rc.replace.emplace_back(name(), std::move(e));
+            });
+        if (acceptKeyword("RENAME"))
+            oneOrMany([&] {
+                std::string from = name();
+                expectKeyword("AS");
+                rc.rename.emplace_back(std::move(from), name());
+            });
+        const bool negated = cur().isKeyword("NOT") && (peek().isKeyword("LIKE") || peek().isKeyword("ILIKE"));
+        if (negated)
+            ++at_;
+        if (cur().isKeyword("LIKE") || cur().isKeyword("ILIKE")) {
+            rc.like = makeExpr(ExprKind::Like);
+            rc.like->op = std::uint8_t(LikeKind::Like);
+            rc.like->negated = negated;
+            rc.like->distinct = take().isKeyword("ILIKE");
+            rc.like->rhs = bitwise();
+        }
+    }
+
+    /// Typed parse: COLUMNS('regex'), COLUMNS(*), COLUMNS(t.* EXCLUDE a). A star has the names of EXCLUDE in `list`.
+    ExprPtr columnsCall()
+    {
+        ExprPtr e = makeExpr(ExprKind::Function);
+        e->begin = cur().offset;
+        e->name = "columns";
+        at_ += 2;
+        if (cur().kind == Tok::Identifier && peek().isPunct(".") && peek(2).isPunct("*")) {
+            e->table = take().text;
+            ++at_;
+        }
+        if (acceptPunct("*")) {
+            e->star = true;
+            ResultColumn rc;
+            starOptions(rc);
+            if (!rc.replace.empty() || !rc.rename.empty() || rc.like)
+                throw Error(ErrorCode::Unsupported, "COLUMNS(*) takes only EXCLUDE");
+            for (const std::string& x : rc.exclude) {
+                e->list.push_back(makeExpr(ExprKind::Column));
+                e->list.back()->name = x;
+            }
+        } else {
+            e->list.push_back(expr());
+        }
+        expectPunct(")");
+        e->end = prevEnd();
+        settle(*e);
+        return e;
     }
 
     ResultColumn resultColumn()
@@ -354,7 +477,7 @@
         rc.begin = cur().offset;
         if (acceptPunct("*")) {
             rc.star = true;
-            excludeColumns(rc);
+            starOptions(rc);
             return rc;
         }
         if (kMssql && selectNest_ == 1 && cur().kind == Tok::Parameter && (peek().isPunct("=") || isCompoundAssign(peek()))) {
@@ -367,7 +490,7 @@
             rc.star = true;
             rc.starTable = take().text;
             at_ += 2;
-            excludeColumns(rc);
+            starOptions(rc);
             return rc;
         }
         if (cur().kind == Tok::Identifier && peek().isPunct(".") &&
@@ -377,6 +500,14 @@
             rc.star = true;
             rc.starTable = take().text;
             at_ += 2;
+            return rc;
+        }
+        if (typed_ && cur().kind == Tok::Identifier && peek().isPunct(":")) {
+            // name: expression.
+            rc.alias = take().text;
+            ++at_;
+            rc.expr = expr();
+            rc.end = prevEnd();
             return rc;
         }
         rc.expr = expr();
@@ -421,6 +552,9 @@
                     join = JoinType::Inner;
                 } else if (acceptKeyword("CROSS")) {
                     join = JoinType::Cross;
+                } else if (atTypedJoin()) {
+                    join = cur().isKeyword("SEMI") ? JoinType::Semi : cur().isKeyword("ANTI") ? JoinType::Anti : JoinType::Positional;
+                    ++at_;
                 }
                 // CROSS APPLY f(a.x) and OUTER APPLY f(a.x): a join to a function that reads the row on the left.
                 if (kMssql && at_ == mark + 1 && join == JoinType::Cross && cur().isKeyword("APPLY")) {
@@ -448,7 +582,8 @@
             if (cur().isKeyword("ON") && !peek().isKeyword("CONFLICT")) {
                 ++at_;
                 item.on = expr();
-            } else if (acceptKeyword("USING")) {
+            } else if (cur().isKeyword("USING") && !(typed_ && peek().isKeyword("SAMPLE"))) {
+                ++at_;
                 expectPunct("(");
                 do
                     item.usingColumns.push_back(name());
@@ -470,7 +605,7 @@
             ++at_;
         if (acceptPunct("(")) {
             enter();
-            if (cur().isKeyword("SELECT") || cur().isKeyword("VALUES") || cur().isKeyword("WITH")) {
+            if (atSelect()) {
                 item.kind = FromItem::Kind::Subquery;
                 item.subquery = std::make_unique<SelectStmt>(selectStatement());
             } else {
@@ -550,6 +685,8 @@
             }
         }
         item.lateral = lateral;
+        if (typed_ && acceptKeyword("TABLESAMPLE"))
+            item.sample = sampleClause();
         if (kMssql && cur().isKeyword("WITH") && peek().isPunct("(")) {
             ++at_;
             skipParenthesized();

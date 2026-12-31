@@ -96,8 +96,8 @@ bool isJoinWord(std::string_view w) noexcept;
 
 /// Splits `text` into tokens, ending with one Tok::End. Throws SyntaxError.
 std::vector<Token> tokenize(std::string_view text);
-/// The same into `out`, which keeps its capacity. `keepCase`: names without quotes are as written, in PostgreSQL too.
-void tokenizeInto(std::string_view text, std::vector<Token>& out, bool keepCase = false);
+/// The same into `out`, which keeps its capacity. `typed`: names without quotes are as written, in PostgreSQL too.
+void tokenizeInto(std::string_view text, std::vector<Token>& out, bool typed = false);
 
 /// True when `text` ends with a complete statement: a `;` outside quotes,
 /// comments and CREATE TRIGGER bodies (sqlite3_complete).
