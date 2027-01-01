@@ -20,7 +20,7 @@
             return false;
         if (t.isKeyword("WINDOW") && peek().kind == Tok::Identifier && peek(2).isKeyword("AS"))
             return false;
-        if (t.isKeyword("RETURNING") || (typed_ && (t.isKeyword("QUALIFY") || t.isKeyword("TABLESAMPLE"))) || atTypedJoin() || atAsof() || (typed_ && isPivot(t)))
+        if (t.isKeyword("RETURNING") || (typed_ && (t.isKeyword("QUALIFY") || t.isKeyword("TABLESAMPLE") || t.isKeyword("WITH"))) || atTypedJoin() || atAsof() || (typed_ && isPivot(t)))
             return false;
         if (kMssql && (atStatementStart() || t.isKeyword("OPTION") || t.isKeyword("OUTPUT") || t.isKeyword("OFFSET")))
             return false;

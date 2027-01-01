@@ -488,7 +488,9 @@ private:
             return e;
         }
         if (t.isKeyword("WITH")) {
+            const std::uint32_t withBegin = t.offset;
             auto with = withClause();
+            const std::uint32_t withEnd = prevEnd();
             if (atSelect() || atSelectInParens(true))
                 return selectAfterWith(std::move(with));
             if (cur().isKeyword("INSERT") || cur().isKeyword("REPLACE"))
@@ -497,8 +499,12 @@ private:
                 return update(std::move(with));
             if (cur().isKeyword("DELETE"))
                 return remove(std::move(with));
-            if (typed_ && cur().isKeyword("MERGE"))
-                return merge(std::move(with));
+            if (typed_ && cur().isKeyword("MERGE")) {
+                MergeStmt m = merge(std::move(with));
+                m.withBegin = withBegin;
+                m.withEnd = withEnd;
+                return m;
+            }
             fail();
         }
         if (atSelect() || atSelectInParens(true)) {

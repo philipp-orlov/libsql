@@ -1997,7 +1997,9 @@
         if (acceptKeyword("AS") || (cur().kind == Tok::Identifier && !cur().isKeyword("USING")))
             m.alias = name();
         expectKeyword("USING");
+        m.sourceBegin = cur().offset;
         m.source.push_back(oneFromItem());
+        m.sourceEnd = prevEnd();
         if (acceptKeyword("USING")) {
             expectPunct("(");
             do

@@ -819,6 +819,7 @@ struct MergeStmt
     std::unique_ptr<WithClause> with;
     std::string schema, table, alias;
     std::vector<FromItem> source;  ///< one item
+    std::uint32_t withBegin = 0, withEnd = 0, sourceBegin = 0, sourceEnd = 0;  ///< their spans; withEnd: 0 for none
     ExprPtr on;
     std::vector<std::string> usingColumns;
     std::vector<Action> actions;
