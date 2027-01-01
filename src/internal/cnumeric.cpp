@@ -85,7 +85,8 @@ double parseDouble(const char* text, char** end) noexcept
 
 int formatShortest(char* buf, std::size_t size, double v) noexcept
 {
-    if (size == 0)
+    // The test of buf is for GCC: with the sanitizers it warns about a path with a null buffer.
+    if (!buf || size == 0)
         return 0;
     if (std::isfinite(v) && size > base::kMaxShortest) {
         if (v == 0.0) {

@@ -195,7 +195,6 @@ struct JsonState
     bool emitPath(Out& o, int node, const Value* values, std::size_t count) const;
     bool emitPath(Out& o, int node, const Row& row) const;
     bool anyContent(int node, const Value* values, std::size_t count) const;
-    bool anyContent(int node, const Row& row) const;
 };
 
 }  // namespace
@@ -280,11 +279,6 @@ bool JsonState::anyContent(int node, const Value* values, std::size_t count) con
             return true;
     }
     return false;
-}
-
-bool JsonState::anyContent(int node, const Row& row) const
-{
-    return anyContent(node, row.values().begin(), row.values().size());
 }
 
 bool JsonState::emitPath(Out& o, int node, const Value* values, std::size_t count) const
