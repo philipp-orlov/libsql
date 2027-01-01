@@ -1753,7 +1753,24 @@
         if (acceptPunct("(")) {
             do {
                 const std::string option = toLower(name());
-                c.options.emplace_back(option, cur().isPunct(",") || cur().isPunct(")") ? nullptr : pragmaValue());
+                ExprPtr value;
+                if (acceptPunct("(")) {  // PARTITION_BY (a, b), FORCE_QUOTE (*): the names as a list of texts
+                    value = makeExpr(ExprKind::Function);
+                    value->name = "list_value";
+                    do {
+                        value->list.push_back(makeExpr(ExprKind::Literal));
+                        value->list.back()->literal = Value(acceptPunct("*") ? std::string("*") : name());
+                    } while (acceptPunct(","));
+                    expectPunct(")");
+                } else if (cur().isPunct("[") || cur().isPunct("{")) {
+                    value = expr();
+                } else if (acceptPunct("*")) {
+                    value = makeExpr(ExprKind::Literal);
+                    value->literal = Value("*");
+                } else if (!cur().isPunct(",") && !cur().isPunct(")")) {
+                    value = pragmaValue();
+                }
+                c.options.emplace_back(option, std::move(value));
             } while (acceptPunct(","));
             expectPunct(")");
         }
