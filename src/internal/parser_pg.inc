@@ -50,7 +50,15 @@
             t.base = "DOUBLE PRECISION";
         else if ((t.base == "CHARACTER" || t.base == "CHAR" || t.base == "BIT") && acceptKeyword("VARYING"))
             t.base += " VARYING";
-        if (cur().isPunct("(") && t.base != "RECORD") {
+        if (typed_ && cur().isPunct("(") && pgIs(t.base, {"STRUCT", "ROW", "MAP", "TUPLE", "UNION"})) {
+            int depth = 0;  // the text has the types inside
+            do {
+                if (cur().kind == Tok::End)
+                    fail();
+                depth += cur().isPunct("(") ? 1 : cur().isPunct(")") ? -1 : 0;
+                ++at_;
+            } while (depth > 0);
+        } else if (cur().isPunct("(") && t.base != "RECORD") {
             ++at_;
             if (cur().kind != Tok::Number)
                 fail();
@@ -389,6 +397,12 @@
         const std::uint32_t begin = lhs->begin;
         const bool all = cur().isKeyword("ALL");
         at_ += 2;
+        if (typed_ && !atSelect()) {
+            // list_any(x, list, op) and list_all(x, list, op).
+            ExprPtr list = expr();
+            expectPunct(")");
+            return pgCallOf(all ? "list_all" : "list_any", begin, std::move(lhs), std::move(list), pgInt(std::int64_t(op), begin));
+        }
         if ((op == BinaryOp::Eq && !all) || (op == BinaryOp::Ne && all)) {
             const bool negated = all;
             if (atSelect()) {
@@ -540,7 +554,9 @@
             // Arrays: a @> b contains, a <@ b is contained by, a && b overlaps.
             const std::string op = take().text;
             ExprPtr rhs = relational();
-            if (op == "<@")
+            if (typed_)
+                e = pgCallOf(op.c_str(), begin, std::move(e), std::move(rhs));
+            else if (op == "<@")
                 e = pgCallOf("pg_array_contains", begin, std::move(rhs), std::move(e));
             else
                 e = pgCallOf(op == "@>" ? "pg_array_contains" : "pg_array_overlap", begin, std::move(e), std::move(rhs));
@@ -616,11 +632,17 @@
                 ++at_;
                 if (typed_) {
                     const std::uint32_t begin = e->begin;
+                    // x[from:to] and x[from:to:step]. A bound can be absent; before a step, `-` stands for an absent end.
                     const auto bound = [&](const char* after) { return cur().isPunct(after) ? literal(Value(), cur().offset) : expr(); };
                     ExprPtr from = bound(":");
                     if (acceptPunct(":")) {
-                        ExprPtr to = bound("]");
-                        e = pgCallOf("array_slice", begin, std::move(e), std::move(from), std::move(to));
+                        if (cur().isPunct("-") && peek().isPunct(":"))
+                            ++at_;
+                        ExprPtr to = bound(cur().isPunct(":") ? ":" : "]");
+                        if (acceptPunct(":"))
+                            e = pgCallOf("array_slice", begin, std::move(e), std::move(from), std::move(to), expr());
+                        else
+                            e = pgCallOf("array_slice", begin, std::move(e), std::move(from), std::move(to));
                     } else {
                         e = pgCallOf("array_extract", begin, std::move(e), std::move(from));
                     }
@@ -638,6 +660,12 @@
                     visible = e->name;
                 e = pgCallOf("pg_array_get", begin, std::move(e), std::move(index));
                 pgNames_[e.get()] = visible.empty() ? "?column?" : visible;
+            } else if (typed_ && cur().isPunct(".") && peek().kind == Tok::Identifier && !peek(2).isPunct("(")) {
+                ++at_;  // the field of a struct
+                const std::uint32_t begin = e->begin;
+                ExprPtr field = literal(Value(cur().text), cur().offset);
+                ++at_;
+                e = pgCallOf("struct_extract", begin, std::move(e), std::move(field));
             } else if (atMethod()) {
                 ++at_;
                 const std::string f = take().text;
@@ -647,6 +675,120 @@
                 return e;
             }
         }
+    }
+
+    // ---- typed parse: lists, structs and maps ----
+
+    /// name := value and name => value: a call of := with the name and the value.
+    ExprPtr typedArgument()
+    {
+        if (cur().kind != Tok::Identifier || !(peek().isPunct(":=") || peek().isPunct("=>")))
+            return expr();
+        const std::uint32_t begin = cur().offset;
+        ExprPtr key = literal(Value(cur().text), begin);
+        at_ += 2;
+        return pgCallOf(":=", begin, std::move(key), expr());
+    }
+
+    /// [a, b]: list_value(a, b). [f(x) FOR x IN list IF condition]: list_transform(list_filter(list, ...), ...).
+    ExprPtr listLiteral()
+    {
+        const std::uint32_t begin = cur().offset;
+        expectPunct("[");
+        std::vector<ExprPtr> items;
+        while (!cur().isPunct("]")) {
+            items.push_back(expr());
+            if (items.size() == 1 && acceptKeyword("FOR")) {
+                std::vector<std::string> names;
+                do
+                    names.push_back(name());
+                while (acceptPunct(","));
+                expectKeyword("IN");
+                ExprPtr list = relational();
+                if (acceptKeyword("IF"))
+                    list = pgCallOf("list_filter", begin, std::move(list), lambdaOf(names, expr(), begin));
+                expectPunct("]");
+                return pgCallOf("list_transform", begin, std::move(list), lambdaOf(names, std::move(items[0]), begin));
+            }
+            if (!acceptPunct(","))
+                break;
+        }
+        expectPunct("]");
+        return pgCall("list_value", begin, std::move(items));
+    }
+
+    /// {'a': 1, b: 2}: struct_pack(a := 1, b := 2).
+    ExprPtr structLiteral()
+    {
+        const std::uint32_t begin = cur().offset;
+        expectPunct("{");
+        std::vector<ExprPtr> fields;
+        while (!cur().isPunct("}")) {
+            if (cur().kind != Tok::Identifier && cur().kind != Tok::String)
+                fail();
+            const std::uint32_t at = cur().offset;
+            const bool text = cur().kind == Tok::String;
+            const Token& t = take();
+            ExprPtr key = literal(text ? t.value : Value(t.text), at);
+            expectPunct(":");
+            fields.push_back(pgCallOf(":=", at, std::move(key), expr()));
+            if (!acceptPunct(","))
+                break;
+        }
+        expectPunct("}");
+        return pgCall("struct_pack", begin, std::move(fields));
+    }
+
+    /// MAP {k: v}: map(list_value(k), list_value(v)).
+    ExprPtr mapLiteral()
+    {
+        const std::uint32_t begin = cur().offset;
+        at_ += 2;
+        std::vector<ExprPtr> keys, values;
+        while (!cur().isPunct("}")) {
+            keys.push_back(expr());
+            expectPunct(":");
+            values.push_back(expr());
+            if (!acceptPunct(","))
+                break;
+        }
+        expectPunct("}");
+        ExprPtr k = pgCall("list_value", begin, std::move(keys));
+        return pgCallOf("map", begin, std::move(k), pgCall("list_value", begin, std::move(values)));
+    }
+
+    /// Names and a colon come after this word.
+    bool atLambda() const
+    {
+        std::size_t i = 1;
+        while (peek(i).kind == Tok::Identifier && peek(i + 1).isPunct(","))
+            i += 2;
+        return peek(i).kind == Tok::Identifier && peek(i + 1).isPunct(":");
+    }
+
+    /// LAMBDA x, i: body.
+    ExprPtr lambda()
+    {
+        const std::uint32_t begin = cur().offset;
+        ++at_;
+        std::vector<std::string> names;
+        do
+            names.push_back(name());
+        while (acceptPunct(","));
+        expectPunct(":");
+        return lambdaOf(names, expr(), begin);
+    }
+
+    /// A call of lambda with the parameters, which are columns, and the body.
+    ExprPtr lambdaOf(const std::vector<std::string>& names, ExprPtr body, std::uint32_t begin)
+    {
+        std::vector<ExprPtr> parts;
+        for (const std::string& n : names) {
+            parts.push_back(makeExpr(ExprKind::Column));
+            parts.back()->name = n;
+        }
+        parts.push_back(std::move(body));
+        return pgCall("lambda", begin, std::move(parts));
     }
 
     ExprPtr pgNamed(ExprPtr e, std::string visible)
@@ -708,7 +850,10 @@
             column->end = prevEnd();
             std::vector<ExprPtr> args;
             args.push_back(std::move(column));
-            core.columns.push_back(this->column(pgCall("json_group_array", begin, std::move(args))));
+            ExprPtr list = pgCall(typed_ ? "list" : "json_group_array", begin, std::move(args));
+            if (typed_)
+                list = pgCallOf("coalesce", begin, std::move(list), pgCall("list_value", begin, {}));
+            core.columns.push_back(this->column(std::move(list)));
             FromItem from;
             from.kind = FromItem::Kind::Subquery;
             from.subquery = std::move(inner);
@@ -734,6 +879,14 @@
                     return pgNamed(pgCall(w[1], begin, {}), toLower(w[0]));
                 }
             }
+        }
+        if (typed_ && t.isKeyword("MAP") && peek().isPunct("{"))
+            return mapLiteral();
+        if (typed_ && t.isKeyword("LAMBDA") && atLambda())
+            return lambda();
+        if (typed_ && t.isKeyword("ARRAY") && peek().isPunct("[")) {
+            ++at_;
+            return listLiteral();
         }
         // ARRAY[a, b]: an array, which is a JSON array here.
         if (t.isKeyword("ARRAY") && peek().isPunct("[")) {
@@ -876,8 +1029,16 @@
             return pgNamed(pgCallOf("pg_overlay", begin, std::move(x), std::move(with), std::move(from)), "overlay");
         }
         if (t.isKeyword("ROW") && !peek(2).isPunct(")")) {
+            const std::uint32_t begin = t.offset;
             ++at_;
-            return parenthesized();
+            ExprPtr x = parenthesized();
+            if (!typed_ || x->kind == ExprKind::RowValue)
+                return x;
+            ExprPtr row = makeExpr(ExprKind::RowValue);  // ROW(x) has one value
+            row->begin = begin;
+            row->end = x->end;
+            row->list.push_back(std::move(x));
+            return row;
         }
         return nullptr;
     }

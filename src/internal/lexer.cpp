@@ -629,6 +629,10 @@ void tokenizeInto(std::string_view text, std::vector<Token>& out, bool typed)
             std::size_t len = 1;
             switch (c) {
                 case '-': len = n1 == '>' ? (n2 == '>' ? 3 : 2) : 1; break;
+                case '{': case '}':  // {'a': 1}
+                    if (!typed)
+                        unrecognized(text, start, start + 1);
+                    break;
                 case '[': case ']': case '^':
                     if (!kPostgresql)
                         unrecognized(text, start, start + 1);

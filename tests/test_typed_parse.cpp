@@ -309,6 +309,66 @@ TEST(timeZones)
     }
 }
 
+TEST(listsStructsAndMaps)
+{
+    const ParsedBatch b = typed("SELECT [1, 2], {'a': 1, B: [2]}, MAP {'k': 1}, ARRAY[3], [], x[1].f.g, struct_pack(a := 1), s.a.b.c, 1 IN [1], "
+                                "3 > ANY([1]), ARRAY(SELECT 1)");
+    const auto& c = core(b).columns;
+    CHECK_EQ(c.at(0).expr->name, "list_value");
+    CHECK_EQ(c[0].expr->list.size(), 2u);
+    const Expr& s = *c.at(1).expr;
+    CHECK_EQ(s.name, "struct_pack");
+    CHECK_EQ(s.list.at(1)->name, ":=");
+    CHECK_EQ(s.list[1]->list.at(0)->literal.toText(), "B");
+    CHECK_EQ(s.list[1]->list.at(1)->name, "list_value");
+    CHECK_EQ(c.at(2).expr->name, "map");
+    CHECK_EQ(c.at(3).expr->name, "list_value");
+    CHECK(c.at(4).expr->list.empty());
+    CHECK_EQ(c.at(5).expr->name, "struct_extract");
+    CHECK_EQ(c[5].expr->list.at(0)->list.at(0)->name, "array_extract");
+    CHECK_EQ(c.at(6).expr->list.at(0)->name, ":=");
+    CHECK_EQ(c.at(7).expr->name, "struct_extract");
+    CHECK_EQ(c[7].expr->list.at(0)->schema, "s");
+    CHECK_EQ(c.at(8).expr->name, "contains");
+    CHECK_EQ(c.at(9).expr->name, "list_any");
+    CHECK(c.at(10).expr->kind == ExprKind::Subquery);
+}
+
+TEST(slicesRowsAndListOperators)
+{
+    const ParsedBatch b = typed("SELECT l[2:4:2], l[:-:2], ROW(1), l && m, l @> m, l <@ m, (a, b) IN ((1, 2), (3, 4))");
+    const auto& c = core(b).columns;
+    CHECK_EQ(c.at(0).expr->list.size(), 4u);
+    CHECK_EQ(c.at(1).expr->list.size(), 4u);
+    CHECK(c.at(2).expr->kind == ExprKind::RowValue);
+    CHECK_EQ(c.at(3).expr->name, "&&");
+    CHECK_EQ(c.at(4).expr->name, "@>");
+    CHECK_EQ(c.at(5).expr->name, "<@");
+    CHECK(c.at(6).expr->kind == ExprKind::InList);
+}
+
+TEST(nestedTypeNames)
+{
+    const ParsedBatch b = typed("SELECT x::STRUCT(a INTEGER, b MAP(VARCHAR, INT[]))[]; CREATE TABLE t (a INT[], s STRUCT(a INT, \"b c\" VARCHAR(5)) NOT NULL)");
+    CHECK_EQ(core(b).columns[0].expr->name, "STRUCT(a INTEGER, b MAP(VARCHAR, INT[]))[]");
+    const auto& t = std::get<CreateTableStmt>(b.statements.at(1).body);
+    CHECK_EQ(t.columns.at(0).type, "INT[]");
+    CHECK_EQ(t.columns.at(1).type, "STRUCT(a INT, \"b c\" VARCHAR(5))");
+}
+
+TEST(lambdas)
+{
+    const ParsedBatch b = typed("SELECT list_transform(l, lambda x, i: x + i), [x * 2 FOR x IN l IF x > 1], lambda FROM t");
+    const auto& c = core(b).columns;
+    const Expr& f = *c.at(0).expr->list.at(1);
+    CHECK_EQ(f.name, "lambda");
+    CHECK_EQ(f.list.size(), 3u);
+    CHECK_EQ(f.list[1]->name, "i");
+    CHECK_EQ(c.at(1).expr->name, "list_transform");
+    CHECK_EQ(c[1].expr->list.at(0)->name, "list_filter");
+    CHECK(c.at(2).expr->kind == ExprKind::Column);
+}
+
 TEST(withoutTheOptionNothingChanges)
 {
     CHECK_THROWS(parse("COPY t FROM 'x.csv'"), ErrorCode::Unsupported);

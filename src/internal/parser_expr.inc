@@ -281,7 +281,7 @@
             }
             expectPunct(")");
             x->end = prevEnd();
-            if (kPostgresql && x->lhs->kind == ExprKind::RowValue && !x->list.empty()) {
+            if (kPostgresql && !typed_ && x->lhs->kind == ExprKind::RowValue && !x->list.empty()) {
                 // (a, b) IN ((1, 2), (3, 4)): (a, b) IN (VALUES (1, 2), (3, 4)).
                 bool rows = true;
                 for (const ExprPtr& item : x->list)
@@ -304,6 +304,11 @@
             }
             settle(*x);
             return x;
+        }
+        if (typed_) {  // x IN list: contains(list, x)
+            ExprPtr list = relational();
+            ExprPtr x = pgCallOf("contains", begin, std::move(list), std::move(lhs));
+            return negated ? pgNot(std::move(x)) : std::move(x);
         }
         // `x IN table` or `x IN table_function(args)`: sugar for a select.
         ExprPtr x = makeExpr(ExprKind::InSelect);
@@ -604,6 +609,10 @@
             case Tok::Punct:
                 if (t.isPunct("("))
                     return parenthesized();
+                if (typed_ && t.isPunct("["))
+                    return listLiteral();
+                if (typed_ && t.isPunct("{"))
+                    return structLiteral();
                 fail();
             case Tok::End: fail();
             case Tok::Identifier: break;
@@ -867,7 +876,7 @@
             else
                 acceptKeyword("ALL");
             do
-                e->list.push_back(expr());
+                e->list.push_back(typed_ ? typedArgument() : expr());
             while (acceptPunct(","));
             if (cur().isKeyword("ORDER") && peek().isKeyword("BY")) {
                 at_ += 2;
