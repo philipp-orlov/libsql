@@ -369,6 +369,34 @@ TEST(lambdas)
     CHECK(c.at(2).expr->kind == ExprKind::Column);
 }
 
+TEST(pivotUnpivotAndAsof)
+{
+    const ParsedBatch b = typed("PIVOT c ON year IN (2000 AS a, 2010), x || 'y' USING sum(p) AS s, max(p) GROUP BY country ORDER BY 1 LIMIT 2;"
+                                "FROM c PIVOT (sum(p) FOR year IN (1, 2) x IN ('a') GROUP BY k) AS q (a, b);"
+                                "UNPIVOT m ON (jan, feb) AS q1, COLUMNS('x') INTO NAME n VALUE v, w;"
+                                "SELECT * FROM m UNPIVOT INCLUDE NULLS (v FOR n IN (jan AS j, feb)) u;"
+                                "SELECT * FROM a ASOF LEFT JOIN b ON a.t >= b.t ASOF JOIN c USING (k, t)");
+    const auto& p = std::get<SelectStmt>(b.statements.at(0).body);
+    CHECK_EQ(p.order.size(), 1u);
+    const auto pivotOf = [&](std::size_t i) -> const PivotClause& { return *std::get<SelectStmt>(b.statements.at(i).body).cores.at(0).from.at(0).pivot; };
+    CHECK_EQ(pivotOf(0).on.size(), 2u);
+    CHECK_EQ(pivotOf(0).on[0].names.at(0), "a");
+    CHECK_EQ(pivotOf(0).on[0].in.size(), 2u);
+    CHECK(!pivotOf(0).on[1].hasIn);
+    CHECK_EQ(pivotOf(0).columns.at(0).alias, "s");
+    CHECK_EQ(pivotOf(0).groupBy.at(0), "country");
+    CHECK_EQ(pivotOf(1).on.size(), 2u);
+    CHECK_EQ(std::get<SelectStmt>(b.statements.at(1).body).cores[0].from[0].columnNames.size(), 2u);
+    CHECK(pivotOf(2).unpivot);
+    CHECK(pivotOf(2).columns.at(0).expr->kind == ExprKind::RowValue);
+    CHECK_EQ(pivotOf(2).valueColumns.size(), 2u);
+    CHECK(pivotOf(3).includeNulls);
+    CHECK_EQ(pivotOf(3).nameColumn, "n");
+    const auto& j = std::get<SelectStmt>(b.statements.at(4).body).cores.at(0).from;
+    CHECK(j.at(1).asof && j[1].join == JoinType::Left);
+    CHECK(j.at(2).asof && j[2].usingColumns.size() == 2);
+}
+
 TEST(withoutTheOptionNothingChanges)
 {
     CHECK_THROWS(parse("COPY t FROM 'x.csv'"), ErrorCode::Unsupported);

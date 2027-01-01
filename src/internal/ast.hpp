@@ -269,6 +269,26 @@ struct SampleClause
     ExprPtr seed;
 };
 
+/// Typed parse: PIVOT and UNPIVOT.
+struct PivotClause
+{
+    /// PIVOT: an expression whose values become columns. `in` and `names` are for IN (value AS name, ...).
+    struct On
+    {
+        ExprPtr expr;
+        bool hasIn = false;
+        std::vector<ExprPtr> in;
+        std::vector<std::string> names;  ///< empty for a value without a name
+    };
+    bool unpivot = false, includeNulls = false;
+    std::vector<On> on;
+    std::vector<ResultColumn> columns;   ///< PIVOT: the aggregates; UNPIVOT: the columns, or a RowValue of several
+    bool grouped = false;
+    std::vector<std::string> groupBy;
+    std::string nameColumn;              ///< UNPIVOT; empty when not given
+    std::vector<std::string> valueColumns;
+};
+
 struct FromItem
 {
     enum class Kind : std::uint8_t
@@ -298,6 +318,8 @@ struct FromItem
     bool aliasNamesColumn = false;
     std::vector<std::string> columnNames;
     std::unique_ptr<SampleClause> sample;
+    bool asof = false;                   ///< typed parse: ASOF before the join
+    std::unique_ptr<PivotClause> pivot;  ///< typed parse: of the items in `group`, whose kind is Group
 };
 
 struct NamedWindow

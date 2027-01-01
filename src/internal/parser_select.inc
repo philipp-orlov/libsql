@@ -20,7 +20,7 @@
             return false;
         if (t.isKeyword("WINDOW") && peek().kind == Tok::Identifier && peek(2).isKeyword("AS"))
             return false;
-        if (t.isKeyword("RETURNING") || (typed_ && (t.isKeyword("QUALIFY") || t.isKeyword("TABLESAMPLE"))) || atTypedJoin())
+        if (t.isKeyword("RETURNING") || (typed_ && (t.isKeyword("QUALIFY") || t.isKeyword("TABLESAMPLE"))) || atTypedJoin() || atAsof() || (typed_ && isPivot(t)))
             return false;
         if (kMssql && (atStatementStart() || t.isKeyword("OPTION") || t.isKeyword("OUTPUT") || t.isKeyword("OFFSET")))
             return false;
@@ -56,7 +56,17 @@
     }
     bool isSelect(const Token& t) const
     {
-        return t.isKeyword("SELECT") || t.isKeyword("VALUES") || t.isKeyword("WITH") || (typed_ && t.isKeyword("FROM"));
+        return t.isKeyword("SELECT") || t.isKeyword("VALUES") || t.isKeyword("WITH") || (typed_ && (t.isKeyword("FROM") || isPivot(t)));
+    }
+    static bool isPivot(const Token& t)
+    {
+        return t.isKeyword("PIVOT") || t.isKeyword("UNPIVOT") || t.isKeyword("PIVOT_WIDER") || t.isKeyword("PIVOT_LONGER");
+    }
+    bool atAsof() const
+    {
+        const Token& n = peek();
+        return typed_ && cur().isKeyword("ASOF") && (n.isKeyword("JOIN") || n.isKeyword("LEFT") || n.isKeyword("RIGHT") || n.isKeyword("FULL") ||
+                                                     n.isKeyword("INNER") || n.isKeyword("SEMI") || n.isKeyword("ANTI"));
     }
 
     /// Typed parse: the words of a join that are not in the shared grammar.
@@ -269,6 +279,14 @@
                     failWith("all VALUES must have the same number of terms");
                 core.values.push_back(std::move(row));
             } while (acceptPunct(","));
+            return core;
+        }
+        if (typed_ && isPivot(cur())) {
+            // PIVOT t ON ...: SELECT * FROM t PIVOT (...).
+            ResultColumn star;
+            star.star = true;
+            core.columns.push_back(std::move(star));
+            core.from.push_back(pivotStatement());
             return core;
         }
         // PostgreSQL grouping sets: this read is for grouping set `pass` (-1: the first read, which finds them).
@@ -568,12 +586,17 @@
             JoinType join = JoinType::Inner;
             bool natural = false;
             bool apply = false;
+            bool asof = false;
             if (acceptPunct(",")) {
                 join = JoinType::Inner;
             } else {
                 const std::size_t mark = at_;
                 if (acceptKeyword("NATURAL"))
                     natural = true;
+                if (atAsof()) {
+                    ++at_;
+                    asof = true;
+                }
                 if (acceptKeyword("LEFT")) {
                     acceptKeyword("OUTER");
                     join = JoinType::Left;
@@ -608,6 +631,7 @@
             FromItem item = fromItem();
             item.join = join;
             item.natural = natural;
+            item.asof = asof;
             if (apply) {
                 if (item.kind != FromItem::Kind::Function)
                     throw Error(ErrorCode::Unsupported, "APPLY takes only a function");
@@ -633,6 +657,137 @@
     }
 
     FromItem fromItem()
+    {
+        FromItem item = oneFromItem();
+        while (typed_ && (cur().isKeyword("PIVOT") || cur().isKeyword("UNPIVOT"))) {
+            auto p = std::make_unique<PivotClause>();
+            p->unpivot = cur().isKeyword("UNPIVOT");
+            ++at_;
+            if (p->unpivot && (cur().isKeyword("INCLUDE") || cur().isKeyword("EXCLUDE"))) {
+                p->includeNulls = take().isKeyword("INCLUDE");
+                expectKeyword("NULLS");
+            }
+            expectPunct("(");
+            if (p->unpivot) {
+                // value FOR name IN (column, ...)
+                pivotNames(p->valueColumns);
+                expectKeyword("FOR");
+                p->nameColumn = name();
+                expectKeyword("IN");
+                expectPunct("(");
+                pivotColumns(*p);
+                expectPunct(")");
+            } else {
+                // aggregate, ... FOR expression IN (value, ...) ...
+                pivotColumns(*p);
+                expectKeyword("FOR");
+                do
+                    p->on.push_back(pivotOn());
+                while (!cur().isPunct(")") && !cur().isKeyword("GROUP"));
+                pivotGroups(*p);
+            }
+            expectPunct(")");
+            item = pivotOf(std::move(item), std::move(p));
+            if (acceptKeyword("AS"))
+                item.alias = name();
+            else if (atAlias())
+                item.alias = alias();
+            if (!item.alias.empty() && cur().isPunct("("))
+                pivotNames(item.columnNames);
+        }
+        return item;
+    }
+    static FromItem pivotOf(FromItem source, std::unique_ptr<PivotClause> p)
+    {
+        FromItem item;
+        item.kind = FromItem::Kind::Group;
+        item.group.push_back(std::move(source));
+        item.pivot = std::move(p);
+        return item;
+    }
+    /// A name, or names in parentheses.
+    void pivotNames(std::vector<std::string>& out)
+    {
+        const bool many = acceptPunct("(");
+        do
+            out.push_back(name());
+        while (many && acceptPunct(","));
+        if (many)
+            expectPunct(")");
+    }
+    void pivotColumns(PivotClause& p)
+    {
+        do
+            p.columns.push_back(resultColumn());
+        while (acceptPunct(","));
+    }
+    void pivotGroups(PivotClause& p)
+    {
+        if (!cur().isKeyword("GROUP"))
+            return;
+        ++at_;
+        expectKeyword("BY");
+        p.grouped = true;
+        do
+            p.groupBy.push_back(name());
+        while (acceptPunct(","));
+    }
+    /// expression [IN (value [AS name], ...)]
+    PivotClause::On pivotOn()
+    {
+        PivotClause::On on;
+        const std::size_t mark = at_;
+        on.expr = concat();
+        if (cur().isKeyword("IN") && peek().isPunct("(")) {
+            at_ += 2;
+            on.hasIn = true;
+            do {
+                on.in.push_back(expr());
+                on.names.push_back(acceptKeyword("AS") || atAlias() ? alias() : std::string());
+            } while (acceptPunct(","));
+            expectPunct(")");
+        } else {
+            at_ = mark;
+            on.expr = expr();
+        }
+        return on;
+    }
+    /// PIVOT t ON expression, ... USING aggregate, ... GROUP BY name, ...
+    /// UNPIVOT t ON column, ... INTO NAME name VALUE name, ...
+    FromItem pivotStatement()
+    {
+        enter();
+        auto p = std::make_unique<PivotClause>();
+        p->unpivot = cur().isKeyword("UNPIVOT") || cur().isKeyword("PIVOT_LONGER");
+        ++at_;
+        FromItem source;
+        source.kind = FromItem::Kind::Group;
+        source.group = fromClause();
+        if (p->unpivot) {
+            expectKeyword("ON");
+            pivotColumns(*p);
+            if (acceptKeyword("INTO")) {
+                expectKeyword("NAME");
+                p->nameColumn = name();
+                expectKeyword("VALUE");
+                do
+                    p->valueColumns.push_back(name());
+                while (acceptPunct(","));
+            }
+        } else {
+            if (acceptKeyword("ON"))
+                do
+                    p->on.push_back(pivotOn());
+                while (acceptPunct(","));
+            if (acceptKeyword("USING"))
+                pivotColumns(*p);
+            pivotGroups(*p);
+        }
+        leave();
+        return pivotOf(std::move(source), std::move(p));
+    }
+
+    FromItem oneFromItem()
     {
         FromItem item;
         const bool lateral = kPostgresql && cur().isKeyword("LATERAL") && (peek().isPunct("(") || peek().kind == Tok::Identifier);
