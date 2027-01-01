@@ -234,7 +234,7 @@
             if (acceptKeyword("DESC"))
                 term.desc = true;
             else
-                acceptKeyword("ASC");
+                term.ascending = acceptKeyword("ASC");
             if (acceptKeyword("NULLS")) {
                 if (acceptKeyword("FIRST"))
                     term.nulls = 1;

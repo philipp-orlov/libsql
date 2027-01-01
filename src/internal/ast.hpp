@@ -113,6 +113,7 @@ struct OrderTerm
     ExprPtr expr;  ///< typed parse: a Column with `star` for ORDER BY ALL
     bool desc = false;
     std::uint8_t nulls = 0;  ///< 0 default, 1 NULLS FIRST, 2 NULLS LAST
+    bool ascending = false;  ///< ASC is in the text
     /// Resolved: the result column this term names (alias or position), or -1.
     int output = -1;
 };
