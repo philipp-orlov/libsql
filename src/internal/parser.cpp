@@ -396,14 +396,19 @@ private:
             }
             at = cur().offset;
             nm = name();
+            if (typed_ && acceptPunct(".")) {  // database.schema.name
+                schema += "." + nm;
+                at = cur().offset;
+                nm = name();
+            }
         }
         // dbo is the one schema of a database.
         if (kMssql && equalsNoCase(schema, "dbo"))
             schema.clear();
         // public is the one schema of a database; pg_temp is the schema of temporary tables.
-        if (kPostgresql && (equalsNoCase(schema, "public") || equalsNoCase(schema, "pg_catalog")))
+        if (kPostgresql && (equalsNoCase(schema, "public") || (!typed_ && equalsNoCase(schema, "pg_catalog"))))
             schema.clear();
-        else if (kPostgresql && equalsNoCase(schema, "pg_temp"))
+        else if (kPostgresql && !typed_ && equalsNoCase(schema, "pg_temp"))
             schema = "temp";
         // In the body of a trigger, inserted and deleted are temporary tables of the trigger.
         if (kMssql && !body_.trigger.empty() && schema.empty() && (equalsNoCase(nm, "inserted") || equalsNoCase(nm, "deleted"))) {
@@ -533,6 +538,8 @@ private:
             return update(nullptr);
         if (t.isKeyword("DELETE"))
             return remove(nullptr);
+        if (typedObjectAhead())
+            return typedObject();
         if (t.isKeyword("CREATE"))
             return create();
         if (t.isKeyword("DROP"))

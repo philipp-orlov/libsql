@@ -624,9 +624,14 @@ struct DropStmt
         Trigger,
         Procedure,
         Function,
+        Schema,  ///< typed parse, as the ones after it
+        Type,
+        Macro,
+        Secret,
     };
     Kind kind = Kind::Table;
     bool ifExists = false;
+    bool cascade = false;  ///< typed parse: CASCADE
     std::string schema, name;
 };
 
@@ -768,11 +773,39 @@ struct CreateRoutineStmt
     std::string schema, name;
 };
 
+/// Typed parse: CREATE SCHEMA, CREATE TYPE, CREATE MACRO and CREATE SECRET.
+struct CreateObjectStmt
+{
+    enum class Kind : std::uint8_t
+    {
+        Schema,
+        Type,
+        Macro,
+        Secret,
+    };
+    /// A macro has one or more of these: (parameters) AS expression, or (parameters) AS TABLE query.
+    struct Form
+    {
+        std::vector<std::string> parameters;
+        std::vector<ExprPtr> defaults;  ///< one for each parameter; null for none
+        ExprPtr expr;
+        std::unique_ptr<SelectStmt> table;
+    };
+    Kind kind = Kind::Schema;
+    bool temp = false, persistent = false, replace = false, ifNotExists = false;
+    std::string schema, name;  ///< a secret can have no name
+    std::string type;                    ///< the type as written; ENUM when its values come from `values`
+    std::unique_ptr<SelectStmt> values;  ///< CREATE TYPE ... AS ENUM (SELECT ...)
+    std::vector<Form> forms;
+    std::vector<std::pair<std::string, ExprPtr>> options;  ///< of a secret, as in CopyStmt
+};
+
 using StatementBody =
     std::variant<SelectStmt, InsertStmt, UpdateStmt, DeleteStmt, CreateTableStmt,
                  CreateIndexStmt, CreateViewStmt, CreateTriggerStmt, DropStmt, AlterTableStmt,
                  TransactionStmt, PragmaStmt, AttachStmt, DetachStmt, AnalyzeStmt, ReindexStmt,
-                 VacuumStmt, ExplainStmt, CreateRoutineStmt, CopyStmt, DescribeStmt, PrepareStmt, ExecuteStmt>;
+                 VacuumStmt, ExplainStmt, CreateRoutineStmt, CopyStmt, DescribeStmt, PrepareStmt, ExecuteStmt,
+                 CreateObjectStmt>;
 
 /// What a Transact-SQL batch does with one of its statements besides running it. The parser turns IF, WHILE,
 /// TRY and the other control statements into a flat list of statements with jumps between them.

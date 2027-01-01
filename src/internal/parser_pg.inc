@@ -50,7 +50,7 @@
             t.base = "DOUBLE PRECISION";
         else if ((t.base == "CHARACTER" || t.base == "CHAR" || t.base == "BIT") && acceptKeyword("VARYING"))
             t.base += " VARYING";
-        if (typed_ && cur().isPunct("(") && pgIs(t.base, {"STRUCT", "ROW", "MAP", "TUPLE", "UNION"})) {
+        if (typed_ && cur().isPunct("(") && pgIs(t.base, {"STRUCT", "ROW", "MAP", "TUPLE", "UNION", "ENUM"})) {
             int depth = 0;  // the text has the types inside
             do {
                 if (cur().kind == Tok::End)
@@ -1521,6 +1521,8 @@
         } else if (t.isKeyword("CALL")) {
             ++at_;
             pgCallStatement(out);
+        } else if (t.isKeyword("CREATE") && typedObjectAhead()) {
+            out.push_back(statement());
         } else if (t.isKeyword("CREATE") && pgRoutineAhead()) {
             pgCreateRoutine(out);
         } else if (t.isKeyword("CREATE") && peek().isKeyword("OR") && peek(2).isKeyword("REPLACE") &&
@@ -1604,7 +1606,7 @@
         } else if (t.isKeyword("ALTER")) {
             pgAlter(out);
         } else if (typed_ && (t.isKeyword("COPY") || t.isKeyword("SET") || t.isKeyword("DESCRIBE") || t.isKeyword("PREPARE") || t.isKeyword("EXECUTE") ||
-                              t.isKeyword("DEALLOCATE"))) {
+                              t.isKeyword("DEALLOCATE") || t.isKeyword("RESET") || t.isKeyword("CHECKPOINT"))) {
             out.push_back(statement());
         } else if (t.isKeyword("SET") || t.isKeyword("RESET")) {
             pgSet(out);
@@ -1641,7 +1643,79 @@
                peek(k).isKeyword("LANGUAGE") || peek(k).isKeyword("TABLESPACE");
     }
 
-    /// Typed parse: SET name = value, DESCRIBE name and SHOW TABLES. The first word is the schema of the PRAGMA.
+    /// Typed parse: CREATE [OR REPLACE] [TEMP] {SCHEMA | TYPE | MACRO | FUNCTION}.
+    bool typedObjectAhead() const
+    {
+        if (!typed_ || !cur().isKeyword("CREATE"))
+            return false;
+        std::size_t k = peek().isKeyword("OR") && peek(2).isKeyword("REPLACE") ? 3 : 1;
+        k += peek(k).isKeyword("TEMP") || peek(k).isKeyword("TEMPORARY") || peek(k).isKeyword("PERSISTENT");
+        return peek(k).isKeyword("SECRET") || peek(k).isKeyword("SCHEMA") || peek(k).isKeyword("TYPE") || peek(k).isKeyword("MACRO") || peek(k).isKeyword("FUNCTION");
+    }
+    CreateObjectStmt typedObject()
+    {
+        using Kind = CreateObjectStmt::Kind;
+        CreateObjectStmt s;
+        ++at_;
+        if (acceptKeyword("OR")) {
+            ++at_;
+            s.replace = true;
+        }
+        s.temp = acceptKeyword("TEMP") || acceptKeyword("TEMPORARY");
+        s.persistent = !s.temp && acceptKeyword("PERSISTENT");
+        const Token& t = take();
+        s.kind = t.isKeyword("SECRET") ? Kind::Secret : t.isKeyword("SCHEMA") ? Kind::Schema : t.isKeyword("TYPE") ? Kind::Type : Kind::Macro;
+        s.ifNotExists = acceptIfNotExists();
+        if (s.kind == Kind::Secret) {
+            if (!cur().isPunct("("))
+                s.name = name();
+            if (!cur().isPunct("("))
+                fail();
+            s.options = typedOptions();
+            return s;
+        }
+        if (s.kind == Kind::Macro && cur().isKeyword("ADD"))
+            s.name = take().text;
+        else
+            qualifiedName(s.schema, s.name);
+        if (s.kind == Kind::Type) {
+            expectKeyword("AS");
+            if (cur().isKeyword("ENUM") && peek().isPunct("(")) {
+                at_ += 2;
+                if (atSelect()) {
+                    s.type = "ENUM";
+                    s.values = std::make_unique<SelectStmt>(selectStatement());
+                    expectPunct(")");
+                    return s;
+                }
+                at_ -= 2;
+            }
+            s.type = pgType().text;
+            if (s.type.empty())
+                fail();
+        } else if (s.kind == Kind::Macro) {
+            do {
+                CreateObjectStmt::Form& f = s.forms.emplace_back();
+                expectPunct("(");
+                while (!cur().isPunct(")")) {
+                    f.parameters.push_back(name());
+                    f.defaults.push_back(acceptPunct(":=") || acceptPunct("=>") ? expr() : nullptr);
+                    if (!acceptPunct(","))
+                        break;
+                }
+                expectPunct(")");
+                expectKeyword("AS");
+                if (acceptKeyword("TABLE"))
+                    f.table = std::make_unique<SelectStmt>(selectStatement());
+                else
+                    f.expr = expr();
+            } while (acceptPunct(","));
+        }
+        return s;
+    }
+
+    /// Typed parse: SET name = value, DESCRIBE name, SHOW TABLES, USE name, RESET name and CHECKPOINT. The first word is the
+    /// schema of the PRAGMA.
     PragmaStmt settingStatement()
     {
         PragmaStmt p;
@@ -1652,7 +1726,23 @@
             p.value = pragmaValue();
             return p;
         }
+        if (p.schema == "checkpoint") {
+            if (cur().kind == Tok::Identifier)
+                ++at_;
+            return p;
+        }
+        if (p.schema == "show" && cur().isKeyword("ALL")) {  // SHOW ALL TABLES
+            ++at_;
+            p.name = "all " + toLower(name());
+            return p;
+        }
         p.name = name();
+        if (p.schema == "use" && acceptPunct("."))
+            p.name += "." + name();
+        if (p.schema == "show" && acceptKeyword("FROM")) {  // SHOW TABLES FROM s
+            p.value = pragmaValue();
+            return p;
+        }
         if (p.schema == "set") {
             p.name = toLower(p.name);
             if (!acceptKeyword("TO"))
@@ -1721,6 +1811,37 @@
         return e;
     }
 
+    /// Typed parse: (option [value], ...), or nothing.
+    std::vector<std::pair<std::string, ExprPtr>> typedOptions()
+    {
+        std::vector<std::pair<std::string, ExprPtr>> out;
+        if (acceptPunct("(")) {
+            do {
+                const std::string option = toLower(name());
+                ExprPtr value;
+                if (acceptPunct("(")) {  // PARTITION_BY (a, b), FORCE_QUOTE (*): the names as a list of texts
+                    value = makeExpr(ExprKind::Function);
+                    value->name = "list_value";
+                    do {
+                        value->list.push_back(makeExpr(ExprKind::Literal));
+                        value->list.back()->literal = Value(acceptPunct("*") ? std::string("*") : name());
+                    } while (acceptPunct(","));
+                    expectPunct(")");
+                } else if (cur().isPunct("[") || cur().isPunct("{")) {
+                    value = expr();
+                } else if (acceptPunct("*")) {
+                    value = makeExpr(ExprKind::Literal);
+                    value->literal = Value("*");
+                } else if (!cur().isPunct(",") && !cur().isPunct(")")) {
+                    value = pragmaValue();
+                }
+                out.emplace_back(option, std::move(value));
+            } while (acceptPunct(","));
+            expectPunct(")");
+        }
+        return out;
+    }
+
     /// Typed parse: COPY {table [(columns)] | (query)} {TO | FROM} 'file' [[WITH] (option [value], ...)].
     CopyStmt copyStatement()
     {
@@ -1750,30 +1871,7 @@
         const bool with = acceptKeyword("WITH");
         if (with && !cur().isPunct("("))
             fail();
-        if (acceptPunct("(")) {
-            do {
-                const std::string option = toLower(name());
-                ExprPtr value;
-                if (acceptPunct("(")) {  // PARTITION_BY (a, b), FORCE_QUOTE (*): the names as a list of texts
-                    value = makeExpr(ExprKind::Function);
-                    value->name = "list_value";
-                    do {
-                        value->list.push_back(makeExpr(ExprKind::Literal));
-                        value->list.back()->literal = Value(acceptPunct("*") ? std::string("*") : name());
-                    } while (acceptPunct(","));
-                    expectPunct(")");
-                } else if (cur().isPunct("[") || cur().isPunct("{")) {
-                    value = expr();
-                } else if (acceptPunct("*")) {
-                    value = makeExpr(ExprKind::Literal);
-                    value->literal = Value("*");
-                } else if (!cur().isPunct(",") && !cur().isPunct(")")) {
-                    value = pragmaValue();
-                }
-                c.options.emplace_back(option, std::move(value));
-            } while (acceptPunct(","));
-            expectPunct(")");
-        }
+        c.options = typedOptions();
         return c;
     }
 
@@ -1876,7 +1974,10 @@
             return prepareStatement();
         if (typed_ && (t.isKeyword("EXECUTE") || t.isKeyword("DEALLOCATE")))
             return executeStatement();
-        if (typed_ && (t.isKeyword("SET") || t.isKeyword("DESCRIBE") || (t.isKeyword("SHOW") && peek().isKeyword("TABLES"))))
+        if (typed_ && (t.isKeyword("SET") || t.isKeyword("DESCRIBE") || t.isKeyword("RESET") || t.isKeyword("CHECKPOINT") ||
+                       (t.isKeyword("USE") && peek().kind == Tok::Identifier) ||
+                       (t.isKeyword("SHOW") && (peek().isKeyword("TABLES") || peek().isKeyword("DATABASES") || peek().isKeyword("SCHEMAS") ||
+                                                (peek().isKeyword("ALL") && peek(2).isKeyword("TABLES"))))))
             return settingStatement();
         if (t.isKeyword("SHOW")) {
             ++at_;
@@ -2620,6 +2721,31 @@
     {
         const std::uint32_t begin = cur().offset;
         ++at_;
+        if (typed_ && (cur().isKeyword("TEMP") || cur().isKeyword("TEMPORARY") || cur().isKeyword("PERSISTENT")) && peek().isKeyword("SECRET"))
+            ++at_;
+        if (typed_ && (cur().isKeyword("SECRET") || cur().isKeyword("SCHEMA") || cur().isKeyword("TYPE") || cur().isKeyword("MACRO") || cur().isKeyword("FUNCTION"))) {
+            const Token& t = take();
+            const DropStmt::Kind kind = t.isKeyword("SECRET") ? DropStmt::Kind::Secret : t.isKeyword("SCHEMA") ? DropStmt::Kind::Schema : t.isKeyword("TYPE") ? DropStmt::Kind::Type : DropStmt::Kind::Macro;
+            if (kind == DropStmt::Kind::Macro)
+                acceptKeyword("TABLE");
+            const bool ifExists = acceptIfExists();
+            std::vector<DropStmt> all;
+            do {
+                DropStmt& s = all.emplace_back();
+                s.kind = kind;
+                s.ifExists = ifExists;
+                if (kind == DropStmt::Kind::Macro && cur().isKeyword("ADD"))
+                    s.name = take().text;
+                else
+                    qualifiedName(s.schema, s.name);
+            } while (acceptPunct(","));
+            const bool cascade = acceptKeyword("CASCADE") || (acceptKeyword("RESTRICT") && false);
+            for (DropStmt& s : all) {
+                s.cascade = cascade;
+                out.push_back(pgNode(std::move(s), begin));
+            }
+            return;
+        }
         if (cur().isKeyword("TYPE") || cur().isKeyword("DOMAIN")) {
             const bool domain = cur().isKeyword("DOMAIN");
             ++at_;

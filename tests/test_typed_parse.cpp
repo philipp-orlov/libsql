@@ -397,6 +397,49 @@ TEST(pivotUnpivotAndAsof)
     CHECK(j.at(2).asof && j[2].usingColumns.size() == 2);
 }
 
+TEST(schemasTypesAndMacros)
+{
+    const ParsedBatch b = typed(
+        "CREATE SCHEMA IF NOT EXISTS s; CREATE TYPE s.mood AS ENUM ('a', 'b'); CREATE TYPE e AS ENUM (SELECT x FROM t);"
+        "CREATE OR REPLACE MACRO s.add(a, b := 5) AS a + b, (a) AS a; CREATE TEMP MACRO f(n) AS TABLE SELECT * FROM range(n);"
+        "DROP SCHEMA s CASCADE; DROP TYPE IF EXISTS s.mood; DROP MACRO f; USE db.s; SELECT * FROM db.s.t; RESET threads; CHECKPOINT");
+    using Kind = CreateObjectStmt::Kind;
+    const auto object = [&](std::size_t i) -> const CreateObjectStmt& { return std::get<CreateObjectStmt>(b.statements.at(i).body); };
+    CHECK(object(0).kind == Kind::Schema && object(0).ifNotExists);
+    CHECK_EQ(object(0).name, "s");
+    CHECK(object(1).kind == Kind::Type);
+    CHECK_EQ(object(1).schema, "s");
+    CHECK_EQ(object(1).type, "ENUM('a', 'b')");
+    CHECK(object(2).values != nullptr);
+    CHECK(object(3).kind == Kind::Macro && object(3).replace);
+    CHECK_EQ(object(3).forms.size(), 2u);
+    CHECK_EQ(object(3).forms[0].parameters.at(1), "b");
+    CHECK(!object(3).forms[0].defaults.at(0) && object(3).forms[0].defaults.at(1));
+    CHECK(object(4).temp && object(4).forms.at(0).table);
+    const auto drop = [&](std::size_t i) -> const DropStmt& { return std::get<DropStmt>(b.statements.at(i).body); };
+    CHECK(drop(5).kind == DropStmt::Kind::Schema && drop(5).cascade);
+    CHECK(drop(6).kind == DropStmt::Kind::Type && drop(6).ifExists && !drop(6).cascade);
+    CHECK(drop(7).kind == DropStmt::Kind::Macro);
+    CHECK_EQ(std::get<PragmaStmt>(b.statements.at(8).body).name, "db.s");
+    CHECK_EQ(core(b, 9).from.at(0).schema, "db.s");
+    CHECK_EQ(std::get<PragmaStmt>(b.statements.at(10).body).schema, "reset");
+    CHECK_EQ(std::get<PragmaStmt>(b.statements.at(11).body).schema, "checkpoint");
+    CHECK_THROWS(typed("CREATE MACRO f(a) AS"), ErrorCode::Syntax);
+}
+
+TEST(secrets)
+{
+    const ParsedBatch b = typed("CREATE OR REPLACE SECRET aws (TYPE s3, KEY_ID 'k', SECRET 'x', USE_SSL false); CREATE PERSISTENT SECRET (TYPE s3); DROP SECRET IF EXISTS aws");
+    const auto& s = std::get<CreateObjectStmt>(b.statements.at(0).body);
+    CHECK(s.kind == CreateObjectStmt::Kind::Secret && s.replace && !s.persistent);
+    CHECK_EQ(s.name, "aws");
+    CHECK_EQ(s.options.size(), 4u);
+    CHECK_EQ(s.options.at(2).first, "secret");
+    CHECK_EQ(s.options.at(2).second->literal.toText(), "x");
+    CHECK(std::get<CreateObjectStmt>(b.statements.at(1).body).persistent);
+    CHECK(std::get<DropStmt>(b.statements.at(2).body).kind == DropStmt::Kind::Secret);
+}
+
 TEST(withoutTheOptionNothingChanges)
 {
     CHECK_THROWS(parse("COPY t FROM 'x.csv'"), ErrorCode::Unsupported);

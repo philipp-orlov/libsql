@@ -821,8 +821,8 @@
                 if (!cur().isPunct(")")) {
                     do {
                         if (typed_) {
-                            // f(name => value) and f(name = value).
-                            const bool named = cur().kind == Tok::Identifier && (peek().isPunct("=>") || peek().isPunct("="));
+                            // f(name => value), f(name := value) and f(name = value).
+                            const bool named = cur().kind == Tok::Identifier && (peek().isPunct("=>") || peek().isPunct(":=") || peek().isPunct("="));
                             item.argNames.push_back(named ? toLower(take().text) : std::string());
                             if (named)
                                 ++at_;

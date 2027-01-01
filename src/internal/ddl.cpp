@@ -719,6 +719,10 @@ struct DropPlan final : ExecPlan
                 s.catalog(std::size_t(i)).dropRoutine(st.name);
                 return 0;
             }
+            case DropStmt::Kind::Schema:
+            case DropStmt::Kind::Type:
+            case DropStmt::Kind::Macro:
+            case DropStmt::Kind::Secret: break;  // the typed parse only
             case DropStmt::Kind::Trigger: {
                 const int i = find([&](Catalog& cat) { return cat.findTrigger(st.name) != nullptr; });
                 if (i < 0) {
