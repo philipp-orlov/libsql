@@ -1029,7 +1029,6 @@
             return pgNamed(pgCallOf("pg_overlay", begin, std::move(x), std::move(with), std::move(from)), "overlay");
         }
         if (t.isKeyword("ROW") && !peek(2).isPunct(")")) {
-            const std::uint32_t begin = t.offset;
             ++at_;
             ExprPtr x = parenthesized();
             if (!typed_ || x->kind == ExprKind::RowValue)
