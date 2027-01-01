@@ -528,6 +528,15 @@ void tokenizeInto(std::string_view text, std::vector<Token>& out, bool typed)
                     throw Error(ErrorCode::SyntaxError,
                                 "hex literal too big: " + std::string(text.substr(start, i - start)));
                 t.value = Value(std::int64_t(v));
+            } else if (const auto isBit = [&](std::size_t k) { return k < text.size() && (text[k] == '0' || text[k] == '1'); };
+                       typed && c == '0' && i + 2 < text.size() && (text[i + 1] == 'b' || text[i + 1] == 'B') && isBit(i + 2)) {
+                std::uint64_t v = 0;
+                for (i += 2; isBit(i) || (i < text.size() && text[i] == '_' && isBit(i + 1)); ++i) {
+                    if (v >> 62)
+                        throw Error(ErrorCode::SyntaxError, "binary literal too big");
+                    v = text[i] == '_' ? v : v << 1 | std::uint64_t(text[i] - '0');
+                }
+                t.value = Value(std::int64_t(v));
             } else {
                 bool fractional = false;
                 // Typed parse: 1_000.

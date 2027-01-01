@@ -363,11 +363,15 @@ enum class CompoundOp : std::uint8_t
     Except,
 };
 
+struct StatementNode;
+
 struct CommonTableExpr
 {
     std::string name;
     std::vector<std::string> columns;
     std::unique_ptr<SelectStmt> select;
+    std::unique_ptr<StatementNode> statement;  ///< typed parse: INSERT, UPDATE, DELETE or MERGE, in place of `select`
+    std::vector<std::string> usingKey;         ///< typed parse: USING KEY (a, b)
     std::uint8_t materialized = 0;  ///< 0 default, 1 MATERIALIZED, 2 NOT MATERIALIZED
 };
 
@@ -556,6 +560,7 @@ struct CreateTableStmt
     bool withoutRowid = false;
     bool strict = false;
     bool replace = false;  ///< Typed parse: CREATE OR REPLACE TABLE
+    bool noData = false;   ///< Typed parse: AS query WITH NO DATA
     std::unique_ptr<SelectStmt> asSelect;
 };
 
@@ -578,8 +583,6 @@ struct CreateViewStmt
     std::vector<std::string> columns;
     std::unique_ptr<SelectStmt> select;
 };
-
-struct StatementNode;
 
 enum class TriggerTime : std::uint8_t
 {
@@ -628,6 +631,7 @@ struct DropStmt
         Type,
         Macro,
         Secret,
+        Sequence,
     };
     Kind kind = Kind::Table;
     bool ifExists = false;
@@ -670,6 +674,9 @@ struct AlterTableStmt
     std::uint32_t defBegin = 0, defEnd = 0;  ///< span of the column definition
     /// PostgreSQL: ADD COLUMN IF NOT EXISTS and DROP COLUMN IF EXISTS do nothing when the column is there, or is not.
     bool ifExists = false;
+    /// Typed parse: ALTER TABLE IF EXISTS; ALTER VIEW v RENAME TO w; the fields after the column in s.a.b.
+    bool tableIfExists = false, view = false;
+    std::vector<std::string> path;
 };
 
 struct TransactionStmt
@@ -698,11 +705,15 @@ struct AttachStmt
 {
     ExprPtr file;
     ExprPtr schema;
+    /// Typed parse; `schema` can be null there.
+    bool ifNotExists = false, replace = false;
+    std::vector<std::pair<std::string, ExprPtr>> options;
 };
 
 struct DetachStmt
 {
     ExprPtr schema;
+    bool ifExists = false;  ///< typed parse
 };
 
 struct AnalyzeStmt
@@ -725,6 +736,7 @@ struct ExplainStmt
 {
     bool queryPlan = false;
     bool analyze = false;  ///< typed parse: EXPLAIN ANALYZE
+    std::string format;    ///< typed parse: EXPLAIN (FORMAT json), in lower case
     std::unique_ptr<StatementNode> statement;
 };
 
@@ -773,7 +785,69 @@ struct CreateRoutineStmt
     std::string schema, name;
 };
 
-/// Typed parse: CREATE SCHEMA, CREATE TYPE, CREATE MACRO and CREATE SECRET.
+/// Typed parse: MERGE INTO t USING s ON condition WHEN ... THEN ... [RETURNING ...].
+struct MergeStmt
+{
+    enum class When : std::uint8_t
+    {
+        Matched,
+        NotMatchedByTarget,
+        NotMatchedBySource,
+    };
+    enum class Kind : std::uint8_t
+    {
+        Update,
+        Insert,
+        Delete,
+        Nothing,
+        Error,
+    };
+    struct Action
+    {
+        When when = When::Matched;
+        Kind kind = Kind::Nothing;
+        ExprPtr condition;
+        std::vector<SetClause> set;
+        std::vector<std::string> columns;  ///< INSERT (a, b) VALUES ...
+        std::vector<ExprPtr> values;
+        bool all = false;            ///< UPDATE and INSERT without values: each column of the source
+        bool byName = false;
+        bool defaultValues = false;
+        ExprPtr message;             ///< ERROR 'text'; can be null
+    };
+    std::unique_ptr<WithClause> with;
+    std::string schema, table, alias;
+    std::vector<FromItem> source;  ///< one item
+    ExprPtr on;
+    std::vector<std::string> usingColumns;
+    std::vector<Action> actions;
+    std::vector<ResultColumn> returning;
+};
+
+/// Typed parse: COMMENT ON {TABLE | COLUMN | ...} name IS {'text' | NULL}.
+struct CommentStmt
+{
+    std::string kind;                ///< in lower case
+    std::string schema, name, column;
+    ExprPtr text;
+};
+
+/// Typed parse: EXPORT DATABASE [a TO] 'dir', IMPORT DATABASE 'dir', COPY FROM DATABASE a TO b.
+struct DatabaseStmt
+{
+    enum class Kind : std::uint8_t
+    {
+        Export,
+        Import,
+        Copy,
+    };
+    Kind kind = Kind::Export;
+    std::string from, to;  ///< databases
+    std::string path;
+    std::vector<std::pair<std::string, ExprPtr>> options;
+};
+
+/// Typed parse: CREATE SCHEMA, CREATE TYPE, CREATE MACRO, CREATE SECRET and CREATE SEQUENCE.
 struct CreateObjectStmt
 {
     enum class Kind : std::uint8_t
@@ -782,12 +856,14 @@ struct CreateObjectStmt
         Type,
         Macro,
         Secret,
+        Sequence,
     };
     /// A macro has one or more of these: (parameters) AS expression, or (parameters) AS TABLE query.
     struct Form
     {
         std::vector<std::string> parameters;
         std::vector<ExprPtr> defaults;  ///< one for each parameter; null for none
+        std::vector<std::string> types;  ///< one for each parameter; empty for none
         ExprPtr expr;
         std::unique_ptr<SelectStmt> table;
     };
@@ -797,7 +873,7 @@ struct CreateObjectStmt
     std::string type;                    ///< the type as written; ENUM when its values come from `values`
     std::unique_ptr<SelectStmt> values;  ///< CREATE TYPE ... AS ENUM (SELECT ...)
     std::vector<Form> forms;
-    std::vector<std::pair<std::string, ExprPtr>> options;  ///< of a secret, as in CopyStmt
+    std::vector<std::pair<std::string, ExprPtr>> options;  ///< of a secret, as in CopyStmt; of a sequence: start, increment, minvalue, maxvalue, cycle
 };
 
 using StatementBody =
@@ -805,7 +881,7 @@ using StatementBody =
                  CreateIndexStmt, CreateViewStmt, CreateTriggerStmt, DropStmt, AlterTableStmt,
                  TransactionStmt, PragmaStmt, AttachStmt, DetachStmt, AnalyzeStmt, ReindexStmt,
                  VacuumStmt, ExplainStmt, CreateRoutineStmt, CopyStmt, DescribeStmt, PrepareStmt, ExecuteStmt,
-                 CreateObjectStmt>;
+                 CreateObjectStmt, MergeStmt, CommentStmt, DatabaseStmt>;
 
 /// What a Transact-SQL batch does with one of its statements besides running it. The parser turns IF, WHILE,
 /// TRY and the other control statements into a flat list of statements with jumps between them.

@@ -503,6 +503,8 @@
             ExprPtr x = makeExpr(ExprKind::Collate);
             x->begin = e->begin;
             x->name = name();
+            while (typed_ && acceptPunct("."))  // NOCASE.NOACCENT
+                x->name += "." + name();
             x->end = prevEnd();
             x->lhs = std::move(e);
             settle(*x);
@@ -653,6 +655,12 @@
             }
             if (typed_ && t.isKeyword("COLUMNS") && peek().isPunct("("))
                 return columnsCall();
+            if (typed_ && t.isKeyword("DEFAULT") && (peek().isPunct(",") || peek().isPunct(")") || peek().kind == Tok::End || peek().reserved || peek().isPunct(";") ||
+                                                     peek().isKeyword("RETURNING") || peek().isKeyword("WHEN"))) {
+                // The default of the column: INSERT ... VALUES (1, DEFAULT) and SET a = DEFAULT.
+                ++at_;
+                return pgCallOf(":default", begin);
+            }
             if (t.isKeyword("CASE"))
                 return caseExpr();
             if (t.isKeyword("EXISTS") && peek().isPunct("(")) {
@@ -927,7 +935,8 @@
         }
         if (cur().isKeyword("FILTER") && peek().isPunct("(")) {
             at_ += 2;
-            expectKeyword("WHERE");
+            if (!typed_ || cur().isKeyword("WHERE"))
+                expectKeyword("WHERE");
             e->filter = expr();
             expectPunct(")");
         }

@@ -497,6 +497,8 @@ private:
                 return update(std::move(with));
             if (cur().isKeyword("DELETE"))
                 return remove(std::move(with));
+            if (typed_ && cur().isKeyword("MERGE"))
+                return merge(std::move(with));
             fail();
         }
         if (atSelect() || atSelectInParens(true)) {
@@ -551,6 +553,8 @@ private:
             return transaction();
         if (t.isKeyword("PRAGMA"))
             return pragma();
+        if (typed_ && (t.isKeyword("ATTACH") || t.isKeyword("DETACH")))
+            return attachStatement();
         if (t.isKeyword("ATTACH")) {
             ++at_;
             acceptKeyword("DATABASE");
@@ -700,6 +704,14 @@ private:
                 while (acceptPunct(","));
                 expectPunct(")");
             }
+            if (typed_ && acceptKeyword("USING")) {
+                expectKeyword("KEY");
+                expectPunct("(");
+                do
+                    cte.usingKey.push_back(name());
+                while (acceptPunct(","));
+                expectPunct(")");
+            }
             expectKeyword("AS");
             if (acceptKeyword("MATERIALIZED")) {
                 cte.materialized = 1;
@@ -712,6 +724,8 @@ private:
                 (cur().isKeyword("INSERT") || cur().isKeyword("UPDATE") || cur().isKeyword("DELETE"))) {
                 // PostgreSQL: a data-modifying statement; its RETURNING rows are a temporary table (see pgDmlWith).
                 cte.select = pgDmlCte();
+            } else if (typed_ && (cur().isKeyword("INSERT") || cur().isKeyword("UPDATE") || cur().isKeyword("DELETE") || cur().isKeyword("MERGE"))) {
+                cte.statement = std::make_unique<StatementNode>(statement());
             } else {
                 enter();
                 cte.select = std::make_unique<SelectStmt>(selectStatement());

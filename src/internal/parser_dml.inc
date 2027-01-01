@@ -138,9 +138,9 @@
             while (acceptPunct(","));
             expectPunct(")");
         }
-        if (typed_ && cur().isKeyword("BY") && peek().isKeyword("NAME")) {
+        if (typed_ && cur().isKeyword("BY") && (peek().isKeyword("NAME") || peek().isKeyword("POSITION"))) {
+            s.byName = peek().isKeyword("NAME");
             at_ += 2;
-            s.byName = true;
         }
         std::vector<ResultColumn> output = outputClause(true, false);
         if (cur().isKeyword("DEFAULT")) {

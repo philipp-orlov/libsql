@@ -78,7 +78,7 @@
             qualifiedName(schema, s.table);
             if (acceptKeyword("USING")) {
                 const std::string method = toLower(name());
-                if (method != "btree" && method != "hash")
+                if (method != "btree" && method != "hash" && !(typed_ && method == "art"))
                     throw Error(ErrorCode::Unsupported, "index method \"" + method + "\" is not supported");
             }
         } else {
@@ -322,6 +322,8 @@
                 c.defaultEnd = prevEnd();
             } else if (acceptKeyword("COLLATE")) {
                 c.collation = name();
+                while (typed_ && acceptPunct("."))
+                    c.collation += "." + name();
             } else if (cur().isKeyword("REFERENCES")) {
                 ForeignKeyDef fk;
                 fk.columns.push_back(c.name);
@@ -419,6 +421,8 @@
             s.temp = true;
         if (acceptKeyword("AS")) {
             s.asSelect = std::make_unique<SelectStmt>(selectStatement());
+            if (typed_)
+                s.noData = withNoData();
             return s;
         }
         expectPunct("(");
@@ -462,6 +466,11 @@
             }
             if (!acceptPunct(","))
                 break;
+        }
+        if (typed_ && acceptKeyword("AS")) {  // CREATE TABLE t(a, b) AS query
+            s.asSelect = std::make_unique<SelectStmt>(selectStatement());
+            s.noData = withNoData();
+            return s;
         }
         if (kPostgresql) {
             // WITH (options), TABLESPACE t, ON COMMIT ...: how PostgreSQL stores the table. The text that the catalog

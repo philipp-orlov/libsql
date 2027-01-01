@@ -440,6 +440,95 @@ TEST(secrets)
     CHECK(std::get<DropStmt>(b.statements.at(2).body).kind == DropStmt::Kind::Secret);
 }
 
+TEST(mergeStaysOneStatement)
+{
+    const ParsedBatch b = typed(
+        "WITH q AS (SELECT 1) MERGE INTO s.t AS a USING (SELECT * FROM q) b ON a.x = b.x WHEN MATCHED AND b.y > 1 THEN UPDATE SET y = b.y, z = DEFAULT"
+        " WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT (x, y) VALUES (b.x, DEFAULT) WHEN NOT MATCHED BY SOURCE THEN ERROR 'gone' RETURNING merge_action, *;"
+        "MERGE INTO t USING u USING (x) WHEN MATCHED THEN UPDATE WHEN NOT MATCHED THEN INSERT BY NAME");
+    using When = MergeStmt::When;
+    using Kind = MergeStmt::Kind;
+    const auto& m = std::get<MergeStmt>(b.statements.at(0).body);
+    CHECK(m.with != nullptr && m.on != nullptr);
+    CHECK_EQ(m.schema + "." + m.table + " " + m.alias, std::string("s.t a"));
+    CHECK_EQ(m.actions.size(), 4u);
+    CHECK(m.actions[0].when == When::Matched && m.actions[0].kind == Kind::Update && m.actions[0].condition && m.actions[0].set.size() == 2);
+    CHECK(m.actions[1].kind == Kind::Delete && !m.actions[1].condition);
+    CHECK(m.actions[2].when == When::NotMatchedByTarget && m.actions[2].columns.size() == 2 && m.actions[2].values.size() == 2);
+    CHECK_EQ(m.actions[2].values[1]->name, ":default");
+    CHECK(m.actions[3].when == When::NotMatchedBySource && m.actions[3].kind == Kind::Error && m.actions[3].message);
+    CHECK_EQ(m.returning.size(), 2u);
+    const auto& n = std::get<MergeStmt>(b.statements.at(1).body);
+    CHECK_EQ(n.usingColumns.size(), 1u);
+    CHECK(n.actions[0].all && n.actions[0].byName && n.actions[1].all && n.actions[1].byName);
+    CHECK_THROWS(typed("MERGE INTO t USING u ON true"), ErrorCode::Syntax);
+}
+
+TEST(sequencesAndComments)
+{
+    const ParsedBatch b = typed("CREATE OR REPLACE SEQUENCE s.q START WITH 5 INCREMENT BY -2 NO MINVALUE MAXVALUE 9 CYCLE; DROP SEQUENCE IF EXISTS q;"
+                                "COMMENT ON COLUMN s.t.a IS 'x'; COMMENT ON TABLE t IS NULL");
+    const auto& q = std::get<CreateObjectStmt>(b.statements.at(0).body);
+    CHECK(q.kind == CreateObjectStmt::Kind::Sequence && q.replace);
+    CHECK_EQ(q.options.size(), 4u);
+    CHECK_EQ(q.options.at(0).first, "start");
+    CHECK_EQ(q.options.at(3).first, "cycle");
+    CHECK(std::get<DropStmt>(b.statements.at(1).body).kind == DropStmt::Kind::Sequence);
+    const auto& c = std::get<CommentStmt>(b.statements.at(2).body);
+    CHECK_EQ(c.kind + " " + c.schema + " " + c.name + " " + c.column, std::string("column s t a"));
+    CHECK_EQ(c.text->literal.toText(), "x");
+    CHECK_EQ(std::get<CommentStmt>(b.statements.at(3).body).kind, "table");
+}
+
+TEST(databases)
+{
+    const ParsedBatch b = typed(
+        "ATTACH IF NOT EXISTS 'a.db' AS a (READ_ONLY); ATTACH 'b.db'; DETACH DATABASE IF EXISTS a; EXPORT DATABASE a TO 'dir' (FORMAT parquet);"
+        "EXPORT DATABASE 'dir'; IMPORT DATABASE 'dir'; COPY FROM DATABASE a TO b (SCHEMA)");
+    const auto& a = std::get<AttachStmt>(b.statements.at(0).body);
+    CHECK(a.ifNotExists && a.schema && a.options.size() == 1);
+    CHECK(!std::get<AttachStmt>(b.statements.at(1).body).schema);
+    CHECK(std::get<DetachStmt>(b.statements.at(2).body).ifExists);
+    const auto database = [&](std::size_t i) -> const DatabaseStmt& { return std::get<DatabaseStmt>(b.statements.at(i).body); };
+    CHECK(database(3).kind == DatabaseStmt::Kind::Export && database(3).from == "a" && database(3).path == "dir" && database(3).options.size() == 1);
+    CHECK(database(4).from.empty());
+    CHECK(database(5).kind == DatabaseStmt::Kind::Import);
+    CHECK(database(6).kind == DatabaseStmt::Kind::Copy && database(6).from == "a" && database(6).to == "b");
+}
+
+TEST(changesOfFieldsAndViews)
+{
+    const ParsedBatch b = typed("ALTER TABLE IF EXISTS t ADD COLUMN s.a.b INT; ALTER TABLE t DROP COLUMN s.a; ALTER TABLE t RENAME COLUMN s.a TO c; ALTER VIEW v RENAME TO w");
+    const auto alter = [&](std::size_t i) -> const AlterTableStmt& { return std::get<AlterTableStmt>(b.statements.at(i).body); };
+    CHECK(alter(0).tableIfExists && alter(0).column == "s" && alter(0).path.size() == 1 && alter(0).def->name == "b");
+    CHECK(alter(1).column == "s" && alter(1).path.at(0) == "a");
+    CHECK(alter(2).path.at(0) == "a" && alter(2).newName == "c");
+    CHECK(alter(3).view && alter(3).newName == "w");
+}
+
+TEST(smallFormsOfStatements)
+{
+    const ParsedBatch b = typed(
+        "CREATE TABLE t AS SELECT 1 WITH NO DATA; CREATE TABLE u(a, b) AS SELECT 1, 2; SET GLOBAL threads = 2; SET VARIABLE x = 1 + 1; RESET VARIABLE x; LOAD parquet;"
+        "EXPLAIN (FORMAT json) SELECT 1; WITH d AS (DELETE FROM t RETURNING a) SELECT * FROM d; SELECT 0b101, sum(a) FILTER (a > 1), f(*COLUMNS('a')) FROM t;"
+        "WITH RECURSIVE r(a, b) USING KEY (a) AS (SELECT 1, 2 UNION SELECT a, b FROM r) SELECT * FROM r; SHOW s.t; INSERT INTO t BY POSITION VALUES (DEFAULT, 2)");
+    CHECK(std::get<CreateTableStmt>(b.statements.at(0).body).noData);
+    CHECK(std::get<CreateTableStmt>(b.statements.at(1).body).columns.size() == 2);
+    const auto pragma = [&](std::size_t i) -> const PragmaStmt& { return std::get<PragmaStmt>(b.statements.at(i).body); };
+    CHECK_EQ(pragma(2).schema + " " + pragma(2).name, std::string("set threads"));
+    CHECK_EQ(pragma(3).schema + " " + pragma(3).name, std::string("set variable x"));
+    CHECK_EQ(pragma(4).schema, "reset variable");
+    CHECK_EQ(pragma(5).schema, "load");
+    CHECK_EQ(std::get<ExplainStmt>(b.statements.at(6).body).format, "json");
+    CHECK(std::get<SelectStmt>(b.statements.at(7).body).with->ctes.at(0).statement != nullptr);
+    const SelectCore& c = core(b, 8);
+    CHECK_EQ(c.columns[0].expr->literal.toText(), "5");
+    CHECK(c.columns[1].expr->filter != nullptr);
+    CHECK(c.columns[2].expr->args.at(0)->distinct);
+    CHECK_EQ(std::get<SelectStmt>(b.statements.at(9).body).with->ctes.at(0).usingKey.size(), 1u);
+    CHECK_EQ(pragma(10).name, "t");
+}
+
 TEST(withoutTheOptionNothingChanges)
 {
     CHECK_THROWS(parse("COPY t FROM 'x.csv'"), ErrorCode::Unsupported);

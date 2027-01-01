@@ -682,6 +682,12 @@
     /// name := value and name => value: a call of := with the name and the value.
     ExprPtr typedArgument()
     {
+        if (cur().isPunct("*") && peek().isKeyword("COLUMNS") && peek(2).isPunct("(")) {  // f(*COLUMNS(...)): an argument for each column
+            ++at_;
+            ExprPtr c = columnsCall();
+            c->distinct = true;
+            return c;
+        }
         if (cur().kind != Tok::Identifier || !(peek().isPunct(":=") || peek().isPunct("=>")))
             return expr();
         const std::uint32_t begin = cur().offset;
@@ -1518,10 +1524,12 @@
         const std::uint32_t begin = t.offset;
         if (t.isKeyword("DO")) {
             pgDo(out);
-        } else if (t.isKeyword("CALL")) {
+        } else if (t.isKeyword("CALL") && !typed_) {
             ++at_;
             pgCallStatement(out);
-        } else if (t.isKeyword("CREATE") && typedObjectAhead()) {
+        } else if (typedObjectAhead() ||
+                   (typed_ && (t.isKeyword("MERGE") || t.isKeyword("WITH") || t.isKeyword("COMMENT") || t.isKeyword("SHOW") || t.isKeyword("LOAD") ||
+                               t.isKeyword("INSTALL") || t.isKeyword("FORCE")))) {
             out.push_back(statement());
         } else if (t.isKeyword("CREATE") && pgRoutineAhead()) {
             pgCreateRoutine(out);
@@ -1650,7 +1658,7 @@
             return false;
         std::size_t k = peek().isKeyword("OR") && peek(2).isKeyword("REPLACE") ? 3 : 1;
         k += peek(k).isKeyword("TEMP") || peek(k).isKeyword("TEMPORARY") || peek(k).isKeyword("PERSISTENT");
-        return peek(k).isKeyword("SECRET") || peek(k).isKeyword("SCHEMA") || peek(k).isKeyword("TYPE") || peek(k).isKeyword("MACRO") || peek(k).isKeyword("FUNCTION");
+        return peek(k).isKeyword("SEQUENCE") || peek(k).isKeyword("SECRET") || peek(k).isKeyword("SCHEMA") || peek(k).isKeyword("TYPE") || peek(k).isKeyword("MACRO") || peek(k).isKeyword("FUNCTION");
     }
     CreateObjectStmt typedObject()
     {
@@ -1664,7 +1672,7 @@
         s.temp = acceptKeyword("TEMP") || acceptKeyword("TEMPORARY");
         s.persistent = !s.temp && acceptKeyword("PERSISTENT");
         const Token& t = take();
-        s.kind = t.isKeyword("SECRET") ? Kind::Secret : t.isKeyword("SCHEMA") ? Kind::Schema : t.isKeyword("TYPE") ? Kind::Type : Kind::Macro;
+        s.kind = t.isKeyword("SEQUENCE") ? Kind::Sequence : t.isKeyword("SECRET") ? Kind::Secret : t.isKeyword("SCHEMA") ? Kind::Schema : t.isKeyword("TYPE") ? Kind::Type : Kind::Macro;
         s.ifNotExists = acceptIfNotExists();
         if (s.kind == Kind::Secret) {
             if (!cur().isPunct("("))
@@ -1678,6 +1686,29 @@
             s.name = take().text;
         else
             qualifiedName(s.schema, s.name);
+        if (s.kind == Kind::Sequence) {
+            for (;;) {
+                const auto option = [&](const char* what, ExprPtr value) { s.options.emplace_back(what, std::move(value)); };
+                if (acceptKeyword("INCREMENT")) {
+                    acceptKeyword("BY");
+                    option("increment", pragmaValue());
+                } else if (acceptKeyword("START")) {
+                    acceptKeyword("WITH");
+                    option("start", pragmaValue());
+                } else if (cur().isKeyword("MINVALUE") || cur().isKeyword("MAXVALUE")) {
+                    const std::string what = toLower(take().text);
+                    option(what.c_str(), pragmaValue());
+                } else if (acceptKeyword("NO")) {
+                    if (!cur().isKeyword("CYCLE") && !cur().isKeyword("MINVALUE") && !cur().isKeyword("MAXVALUE"))
+                        fail();
+                    ++at_;
+                } else if (acceptKeyword("CYCLE")) {
+                    option("cycle", nullptr);
+                } else {
+                    return s;
+                }
+            }
+        }
         if (s.kind == Kind::Type) {
             expectKeyword("AS");
             if (cur().isKeyword("ENUM") && peek().isPunct("(")) {
@@ -1699,6 +1730,7 @@
                 expectPunct("(");
                 while (!cur().isPunct(")")) {
                     f.parameters.push_back(name());
+                    f.types.push_back(cur().kind == Tok::Identifier ? pgType().text : std::string());
                     f.defaults.push_back(acceptPunct(":=") || acceptPunct("=>") ? expr() : nullptr);
                     if (!acceptPunct(","))
                         break;
@@ -1719,7 +1751,29 @@
     PragmaStmt settingStatement()
     {
         PragmaStmt p;
+        if (cur().isKeyword("FORCE"))  // FORCE INSTALL
+            ++at_;
         p.schema = toLower(take().text);
+        if (p.schema == "load" || p.schema == "install") {
+            p.name = cur().kind == Tok::String ? take().value.toText() : name();
+            if (acceptKeyword("FROM"))
+                (void)pragmaValue();
+            return p;
+        }
+        if ((p.schema == "set" || p.schema == "reset") && cur().isKeyword("VARIABLE") && peek().kind == Tok::Identifier) {
+            ++at_;
+            p.schema += " variable";
+            p.name = name();
+            if (p.schema[0] == 's') {
+                if (!acceptKeyword("TO"))
+                    expectPunct("=");
+                p.value = expr();
+            }
+            return p;
+        }
+        if ((p.schema == "set" || p.schema == "reset") && (cur().isKeyword("GLOBAL") || cur().isKeyword("SESSION") || cur().isKeyword("LOCAL")) &&
+            peek().kind == Tok::Identifier && !peek().isKeyword("TO"))
+            ++at_;
         if (p.schema == "set" && cur().isKeyword("TIME") && peek().isKeyword("ZONE")) {
             at_ += 2;
             p.name = "timezone";
@@ -1731,14 +1785,27 @@
                 ++at_;
             return p;
         }
-        if (p.schema == "show" && cur().isKeyword("ALL")) {  // SHOW ALL TABLES
+        if (p.schema == "show" && cur().isKeyword("ALL") && peek().isKeyword("TABLES")) {  // SHOW ALL TABLES
             ++at_;
             p.name = "all " + toLower(name());
+            return p;
+        }
+        if (p.schema == "show" && cur().isKeyword("TIME") && peek().isKeyword("ZONE")) {
+            at_ += 2;
+            p.name = "timezone";
             return p;
         }
         p.name = name();
         if (p.schema == "use" && acceptPunct("."))
             p.name += "." + name();
+        if ((p.schema == "show" || p.schema == "describe") && cur().isPunct(".")) {  // the value has the schema
+            p.value = makeExpr(ExprKind::Column);
+            while (acceptPunct(".")) {
+                p.value->table += (p.value->table.empty() ? "" : ".") + p.name;
+                p.name = name();
+            }
+            return p;
+        }
         if (p.schema == "show" && acceptKeyword("FROM")) {  // SHOW TABLES FROM s
             p.value = pragmaValue();
             return p;
@@ -1760,7 +1827,7 @@
         ++at_;
         if (atSelect()) {
             d.select = std::make_unique<SelectStmt>(selectStatement());
-        } else if (d.summarize) {
+        } else if (d.summarize || cur().kind == Tok::String) {
             d.select = std::make_unique<SelectStmt>();
             SelectCore core;
             core.columns.emplace_back().star = true;
@@ -1875,6 +1942,205 @@
         return c;
     }
 
+    /// Typed parse: WITH DATA and WITH NO DATA after a query.
+    bool withNoData()
+    {
+        if (!cur().isKeyword("WITH") || !(peek().isKeyword("DATA") || (peek().isKeyword("NO") && peek(2).isKeyword("DATA"))))
+            return false;
+        const bool none = peek().isKeyword("NO");
+        at_ += none ? 3 : 2;
+        return none;
+    }
+
+    /// Typed parse: ATTACH [OR REPLACE] [DATABASE] [IF NOT EXISTS] 'file' [AS name] [(option [value], ...)], and
+    /// DETACH [DATABASE] [IF EXISTS] name.
+    StatementBody attachStatement()
+    {
+        const auto nameText = [&] { return pgText(name(), cur().offset); };
+        if (take().isKeyword("DETACH")) {
+            DetachStmt d;
+            acceptKeyword("DATABASE");
+            d.ifExists = acceptIfExists();
+            d.schema = nameText();
+            return d;
+        }
+        AttachStmt a;
+        if (acceptKeyword("OR")) {
+            expectKeyword("REPLACE");
+            a.replace = true;
+        }
+        acceptKeyword("DATABASE");
+        a.ifNotExists = acceptIfNotExists();
+        if (cur().kind != Tok::String)
+            fail();
+        a.file = pragmaValue();
+        if (acceptKeyword("AS"))
+            a.schema = nameText();
+        a.options = typedOptions();
+        return a;
+    }
+
+    /// Typed parse: MERGE INTO t [AS a] USING source {ON condition | USING (columns)} WHEN ... THEN ... [RETURNING ...].
+    MergeStmt merge(std::unique_ptr<WithClause> with)
+    {
+        using Kind = MergeStmt::Kind;
+        using When = MergeStmt::When;
+        MergeStmt m;
+        m.with = std::move(with);
+        expectKeyword("MERGE");
+        expectKeyword("INTO");
+        qualifiedName(m.schema, m.table);
+        if (acceptKeyword("AS") || (cur().kind == Tok::Identifier && !cur().isKeyword("USING")))
+            m.alias = name();
+        expectKeyword("USING");
+        m.source.push_back(oneFromItem());
+        if (acceptKeyword("USING")) {
+            expectPunct("(");
+            do
+                m.usingColumns.push_back(name());
+            while (acceptPunct(","));
+            expectPunct(")");
+        } else {
+            expectKeyword("ON");
+            m.on = expr();
+        }
+        while (acceptKeyword("WHEN")) {
+            MergeStmt::Action& a = m.actions.emplace_back();
+            if (acceptKeyword("NOT")) {
+                expectKeyword("MATCHED");
+                a.when = When::NotMatchedByTarget;
+                if (acceptKeyword("BY")) {
+                    if (acceptKeyword("SOURCE"))
+                        a.when = When::NotMatchedBySource;
+                    else
+                        expectKeyword("TARGET");
+                }
+            } else {
+                expectKeyword("MATCHED");
+            }
+            if (acceptKeyword("AND"))
+                a.condition = expr();
+            expectKeyword("THEN");
+            if (acceptKeyword("UPDATE")) {
+                a.kind = Kind::Update;
+                if (acceptKeyword("BY")) {
+                    a.byName = cur().isKeyword("NAME");
+                    if (!acceptKeyword("NAME"))
+                        expectKeyword("POSITION");
+                    a.all = true;
+                } else if (acceptKeyword("SET")) {
+                    if (acceptPunct("*"))
+                        a.all = a.byName = true;
+                    else
+                        a.set = setList();
+                } else {
+                    a.all = a.byName = true;
+                }
+            } else if (acceptKeyword("INSERT")) {
+                a.kind = Kind::Insert;
+                if (acceptPunct("*")) {
+                    a.all = true;
+                    continue;
+                }
+                if (acceptKeyword("BY")) {
+                    a.byName = cur().isKeyword("NAME");
+                    if (!acceptKeyword("NAME"))
+                        expectKeyword("POSITION");
+                    acceptPunct("*");
+                    a.all = true;
+                    continue;
+                }
+                if (acceptPunct("(")) {
+                    do
+                        a.columns.push_back(name());
+                    while (acceptPunct(","));
+                    expectPunct(")");
+                }
+                if (acceptKeyword("DEFAULT")) {
+                    expectKeyword("VALUES");
+                    a.defaultValues = true;
+                } else if (acceptKeyword("VALUES")) {
+                    expectPunct("(");
+                    do
+                        a.values.push_back(expr());
+                    while (acceptPunct(","));
+                    expectPunct(")");
+                } else {
+                    a.all = true;
+                }
+            } else if (acceptKeyword("DELETE")) {
+                a.kind = Kind::Delete;
+            } else if (acceptKeyword("ERROR")) {
+                a.kind = Kind::Error;
+                if (!cur().isKeyword("WHEN") && cur().kind != Tok::End && !cur().isPunct(";") && !cur().isKeyword("RETURNING"))
+                    a.message = expr();
+            } else {
+                expectKeyword("DO");
+                expectKeyword("NOTHING");
+            }
+        }
+        if (m.actions.empty())
+            fail();
+        m.returning = returningClause();
+        return m;
+    }
+
+    /// Typed parse: COMMENT ON kind name IS value. A column has the names of its table before it.
+    CommentStmt commentStatement()
+    {
+        ++at_;
+        expectKeyword("ON");
+        CommentStmt c;
+        c.kind = toLower(take().text);
+        std::vector<std::string> names;
+        do
+            names.push_back(name());
+        while (acceptPunct("."));
+        if (c.kind == "column") {
+            if (names.size() < 2)
+                fail();
+            c.column = std::move(names.back());
+            names.pop_back();
+        }
+        c.name = std::move(names.back());
+        names.pop_back();
+        for (const std::string& n : names)
+            c.schema += (c.schema.empty() ? "" : ".") + n;
+        expectKeyword("IS");
+        c.text = pgPrimaryOrNull();
+        return c;
+    }
+    ExprPtr pgPrimaryOrNull()
+    {
+        if (!cur().isKeyword("NULL") && cur().kind != Tok::String)
+            fail();
+        return primary();
+    }
+
+    /// Typed parse: EXPORT DATABASE [a TO] 'dir' [(options)], IMPORT DATABASE 'dir' and COPY FROM DATABASE a TO b [(SCHEMA | DATA)].
+    DatabaseStmt databaseStatement()
+    {
+        DatabaseStmt d;
+        const Token& t = take();
+        d.kind = t.isKeyword("EXPORT") ? DatabaseStmt::Kind::Export : t.isKeyword("IMPORT") ? DatabaseStmt::Kind::Import : DatabaseStmt::Kind::Copy;
+        if (d.kind == DatabaseStmt::Kind::Copy)
+            expectKeyword("FROM");
+        expectKeyword("DATABASE");
+        if (d.kind == DatabaseStmt::Kind::Copy || (d.kind == DatabaseStmt::Kind::Export && cur().kind == Tok::Identifier)) {
+            d.from = name();
+            expectKeyword("TO");
+            if (d.kind == DatabaseStmt::Kind::Copy)
+                d.to = name();
+        }
+        if (d.kind != DatabaseStmt::Kind::Copy) {
+            if (cur().kind != Tok::String)
+                fail();
+            d.path = take().value.toText();
+        }
+        d.options = typedOptions();
+        return d;
+    }
+
     /// The forms of one statement that the shared grammar does not read; nothing when the token starts none.
     std::optional<StatementBody> pgStatementBody()
     {
@@ -1955,18 +2221,44 @@
         }
         if (t.isKeyword("EXPLAIN") && !peek().isKeyword("QUERY")) {
             ++at_;
-            if (cur().isPunct("("))
-                skipParenthesized();
             ExplainStmt e;
-            e.analyze = cur().isKeyword("ANALYZE");
+            if (typed_) {
+                for (const auto& [option, value] : typedOptions())
+                    if (option == "format" && value)
+                        e.format = toLower(value->literal.toText());
+                    else if (option == "analyze")
+                        e.analyze = true;
+                    else
+                        fail();
+            } else if (cur().isPunct("(")) {
+                skipParenthesized();
+            }
+            e.analyze = e.analyze || cur().isKeyword("ANALYZE");
             while (acceptKeyword("ANALYZE") || acceptKeyword("ANALYSE") || acceptKeyword("VERBOSE")) {
             }
             e.queryPlan = true;
             e.statement = std::make_unique<StatementNode>(statement());
             return e;
         }
+        if (typed_ && ((t.isKeyword("COPY") && peek().isKeyword("FROM") && peek(2).isKeyword("DATABASE")) ||
+                       ((t.isKeyword("EXPORT") || t.isKeyword("IMPORT")) && peek().isKeyword("DATABASE"))))
+            return databaseStatement();
         if (typed_ && t.isKeyword("COPY"))
             return copyStatement();
+        if (typed_ && t.isKeyword("MERGE"))
+            return merge(nullptr);
+        if (typed_ && t.isKeyword("COMMENT"))
+            return commentStatement();
+        if (typed_ && t.isKeyword("CALL")) {  // CALL f(x): SELECT * FROM f(x)
+            ++at_;
+            SelectStmt sel;
+            SelectCore& core = sel.cores.emplace_back();
+            core.columns.emplace_back().star = true;
+            core.from.push_back(oneFromItem());
+            if (core.from[0].kind != FromItem::Kind::Function)
+                fail();
+            return sel;
+        }
         if (typed_ && (t.isKeyword("DESCRIBE") || t.isKeyword("SUMMARIZE")))
             if (std::optional<StatementBody> d = describeStatement())
                 return d;
@@ -1974,10 +2266,9 @@
             return prepareStatement();
         if (typed_ && (t.isKeyword("EXECUTE") || t.isKeyword("DEALLOCATE")))
             return executeStatement();
-        if (typed_ && (t.isKeyword("SET") || t.isKeyword("DESCRIBE") || t.isKeyword("RESET") || t.isKeyword("CHECKPOINT") ||
-                       (t.isKeyword("USE") && peek().kind == Tok::Identifier) ||
-                       (t.isKeyword("SHOW") && (peek().isKeyword("TABLES") || peek().isKeyword("DATABASES") || peek().isKeyword("SCHEMAS") ||
-                                                (peek().isKeyword("ALL") && peek(2).isKeyword("TABLES"))))))
+        if (typed_ && (t.isKeyword("SET") || t.isKeyword("DESCRIBE") || t.isKeyword("RESET") || t.isKeyword("CHECKPOINT") || t.isKeyword("SHOW") ||
+                       (t.isKeyword("FORCE") && (peek().isKeyword("INSTALL") || peek().isKeyword("CHECKPOINT"))) ||
+                       ((t.isKeyword("USE") || t.isKeyword("LOAD") || t.isKeyword("INSTALL")) && (peek().kind == Tok::Identifier || peek().kind == Tok::String))))
             return settingStatement();
         if (t.isKeyword("SHOW")) {
             ++at_;
@@ -2723,9 +3014,9 @@
         ++at_;
         if (typed_ && (cur().isKeyword("TEMP") || cur().isKeyword("TEMPORARY") || cur().isKeyword("PERSISTENT")) && peek().isKeyword("SECRET"))
             ++at_;
-        if (typed_ && (cur().isKeyword("SECRET") || cur().isKeyword("SCHEMA") || cur().isKeyword("TYPE") || cur().isKeyword("MACRO") || cur().isKeyword("FUNCTION"))) {
+        if (typed_ && (cur().isKeyword("SEQUENCE") || cur().isKeyword("SECRET") || cur().isKeyword("SCHEMA") || cur().isKeyword("TYPE") || cur().isKeyword("MACRO") || cur().isKeyword("FUNCTION"))) {
             const Token& t = take();
-            const DropStmt::Kind kind = t.isKeyword("SECRET") ? DropStmt::Kind::Secret : t.isKeyword("SCHEMA") ? DropStmt::Kind::Schema : t.isKeyword("TYPE") ? DropStmt::Kind::Type : DropStmt::Kind::Macro;
+            const DropStmt::Kind kind = t.isKeyword("SEQUENCE") ? DropStmt::Kind::Sequence : t.isKeyword("SECRET") ? DropStmt::Kind::Secret : t.isKeyword("SCHEMA") ? DropStmt::Kind::Schema : t.isKeyword("TYPE") ? DropStmt::Kind::Type : DropStmt::Kind::Macro;
             if (kind == DropStmt::Kind::Macro)
                 acceptKeyword("TABLE");
             const bool ifExists = acceptIfExists();
@@ -2900,6 +3191,18 @@
                 return;
             }
         }
+        if (typed_ && peek().isKeyword("VIEW")) {
+            at_ += 2;
+            AlterTableStmt s;
+            s.view = true;
+            s.tableIfExists = acceptIfExists();
+            qualifiedName(s.schema, s.table);
+            expectKeyword("RENAME");
+            expectKeyword("TO");
+            s.newName = name();
+            out.push_back(pgNode(std::move(s), begin));
+            return;
+        }
         if (!peek().isKeyword("TABLE")) {
             std::size_t k = 1;
             while (peek(k).kind != Tok::End && !peek(k).isPunct(";") && !peek(k).isKeyword("OWNER"))
@@ -2911,7 +3214,7 @@
             throw Error(ErrorCode::Unsupported, "ALTER " + pgUpper(peek().text) + " is not supported");
         }
         at_ += 2;
-        acceptIfExists();
+        const bool tableIfExists = acceptIfExists();
         acceptKeyword("ONLY");
         std::string schema, table;
         qualifiedName(schema, table);
@@ -2920,6 +3223,12 @@
             AlterTableStmt s;
             s.schema = schema;
             s.table = table;
+            s.tableIfExists = tableIfExists;
+            // Typed parse: s.a.b is a field of the column s.
+            const auto path = [&] {
+                while (typed_ && acceptPunct("."))
+                    s.path.push_back(name());
+            };
             if (acceptKeyword("RENAME")) {
                 if (acceptKeyword("TO")) {
                     s.action = AlterTableStmt::Action::RenameTable;
@@ -2936,6 +3245,7 @@
                     acceptKeyword("COLUMN");
                     s.action = AlterTableStmt::Action::RenameColumn;
                     s.column = name();
+                    path();
                     expectKeyword("TO");
                     s.newName = name();
                 }
@@ -2979,6 +3289,14 @@
                 acceptKeyword("COLUMN");
                 s.ifExists = acceptIfNotExists();
                 s.action = AlterTableStmt::Action::AddColumn;
+                if (typed_ && peek().isPunct(".")) {
+                    s.column = name();
+                    ++at_;
+                    while (peek().isPunct(".")) {
+                        s.path.push_back(name());
+                        ++at_;
+                    }
+                }
                 s.defBegin = cur().offset;
                 s.def = std::make_unique<ColumnDef>(columnDef());
                 s.defEnd = prevEnd();
@@ -2995,6 +3313,7 @@
                 s.ifExists = acceptIfExists();
                 s.action = AlterTableStmt::Action::DropColumn;
                 s.column = name();
+                path();
                 acceptKeyword("CASCADE") || acceptKeyword("RESTRICT");
             } else if (acceptKeyword("VALIDATE")) {
                 expectKeyword("CONSTRAINT");
