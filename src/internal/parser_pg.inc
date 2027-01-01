@@ -36,12 +36,12 @@
     {
         PgType t;
         const Token& first = cur();
-        if (first.kind != Tok::Identifier || (!first.quoted && first.reserved))
+        if (first.kind != Tok::Identifier || (!first.quoted && first.reserved && !(typed_ && first.isKeyword("UNION") && peek().isPunct("("))))
             return t;
         const std::uint32_t from = first.offset;
         std::string word = take().text;
         // pg_catalog.int4, public.mytype, table.column%TYPE
-        if (cur().isPunct(".") && peek().kind == Tok::Identifier) {
+        if (cur().isPunct(".") && peek().kind == Tok::Identifier && !(typed_ && first.isKeyword("VARIANT"))) {
             ++at_;
             word = take().text;
         }
@@ -1063,6 +1063,9 @@
         bool known = false;
         for (const char* k : kTypes)
             known = known || t.isKeyword(k);
+        if (typed_)
+            for (const char* k : {"TIMESTAMP_S", "TIMESTAMP_MS", "TIMESTAMP_US", "TIMESTAMP_NS", "TIMESTAMPTZ_NS", "TIME_NS", "BIT", "GEOMETRY"})
+                known = known || t.isKeyword(k);
         if (!known)
             return false;
         std::size_t k = 1;

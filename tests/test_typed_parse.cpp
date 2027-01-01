@@ -356,6 +356,17 @@ TEST(nestedTypeNames)
     CHECK_EQ(t.columns.at(1).type, "STRUCT(a INT, \"b c\" VARCHAR(5))");
 }
 
+TEST(typesOfDuckDb)
+{
+    const ParsedBatch b = typed("SELECT x::UNION(a INT, b VARCHAR), x::variant.a, TIME_NS '12:00:00', BIT '01', x::FLOAT[3] FROM t UNION SELECT 1, 2, 3, 4, 5");
+    CHECK_EQ(core(b).columns[0].expr->name, "UNION(a INT, b VARCHAR)");
+    CHECK_EQ(core(b).columns[1].expr->name, "struct_extract");
+    CHECK_EQ(core(b).columns[1].expr->list.at(0)->name, "variant");
+    CHECK_EQ(core(b).columns[2].expr->name, "TIME_NS");
+    CHECK_EQ(core(b).columns[3].expr->name, "BIT");
+    CHECK_EQ(core(b).columns[4].expr->name, "FLOAT[3]");
+}
+
 TEST(lambdas)
 {
     const ParsedBatch b = typed("SELECT list_transform(l, lambda x, i: x + i), [x * 2 FOR x IN l IF x > 1], lambda FROM t");
