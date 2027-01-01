@@ -13,6 +13,7 @@
 #include <limits>
 #include <map>
 
+#include "base/overflow.hpp"
 #include "internal/encoding.hpp"
 #include "internal/exec.hpp"
 #include "internal/stmt.hpp"
@@ -450,7 +451,7 @@ bool nest(CorePlan& p, Ctx& c, std::size_t d, Emit& emit)
         auto visit = [&](std::size_t r) {
             const Value* row = s.cache.row(r);
             for (std::size_t i = 0; i < s.width; ++i)
-                c.slots[s.base + i] = row[i];
+                c.slots[s.base + i].borrow(row[i]);
             for (Expr* f : s.joinFilters) {
                 if (!holds(f, c))
                     return true;
@@ -521,8 +522,11 @@ bool nest(CorePlan& p, Ctx& c, std::size_t d, Emit& emit)
                 return true;
         }
         matched = true;
-        if (trackRight)
-            s.matchedKeys.insert(s.rowKey);
+        if (trackRight) {
+            if (!s.matchedKeys)
+                s.matchedKeys = std::make_unique<FlatKeySet>();
+            s.matchedKeys->insert(s.rowKey);
+        }
         // Filters the record tests settled for this row are not run again.
         const std::vector<Expr*>& filters = *levelPtr;
         for (std::size_t i = s.testsDecided ? s.recordLive.size() : 0; i < filters.size(); ++i) {
@@ -547,7 +551,7 @@ bool nest(CorePlan& p, Ctx& c, std::size_t d, Emit& emit)
                 for (std::size_t r = 0; r < rows.size(); ++r) {
                     const Value* row = rows.row(r);
                     for (std::size_t i = 0; i < s.width; ++i)
-                        c.slots[s.base + i] = row[i];
+                        c.slots[s.base + i].borrow(row[i]);
                     addJoinHashRow(s, c, std::uint32_t(r));
                 }
                 s.hashStamp = version;
@@ -557,7 +561,7 @@ bool nest(CorePlan& p, Ctx& c, std::size_t d, Emit& emit)
             for (std::uint32_t r = joinHashBucket(s, c); r != FlatKeySet::npos; r = s.hashNext[r]) {
                 const Value* row = rows.row(r);
                 for (std::size_t i = 0; i < s.width; ++i)
-                    c.slots[s.base + i] = row[i];
+                    c.slots[s.base + i].borrow(row[i]);
                 if (!accept())
                     return false;
             }
@@ -589,7 +593,7 @@ bool rightRemainder(CorePlan& p, Ctx& c, Emit& emit)
         openSource(s, c);
         bool keepGoing = true;
         while (nextSource(s, c)) {
-            if (s.matchedKeys.count(s.rowKey))
+            if (s.matchedKeys && s.matchedKeys->contains(s.rowKey))
                 continue;
             finishRow(s, c);
             if (!nest(p, c, d + 1, emit)) {
@@ -607,8 +611,10 @@ bool rightRemainder(CorePlan& p, Ctx& c, Emit& emit)
 template <class Emit>
 bool runJoins(CorePlan& p, Ctx& c, Emit& emit)
 {
-    for (SourceNode& s : p.sources)
-        s.matchedKeys.clear();
+    for (SourceNode& s : p.sources) {
+        if (s.matchedKeys)
+            s.matchedKeys->clear();
+    }
     if (!nest(p, c, 0, emit))
         return false;
     if (p.hasRightJoin)
@@ -855,56 +861,139 @@ bool project(CorePlan& p, Ctx& c, RowSink& sink)
 
 // ---------------------------------------------------------- aggregates ---
 
-void snapshot(const CorePlan& p, const Ctx& c, std::vector<Value>& out)
+void snapshot(CorePlan& p, const Ctx& c, std::uint32_t gi)
 {
-    out.assign(c.slots + p.slotBegin, c.slots + p.frameEnd);
+    if (p.sampleSlots.empty())
+        return;
+    RowStore& samples = p.groupTable.samples;
+    Value* dst = samples.row(gi);
+    for (std::size_t i = 0; i < p.sampleSlots.size(); ++i)
+        samples.copyCell(dst[i], c.slots[p.sampleSlots[i]]);
 }
 
-void restore(const CorePlan& p, Ctx& c, const std::vector<Value>& in)
+void restore(const CorePlan& p, Ctx& c, std::uint32_t gi)
 {
-    for (std::size_t i = 0; i < in.size(); ++i)
-        c.slots[p.slotBegin + i] = in[i];
-}
-
-/// Readies `g` for a new group, reusing the states it already has.
-void initGroup(CorePlan& p, Group& g)
-{
-    if (g.aggs.size() != p.aggs.size()) {
-        g.aggs.clear();
-        g.aggs.resize(p.aggs.size());
-    }
-    for (std::size_t i = 0; i < p.aggs.size(); ++i) {
-        AggSlot& a = g.aggs[i];
-        if (a.state)
-            a.state->reset();
-        else
-            a.state = makeAggregate(*p.aggs[i].def);
-        if (p.aggs[i].call->distinct) {
-            if (a.distinct) {
-                a.distinct->releaseAbove(std::size_t(64) << 10);
-                a.distinct->clear();
-            }
-            else
-                a.distinct = std::make_unique<FlatKeySet>();
+    if (p.sampleSlots.empty())
+        return;
+    const Value* src = p.groupTable.samples.row(gi);
+    for (std::size_t i = 0; i < p.sampleSlots.size(); ++i) {
+        const Value& sv = src[i];
+        Value& dv = c.slots[p.sampleSlots[i]];
+        if (sv.type() == Type::Text)
+            dv.setTextRef(sv.text());
+        else if (sv.type() == Type::Blob) {
+            const BlobView b = sv.blob();
+            dv.setBlobRef(b.data(), b.size());
+        } else {
+            dv = sv;
         }
-        a.ordered.clear();
     }
 }
 
-/// The group for `key`, created (from the reusable pool) when new.
-Group& findGroup(CorePlan& p, std::string_view key, bool& fresh)
+void inlineKbn(InlineAgg& st, double r) noexcept
+{
+    const volatile double s = st.sum;
+    const volatile double t = s + r;
+    if (std::fabs(s) > std::fabs(r))
+        st.err += (s - t) + r;
+    else
+        st.err += (r - t) + s;
+    st.sum = t;
+}
+
+void inlineKbnInt(InlineAgg& st, std::int64_t v) noexcept
+{
+    if (v <= -4503599627370496LL || v >= 4503599627370496LL) {
+        const std::int64_t big = v % 16384;
+        inlineKbn(st, double(v - big));
+        inlineKbn(st, double(big));
+    } else {
+        inlineKbn(st, double(v));
+    }
+}
+
+void inlineEnterApprox(InlineAgg& st) noexcept
+{
+    st.approx = true;
+    const std::int64_t i = st.isum;
+    st.sum = st.err = 0.0;
+    inlineKbnInt(st, i);
+}
+
+void inlineSumAdd(InlineAgg& st, const Value& v) noexcept
+{
+    if (v.isNull())
+        return;
+    ++st.cnt;
+    if (v.type() == Type::Integer || v.type() == Type::Datetime) {
+        const std::int64_t x = v.type() == Type::Integer ? v.integer() : v.datetime().usec;
+        if (!st.approx) {
+            std::int64_t r = 0;
+            if (!base::addOverflow(st.isum, x, &r)) {
+                st.isum = r;
+                return;
+            }
+            st.overflow = true;
+            inlineEnterApprox(st);
+        }
+        inlineKbnInt(st, x);
+        return;
+    }
+    if (!st.approx)
+        inlineEnterApprox(st);
+    inlineKbn(st, toDouble(v));
+}
+
+/// The group index for `key`, initializing reusable flat slots when new.
+std::uint32_t findGroup(CorePlan& p, std::string_view key, bool& fresh)
 {
     GroupTable& gt = p.groupTable;
     const std::uint32_t at = gt.index.insert(key, fresh);
     if (!fresh)
-        return *gt.groups[at];
-    if (gt.used == gt.groups.size())
-        gt.groups.push_back(std::make_unique<Group>());
-    Group& g = *gt.groups[gt.used];
-    initGroup(p, g);
-    chargeStatement(sizeof(Group) + g.aggs.size() * sizeof(AggSlot));
-    ++gt.used;
-    return g;
+        return at;
+    const std::uint32_t gi = std::uint32_t(gt.used++);
+    if (!p.sampleSlots.empty())
+        gt.samples.append();
+    if (p.fastAggCount > 0) {
+        const std::size_t need = gt.used * p.fastAggCount;
+        if (gt.inlineAggs.size() < need) {
+            const std::size_t grow = need - gt.inlineAggs.size();
+            chargeStatement(grow * sizeof(InlineAgg));
+            gt.inlineAggs.resize(need);
+        }
+        InlineAgg* base = gt.inlineAggs.data() + std::size_t(gi) * p.fastAggCount;
+        for (std::size_t i = 0; i < p.fastAggCount; ++i)
+            base[i].reset();
+    }
+    if (p.generalAggCount > 0) {
+        const std::size_t need = gt.used * p.generalAggCount;
+        if (gt.generalAggs.size() < need) {
+            const std::size_t grow = need - gt.generalAggs.size();
+            chargeStatement(grow * sizeof(AggSlot));
+            gt.generalAggs.resize(need);
+        }
+        AggSlot* base = gt.generalAggs.data() + std::size_t(gi) * p.generalAggCount;
+        for (std::size_t i = 0; i < p.aggs.size(); ++i) {
+            const AggInfo& info = p.aggs[i];
+            if (info.fast != AggInfo::FastAgg::None)
+                continue;
+            AggSlot& a = base[info.slotIndex];
+            if (a.state)
+                a.state->reset();
+            else
+                a.state = makeAggregate(*info.def);
+            if (info.call->distinct) {
+                if (a.distinct) {
+                    a.distinct->releaseAbove(std::size_t(64) << 10);
+                    a.distinct->clear();
+                } else {
+                    a.distinct = std::make_unique<FlatKeySet>();
+                }
+            }
+            a.ordered.clear();
+        }
+    }
+    return gi;
 }
 
 int compareKeys(const std::vector<Value>& a, const std::vector<Value>& b, const std::vector<OrderTerm>& order)
@@ -929,16 +1018,54 @@ int compareKeys(const std::vector<Value>& a, const std::vector<Value>& b, const 
     return 0;
 }
 
-void stepAggregates(CorePlan& p, Ctx& c, Group& g, bool& extremeChanged)
+void stepAggregates(CorePlan& p, Ctx& c, std::uint32_t gi, bool& extremeChanged)
 {
     extremeChanged = false;
+    GroupTable& gt = p.groupTable;
+    InlineAgg* fastBase = p.fastAggCount ? gt.inlineAggs.data() + std::size_t(gi) * p.fastAggCount : nullptr;
+    AggSlot* genBase = p.generalAggCount ? gt.generalAggs.data() + std::size_t(gi) * p.generalAggCount : nullptr;
     std::vector<const Value*>& argv = p.argv;
     for (std::size_t i = 0; i < p.aggs.size(); ++i) {
         const AggInfo& info = p.aggs[i];
         Expr& call = *info.call;
-        AggSlot& slot = g.aggs[i];
         if (call.filter && !holds(call.filter.get(), c))
             continue;
+        if (info.fast != AggInfo::FastAgg::None) {
+            InlineAgg& st = fastBase[info.slotIndex];
+            switch (info.fast) {
+                case AggInfo::FastAgg::CountStar:
+                    ++st.cnt;
+                    break;
+                case AggInfo::FastAgg::Count:
+                    if (call.list.empty() || !eval(*call.list[0], c).isNull())
+                        ++st.cnt;
+                    break;
+                case AggInfo::FastAgg::Sum:
+                case AggInfo::FastAgg::Total:
+                case AggInfo::FastAgg::Avg:
+                    inlineSumAdd(st, eval(*call.list[0], c));
+                    break;
+                case AggInfo::FastAgg::Min:
+                case AggInfo::FastAgg::Max: {
+                    const Value& v = eval(*call.list[0], c);
+                    if (v.isNull())
+                        break;
+                    const bool isMax = info.fast == AggInfo::FastAgg::Max;
+                    if (!st.have || (isMax ? compareValues(v, st.best, call.collation) > 0
+                                             : compareValues(v, st.best, call.collation) < 0)) {
+                        gt.samples.copyCell(st.best, v);
+                        st.have = true;
+                        if (p.singleMinMax)
+                            extremeChanged = true;
+                    }
+                    break;
+                }
+                case AggInfo::FastAgg::None:
+                    break;
+            }
+            continue;
+        }
+        AggSlot& slot = genBase[info.slotIndex];
         if (!call.orderBy.empty()) {
             OrderedStep st;
             for (const OrderTerm& t : call.orderBy)
@@ -980,12 +1107,68 @@ void stepAggregates(CorePlan& p, Ctx& c, Group& g, bool& extremeChanged)
     }
 }
 
-void finishAggregates(CorePlan& p, Ctx& c, Group& g)
+void finishAggregates(CorePlan& p, Ctx& c, std::uint32_t gi)
 {
+    GroupTable& gt = p.groupTable;
+    InlineAgg* fastBase = p.fastAggCount ? gt.inlineAggs.data() + std::size_t(gi) * p.fastAggCount : nullptr;
+    AggSlot* genBase = p.generalAggCount ? gt.generalAggs.data() + std::size_t(gi) * p.generalAggCount : nullptr;
     std::vector<const Value*>& argv = p.argv;
     for (std::size_t i = 0; i < p.aggs.size(); ++i) {
         const AggInfo& info = p.aggs[i];
-        AggSlot& slot = g.aggs[i];
+        Value& out = c.slots[info.call->slot];
+        if (info.fast != AggInfo::FastAgg::None) {
+            const InlineAgg& st = fastBase[info.slotIndex];
+            switch (info.fast) {
+                case AggInfo::FastAgg::CountStar:
+                case AggInfo::FastAgg::Count:
+                    out.setInteger(st.cnt);
+                    break;
+                case AggInfo::FastAgg::Sum:
+                    if (st.cnt <= 0) {
+                        out.setNull();
+                    } else if (st.approx) {
+                        if (st.overflow)
+                            c.fctx->error("integer overflow");
+                        out.setReal(std::isinf(st.err) || std::isnan(st.err) ? st.sum : st.sum + st.err);
+                    } else {
+                        out.setInteger(st.isum);
+                    }
+                    break;
+                case AggInfo::FastAgg::Total:
+                    if (st.approx)
+                        out.setReal(std::isinf(st.err) || std::isnan(st.err) ? st.sum : st.sum + st.err);
+                    else
+                        out.setReal(double(st.isum));
+                    break;
+                case AggInfo::FastAgg::Avg:
+                    if (st.cnt <= 0) {
+                        out.setNull();
+                    } else {
+                        double r = st.approx ? st.sum : double(st.isum);
+                        if (st.approx && !(std::isinf(st.err) || std::isnan(st.err)))
+                            r += st.err;
+                        out.setReal(r / double(st.cnt));
+                    }
+                    break;
+                case AggInfo::FastAgg::Min:
+                case AggInfo::FastAgg::Max:
+                    if (!st.have) {
+                        out.setNull();
+                    } else if (st.best.type() == Type::Text) {
+                        out.setTextRef(st.best.text());
+                    } else if (st.best.type() == Type::Blob) {
+                        const BlobView b = st.best.blob();
+                        out.setBlobRef(b.data(), b.size());
+                    } else {
+                        out = st.best;
+                    }
+                    break;
+                case AggInfo::FastAgg::None:
+                    break;
+            }
+            continue;
+        }
+        AggSlot& slot = genBase[info.slotIndex];
         c.fctx->collation = info.call->collation;
         if (!slot.ordered.empty()) {
             std::stable_sort(slot.ordered.begin(), slot.ordered.end(),
@@ -1000,7 +1183,7 @@ void finishAggregates(CorePlan& p, Ctx& c, Group& g)
             }
             slot.ordered.clear();
         }
-        slot.state->value(*c.fctx, c.slots[info.call->slot]);
+        slot.state->value(*c.fctx, out);
     }
 }
 
@@ -1011,7 +1194,12 @@ class WindowRunner
 public:
     WindowRunner(CorePlan& p, Ctx& c) : p_(p), c_(c) {}
 
-    void add() { rows_.emplace_back(c_.slots + p_.slotBegin, c_.slots + p_.frameEnd); }
+    void add()
+    {
+        const std::size_t w = p_.frameEnd - p_.slotBegin;
+        chargeStatement(w * sizeof(Value));
+        rows_.emplace_back(c_.slots + p_.slotBegin, c_.slots + p_.frameEnd);
+    }
 
     bool finish(RowSink& sink)
     {
@@ -1367,25 +1555,44 @@ private:
                 case 11: { // nth_value
                     std::size_t start, end;
                     frame(spec, i, ps, pe, gs, ge, gn, order, okeys, start, end);
-                    std::vector<std::size_t> rows;
-                    for (std::size_t k = start; k < end; ++k) {
-                        if (!excluded(spec, i, k, ps, gs))
-                            rows.push_back(k);
-                    }
                     if (info.builtin == 11) {
                         Value nv = args[i][1];
                         applyAffinity(nv, Affinity::Numeric);
                         if (nv.type() != Type::Integer || nv.integer() <= 0)
                             error("second argument to nth_value must be a positive integer");
-                        const std::size_t nth = std::size_t(nv.integer());
-                        if (nth <= rows.size())
-                            r = args[rows[nth - 1]][0];
-                        else
+                        std::size_t rem = std::size_t(nv.integer());
+                        bool found = false;
+                        for (std::size_t k = start; k < end; ++k) {
+                            if (!excluded(spec, i, k, ps, gs) && --rem == 0) {
+                                r = args[k][0];
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (!found)
                             r.setNull();
-                    } else if (rows.empty()) {
-                        r.setNull();
+                    } else if (info.builtin == 9) {
+                        bool found = false;
+                        for (std::size_t k = start; k < end; ++k) {
+                            if (!excluded(spec, i, k, ps, gs)) {
+                                r = args[k][0];
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (!found)
+                            r.setNull();
                     } else {
-                        r = args[info.builtin == 9 ? rows.front() : rows.back()][0];
+                        bool found = false;
+                        for (std::size_t k = end; k-- > start;) {
+                            if (!excluded(spec, i, k, ps, gs)) {
+                                r = args[k][0];
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (!found)
+                            r.setNull();
                     }
                     break;
                 }
@@ -1446,23 +1653,23 @@ bool runCore(CorePlan& p, Ctx& c, RowSink& sink)
     GroupTable& gt = p.groupTable;
     gt.used = 0;
     gt.index.clear();
-    Group* only = nullptr;  // without GROUP BY every row lands in one group
+    gt.samples.reset(p.sampleSlots.size());
+    std::uint32_t only = UINT32_MAX;  // without GROUP BY every row lands in one group
     auto emit = [&] {
         bool fresh = false;
-        Group* gp = only;
-        if (!gp) {
+        std::uint32_t gi = only;
+        if (gi == UINT32_MAX) {
             p.key.clear();
             for (std::size_t i = 0; i < p.groupBy.size(); ++i)
                 appendKey(p.key, eval(*p.groupBy[i], c), p.groupCollation[i]);
-            gp = &findGroup(p, p.key, fresh);
+            gi = findGroup(p, p.key, fresh);
             if (p.groupBy.empty())
-                only = gp;
+                only = gi;
         }
-        Group& g = *gp;
         bool changed = false;
-        stepAggregates(p, c, g, changed);
+        stepAggregates(p, c, gi, changed);
         if (fresh || changed)
-            snapshot(p, c, g.sample);
+            snapshot(p, c, gi);
         return true;
     };
     std::int64_t counted = 0;
@@ -1477,10 +1684,10 @@ bool runCore(CorePlan& p, Ctx& c, RowSink& sink)
     }
     if (gt.used == 0 && p.groupBy.empty()) {
         bool fresh = false;
-        Group& g = findGroup(p, std::string_view(), fresh);
+        const std::uint32_t gi = findGroup(p, std::string_view(), fresh);
         for (std::size_t i = p.slotBegin; i < p.frameEnd; ++i)
             c.slots[i].setNull();
-        snapshot(p, c, g.sample);
+        snapshot(p, c, gi);
     }
     // Groups come out in key order, as SQLite's sorter delivers them.
     gt.order.resize(gt.used);
@@ -1491,9 +1698,8 @@ bool runCore(CorePlan& p, Ctx& c, RowSink& sink)
     WindowRunner wr(p, c);
     bool more = true;
     for (const std::uint32_t gi : gt.order) {
-        Group& g = *gt.groups[gi];
-        restore(p, c, g.sample);
-        finishAggregates(p, c, g);
+        restore(p, c, gi);
+        finishAggregates(p, c, gi);
         if (counting) {
             for (const AggInfo& a : p.aggs)
                 c.slots[a.call->slot].setInteger(counted);
@@ -1509,16 +1715,23 @@ bool runCore(CorePlan& p, Ctx& c, RowSink& sink)
             break;
         }
     }
-    // One unusually large result should not pin its groups for ever.
-    if (gt.groups.size() > 4 * gt.used + 64 || gt.index.memory() > scratchRetain(c)) {
-        gt.groups.resize(std::min(gt.groups.size(), std::size_t(64)));
+    if (more && windowed)
+        more = wr.finish(sink);
+    // One unusually large result should not pin its groups or sample buffers for ever.
+    // Trim only after WindowRunner finishes so refs into gt.samples stay live during window eval.
+    const std::size_t groupBytes =
+        gt.index.memory() + gt.samples.capacityBytes() + gt.samples.payloadBytes() +
+        gt.samples.arenaRetainedBytes() + gt.inlineAggs.capacity() * sizeof(InlineAgg) +
+        gt.generalAggs.capacity() * sizeof(AggSlot) + gt.order.capacity() * sizeof(std::uint32_t);
+    const std::size_t retain = scratchRetain(c);
+    if (groupBytes > retain) {
+        std::vector<InlineAgg>().swap(gt.inlineAggs);
+        std::vector<AggSlot>().swap(gt.generalAggs);
+        std::vector<std::uint32_t>().swap(gt.order);
+        gt.samples.releaseAboveBytes(0);
         gt.index.releaseAbove(0);
     }
-    if (!more)
-        return false;
-    if (windowed)
-        return wr.finish(sink);
-    return true;
+    return more;
 }
 
 // ------------------------------------------------------------ sorting ----
@@ -1693,8 +1906,7 @@ public:
         if (cannotPlace(v))
             return true;
         Value* out = rows_.append();
-        for (std::size_t i = 0; i < n && i < rows_.width(); ++i)
-            out[i] = v[i];
+        rows_.copyInto(out, v, n);
         added(out);
         return true;
     }
@@ -1703,10 +1915,7 @@ public:
         if (cannotPlace(v))
             return true;
         Value* out = rows_.append();
-        for (std::size_t i = 0; i < n && i < rows_.width(); ++i) {
-            v[i].own();
-            out[i] = std::move(v[i]);
-        }
+        rows_.copyInto(out, v, n);
         added(out);
         return true;
     }
@@ -1775,19 +1984,10 @@ private:
         sortRows(sp_, std::size_t(keep_));
         const std::size_t width = rows_.width();
         scratch_.reset(width);
-        for (std::size_t i = 0; i < std::size_t(keep_); ++i) {
-            Value* src = rows_.row(sp_.orderIndex[i]);
-            Value* dst = scratch_.append();
-            for (std::size_t k = 0; k < width; ++k)
-                dst[k] = std::move(src[k]);
-        }
-        rows_.reset(width);
-        for (std::size_t i = 0; i < scratch_.size(); ++i) {
-            Value* src = scratch_.row(i);
-            Value* dst = rows_.append();
-            for (std::size_t k = 0; k < width; ++k)
-                dst[k] = std::move(src[k]);
-        }
+        for (std::size_t i = 0; i < std::size_t(keep_); ++i)
+            scratch_.appendRow(rows_.row(sp_.orderIndex[i]), false);
+        rows_.swap(scratch_);
+        scratch_.reset(width);
         // Rows 0..keep_-1 are now the best so far, in order.
         pruned_ = rows_.size() == std::size_t(keep_) && keep_ > 0;
         ++cutoffVersion_;
@@ -1965,21 +2165,6 @@ namespace {
 
 void runRows(SelectPlan& sp, Ctx& c, RowSink& sink);
 
-/// Collects rows into a Result for the JSON writer.
-class JsonCollect final : public RowSink
-{
-public:
-    explicit JsonCollect(ResultBuilder& out) : out_(out) {}
-    bool row(Ctx&, const Value* v, std::size_t n) override
-    {
-        out_.row(v, n);
-        return true;
-    }
-
-private:
-    ResultBuilder& out_;
-};
-
 }  // namespace
 
 void runSelect(SelectPlan& sp, Ctx& c, RowSink& sink)
@@ -1988,18 +2173,33 @@ void runSelect(SelectPlan& sp, Ctx& c, RowSink& sink)
         runRows(sp, c, sink);
         return;
     }
-    ResultBuilder rows;
-    rows.columns(sp.innerNames, sp.innerQualified);
-    JsonCollect collect(rows);
-    runRows(sp, c, collect);
-    static thread_local JsonWriter writer;
-    writer.options(*sp.forJson);
+    const std::size_t retain = scratchRetain(c);
+    static thread_local std::string tlsJsonBuf;
+    static thread_local bool jsonBufBusy = false;
+    std::string localJsonBuf;
+    const bool useTls = !jsonBufBusy;
+    if (useTls)
+        jsonBufBusy = true;
+    struct JsonBufGuard
+    {
+        bool& flag;
+        bool owned;
+        ~JsonBufGuard()
+        {
+            if (owned)
+                flag = false;
+        }
+    } bufGuard{jsonBufBusy, useTls};
+    std::string& jsonBuf = useTls ? tlsJsonBuf : localJsonBuf;
+    streamForJson(
+        *sp.forJson, sp.jsonPaths, sp.innerColumns, retain,
+        [&](RowSink& out) { runRows(sp, c, out); },
+        jsonBuf);
     Value doc;
-    doc.setText(writer.write(rows.result, sp.jsonPaths));
-    // One large document must not pin its buffer for the thread's life.
-    if (writer.capacity() > scratchRetain(c))
-        writer.compact();
+    doc.setText(jsonBuf);
     doc.setSubtype(kJsonSubtype);
+    if (useTls && jsonBuf.capacity() > retain)
+        std::string().swap(jsonBuf);
     sink.take(c, &doc, 1);
 }
 
@@ -2083,16 +2283,42 @@ void runRows(SelectPlan& sp, Ctx& c, RowSink& sink)
         releaseSortScratch(sp, scratchRetain(c));
         return;
     }
+    if (compound && sp.order.empty()) {
+        bool allUnionAll = true;
+        for (const CompoundOp op : sp.ops) {
+            if (op != CompoundOp::UnionAll) {
+                allUnionAll = false;
+                break;
+            }
+        }
+        if (allUnionAll) {
+            TrimSink trim(sink, columns);
+            if (limit < 0 && offset == 0) {
+                for (CorePlan& core : sp.cores) {
+                    if (!runCore(core, c, trim))
+                        break;
+                }
+            } else {
+                LimitSink lim(trim, limit, offset);
+                for (CorePlan& core : sp.cores) {
+                    if (!runCore(core, c, lim))
+                        break;
+                }
+            }
+            return;
+        }
+    }
     RowStore& rows = sp.sorted;
     rows.reset(columns);
     {
-        // Left to right: UNION ALL appends; the others work on keyed sets.
+        // Left to right: UNION ALL appends; the others work on flat keyed sets.
         std::vector<Collation> coll = sp.collation;
         CollectSink collect(rows);
         runCore(sp.cores[0], c, collect);
-        RowStore right;
+        RowStore right, merged, next;
+        FlatKeySet leftSet, rightSet;
+        std::vector<std::uint32_t> ord;
         std::string key;
-        bool distinct = false;
         for (std::size_t i = 0; i < sp.ops.size(); ++i) {
             const CompoundOp op = sp.ops[i];
             right.reset(columns);
@@ -2101,47 +2327,50 @@ void runRows(SelectPlan& sp, Ctx& c, RowSink& sink)
             if (op == CompoundOp::UnionAll) {
                 for (std::size_t r = 0; r < right.size(); ++r)
                     rows.appendRow(right.row(r));
-                distinct = false;
                 continue;
             }
-            // Distinct left side.
-            std::map<std::string, std::size_t> left;
-            RowStore merged;
+            leftSet.clear();
+            rightSet.clear();
             merged.reset(columns);
             for (std::size_t r = 0; r < rows.size(); ++r) {
                 key.clear();
                 appendRowKey(key, rows.row(r), columns, &coll);
-                if (left.emplace(key, merged.size()).second)
+                bool fresh = false;
+                leftSet.insert(key, fresh);
+                if (fresh)
                     merged.appendRow(rows.row(r));
             }
-            std::set<std::string> rkeys;
             for (std::size_t r = 0; r < right.size(); ++r) {
                 key.clear();
                 appendRowKey(key, right.row(r), columns, &coll);
                 if (op == CompoundOp::Union) {
-                    if (left.emplace(key, merged.size()).second)
+                    bool fresh = false;
+                    leftSet.insert(key, fresh);
+                    if (fresh)
                         merged.appendRow(right.row(r));
                 } else {
-                    rkeys.insert(key);
+                    rightSet.insert(key);
                 }
             }
             // Rebuild `rows` in key order, as SQLite's compound results come out.
-            RowStore next;
+            ord.resize(leftSet.size());
+            for (std::size_t idx = 0; idx < leftSet.size(); ++idx)
+                ord[idx] = std::uint32_t(idx);
+            std::sort(ord.begin(), ord.end(),
+                      [&](std::uint32_t a, std::uint32_t b) { return leftSet.key(a) < leftSet.key(b); });
             next.reset(columns);
-            for (const auto& [k, at] : left) {
-                const bool inRight = rkeys.count(k) != 0;
-                if (op == CompoundOp::Intersect && !inRight)
-                    continue;
-                if (op == CompoundOp::Except && inRight)
-                    continue;
+            for (const std::uint32_t at : ord) {
+                if (op != CompoundOp::Union) {
+                    const bool inRight = rightSet.contains(leftSet.key(at));
+                    if (op == CompoundOp::Intersect && !inRight)
+                        continue;
+                    if (op == CompoundOp::Except && inRight)
+                        continue;
+                }
                 next.appendRow(merged.row(at));
             }
-            rows.reset(columns);
-            for (std::size_t r = 0; r < next.size(); ++r)
-                rows.appendRow(next.row(r));
-            distinct = true;
+            rows.swap(next);
         }
-        (void)distinct;
     }
 
     const std::size_t want =
@@ -2223,11 +2452,88 @@ void runRecursive(SubqueryPlan& s, Ctx& c)
     s.rows.reset(w);
     std::int64_t limit = evalLimit(s.limit, c, "LIMIT");
     std::int64_t offset = evalLimit(s.offset, c, "OFFSET");
-    std::set<std::string> seen;
+    FlatKeySet seen;
     std::string key;
-    // The queue: FIFO, or ordered by the CTE's ORDER BY.
-    std::deque<std::vector<Value>> fifo;
-    auto cmp = [&](const std::vector<Value>& a, const std::vector<Value>& b) {
+    const bool useOrdered = !s.queueOrder.empty();
+    const std::uint64_t memCap =
+        (c.session && c.session->conn) ? c.session->conn->statementMemory.load(std::memory_order_relaxed) : 0;
+
+    if (!useOrdered) {
+        RowStore frontier, nextFrontier;
+        frontier.reset(w);
+        nextFrontier.reset(w);
+        class FifoPush final : public RowSink
+        {
+        public:
+            FifoPush(SubqueryPlan& sub, RowStore& target, FlatKeySet& seenSet, std::string& k, std::size_t width,
+                     std::uint64_t cap)
+                : sub_(sub), target_(target), seen_(seenSet), key_(k), w_(width), cap_(cap)
+            {}
+            bool row(Ctx&, const Value* v, std::size_t) override
+            {
+                if (!sub_.recursiveUnionAll) {
+                    key_.clear();
+                    appendRowKey(key_, v, w_, nullptr);
+                    if (!seen_.insert(key_))
+                        return true;
+                }
+                target_.appendRow(v, false);
+                if (cap_ != 0) {
+                    const std::uint64_t held =
+                        sub_.rows.capacityBytes() + sub_.rows.payloadBytes() +
+                        target_.capacityBytes() + target_.payloadBytes() + seen_.memory();
+                    if (held > cap_)
+                        throw Error(ErrorCode::Runtime, "recursive query exceeded the statement memory limit");
+                }
+                return true;
+            }
+
+        private:
+            SubqueryPlan& sub_;
+            RowStore& target_;
+            FlatKeySet& seen_;
+            std::string& key_;
+            std::size_t w_;
+            std::uint64_t cap_;
+        };
+        {
+            FifoPush seedPush(s, frontier, seen, key, w, memCap);
+            runSelect(*s.select, c, seedPush);
+        }
+        bool done = false;
+        while (!frontier.empty() && !done) {
+            nextFrontier.reset(w);
+            FifoPush recPush(s, nextFrontier, seen, key, w, memCap);
+            for (std::size_t r = 0; r < frontier.size(); ++r) {
+                if (c.session && c.session->interrupt && c.session->interrupt->load(std::memory_order_relaxed))
+                    interrupted();
+                const Value* cur = frontier.row(r);
+                if (offset > 0) {
+                    --offset;
+                } else {
+                    s.rows.appendRow(cur);
+                    if (limit > 0 && std::int64_t(s.rows.size()) >= limit) {
+                        done = true;
+                        break;
+                    }
+                }
+                s.current = cur;
+                runSelect(*s.recursive, c, recPush);
+                s.current = nullptr;
+            }
+            frontier.swap(nextFrontier);
+        }
+        s.current = nullptr;
+        return;
+    }
+
+    // Ordered queue (recursive CTE with ORDER BY): rows live in a flat RowStore pool,
+    // ordered by row index in a multiset.
+    RowStore pool;
+    pool.reset(w);
+    auto cmp = [&](std::uint32_t ai, std::uint32_t bi) {
+        const Value* a = pool.row(ai);
+        const Value* b = pool.row(bi);
         for (std::size_t i = 0; i < s.queueOrder.size(); ++i) {
             const int r = compareValues(a[s.queueOrder[i]], b[s.queueOrder[i]]);
             if (r != 0)
@@ -2235,50 +2541,54 @@ void runRecursive(SubqueryPlan& s, Ctx& c)
         }
         return false;
     };
-    std::multiset<std::vector<Value>, decltype(cmp)> ordered(cmp);
-    const bool useOrdered = !s.queueOrder.empty();
-    class Push final : public RowSink
+    std::multiset<std::uint32_t, decltype(cmp)> ordered(cmp);
+    class OrderedPush final : public RowSink
     {
     public:
-        std::function<void(const Value*)> fn;
+        OrderedPush(SubqueryPlan& sub, RowStore& p, decltype(ordered)& ord, FlatKeySet& seenSet, std::string& k,
+                    std::size_t width, std::uint64_t cap)
+            : sub_(sub), pool_(p), ordered_(ord), seen_(seenSet), key_(k), w_(width), cap_(cap)
+        {}
         bool row(Ctx&, const Value* v, std::size_t) override
         {
-            fn(v);
+            if (!sub_.recursiveUnionAll) {
+                key_.clear();
+                appendRowKey(key_, v, w_, nullptr);
+                if (!seen_.insert(key_))
+                    return true;
+            }
+            const std::uint32_t idx = std::uint32_t(pool_.size());
+            pool_.appendRow(v, false);
+            ordered_.insert(idx);
+            if (cap_ != 0) {
+                const std::uint64_t held =
+                    sub_.rows.capacityBytes() + sub_.rows.payloadBytes() +
+                    pool_.capacityBytes() + pool_.payloadBytes() + seen_.memory();
+                if (held > cap_)
+                    throw Error(ErrorCode::Runtime, "recursive query exceeded the statement memory limit");
+            }
             return true;
         }
-    } push;
-    push.fn = [&](const Value* v) {
-        if (!s.recursiveUnionAll) {
-            key.clear();
-            appendRowKey(key, v, w, nullptr);
-            if (!seen.insert(key).second)
-                return;
-        }
-        std::vector<Value> row(v, v + w);
-        if (useOrdered)
-            ordered.insert(std::move(row));
-        else
-            fifo.push_back(std::move(row));
-        // A recursion with no end must end in an error, not in the kernel's out-of-memory killer.
-        if (c.session && c.session->conn) {
-            const std::uint64_t cap = c.session->conn->statementMemory.load(std::memory_order_relaxed);
-            const std::uint64_t held = std::uint64_t(fifo.size() + ordered.size() + s.rows.size()) * w * sizeof(Value);
-            if (cap != 0 && held > cap)
-                throw Error(ErrorCode::Runtime, "recursive query exceeded the statement memory limit");
-        }
-    };
+
+    private:
+        SubqueryPlan& sub_;
+        RowStore& pool_;
+        decltype(ordered)& ordered_;
+        FlatKeySet& seen_;
+        std::string& key_;
+        std::size_t w_;
+        std::uint64_t cap_;
+    } push(s, pool, ordered, seen, key, w, memCap);
     runSelect(*s.select, c, push);
-    std::vector<Value> current;
-    while (useOrdered ? !ordered.empty() : !fifo.empty()) {
+    std::vector<Value> current(w);
+    while (!ordered.empty()) {
         if (c.session && c.session->interrupt && c.session->interrupt->load(std::memory_order_relaxed))
             interrupted();
-        if (useOrdered) {
-            current = *ordered.begin();
-            ordered.erase(ordered.begin());
-        } else {
-            current = std::move(fifo.front());
-            fifo.pop_front();
-        }
+        const std::uint32_t idx = *ordered.begin();
+        ordered.erase(ordered.begin());
+        const Value* row = pool.row(idx);
+        for (std::size_t i = 0; i < w; ++i)
+            current[i] = row[i];
         if (offset > 0) {
             --offset;
         } else {

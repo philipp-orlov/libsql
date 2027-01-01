@@ -115,6 +115,8 @@ struct Returning
     std::vector<Expr*> exprs;
     std::vector<ExprPtr> owned;
     std::vector<std::string> names;
+    std::shared_ptr<const ColumnNames> sharedNames;
+    std::vector<Value> rowScratch;
     std::vector<SourceNode> sources;
 };
 
@@ -165,11 +167,22 @@ void emitReturning(Returning& r, Ctx& c, ResultBuilder* out)
 {
     if (r.exprs.empty() || !out)
         return;
-    std::vector<Value> row;
-    row.reserve(r.exprs.size());
-    for (Expr* e : r.exprs)
-        row.push_back(eval(*e, c));
-    out->row(std::move(row));
+    r.rowScratch.resize(r.exprs.size());
+    for (std::size_t i = 0; i < r.exprs.size(); ++i)
+        r.rowScratch[i] = eval(*r.exprs[i], c);
+    out->take(r.rowScratch.data(), r.rowScratch.size());
+}
+
+void beginReturning(Returning& r, ResultBuilder* out)
+{
+    if (!out || r.names.empty())
+        return;
+    if (!r.sharedNames) {
+        auto n = std::make_shared<ColumnNames>();
+        n->names = r.names;
+        r.sharedNames = std::move(n);
+    }
+    out->columns(r.sharedNames);
 }
 
 void checkImmediateFks(Ctx& c)
@@ -256,12 +269,19 @@ struct InsertPlan final : ExecPlan
         c.session->immediateFkViolations = 0;
         if (!singleSafeRow(c))
             c.session->ensureAtomic();
-        if (out && !returning.names.empty())
-            out->columns(returning.names);
+        beginReturning(returning, out);
         if (defaultValues) {
             insertOne(c, nullptr, 0, out, changes);
         } else if (source) {
-            runSubquery(*source, c);
+            const bool savedBorrow = c.borrow;
+            c.borrow = true;
+            try {
+                runSubquery(*source, c);
+            } catch (...) {
+                c.borrow = savedBorrow;
+                throw;
+            }
+            c.borrow = savedBorrow;
             RowStore& rows = source->rows;
             // Rows were materialized first: a SELECT reading the target sees
             // none of this statement's inserts.
@@ -303,6 +323,16 @@ struct InsertPlan final : ExecPlan
         }
         checkImmediateFks(c);
         return changes;
+    }
+
+    void releaseScratch(std::size_t retain) override
+    {
+        if (source) {
+            source->rows.releaseAboveBytes(retain);
+            source->keys.releaseAbove(retain);
+        }
+        if (scratchRow.capacity() * sizeof(Value) > retain)
+            std::vector<Value>().swap(scratchRow);
     }
 };
 
@@ -584,29 +614,49 @@ struct UpdatePlan final : ExecPlan
     {
         std::int64_t changes = 0;
         c.session->immediateFkViolations = 0;
-        if (out && !returning.names.empty())
-            out->columns(returning.names);
-        runSubquery(*scan.sub, c);
+        beginReturning(returning, out);
+        {
+            const bool savedBorrow = c.borrow;
+            c.borrow = true;
+            try {
+                runSubquery(*scan.sub, c);
+            } catch (...) {
+                c.borrow = savedBorrow;
+                throw;
+            }
+            c.borrow = savedBorrow;
+        }
         // The matched rows are complete before anything is written. The
         // buffer is this plan's own: nothing the writes run can refill it.
         const RowStore& rows = scan.sub->rows;
-        if (from || !safeSingleWrite(*tp, mode, rows.size(), c))
+        const bool needAtomic = from || !safeSingleWrite(*tp, mode, rows.size(), c);
+        if (needAtomic)
             c.session->ensureAtomic();
+        bool hasReplaceIndex = false;
+        for (const IndexWriter& iw : tp->indexes) {
+            if (iw.index->unique && iw.index->onConflict == Conflict::Replace) {
+                hasReplaceIndex = true;
+                break;
+            }
+        }
+        const bool needReload = from || !tp->triggers.empty() || mode == Conflict::Replace ||
+                                tp->table->pkConflict == Conflict::Replace || hasReplaceIndex ||
+                                tp->fkWork(c.session->conn->foreignKeys);
         const Table& t = *tp->table;
         const std::size_t w = t.width();
         done.clear();
         for (std::size_t r = 0; r < rows.size(); ++r) {
             const Value* v = rows.row(r);
             for (std::size_t i = 0; i < w; ++i) {
-                c.slots[tp->oldBase + i] = v[i];
-                c.slots[tp->newBase + i] = v[i];
+                c.slots[tp->oldBase + i].borrow(v[i]);
+                c.slots[tp->newBase + i].borrow(v[i]);
             }
             if (!view) {
                 writer->storageKey(*tp, c, tp->oldBase, key);
                 if (from && !done.insert(key).second)
                     continue;  // UPDATE FROM: each row at most once
-                // A trigger or an earlier row may have changed this one.
-                if (r > 0 || from) {
+                // A trigger, FK cascade, REPLACE, or FROM join may have changed this row.
+                if (needReload && (r > 0 || from)) {
                     if (!writer->loadStored(*tp, c, key, tp->oldBase))
                         continue;
                     for (std::size_t i = 0; i < w; ++i)
@@ -631,6 +681,15 @@ struct UpdatePlan final : ExecPlan
         }
         checkImmediateFks(c);
         return changes;
+    }
+
+    void releaseScratch(std::size_t retain) override
+    {
+        if (scan.sub) {
+            scan.sub->rows.releaseAboveBytes(retain);
+            scan.sub->keys.releaseAbove(retain);
+        }
+        done.clear();
     }
 };
 
@@ -764,9 +823,18 @@ struct DeletePlan final : ExecPlan
     {
         std::int64_t changes = 0;
         c.session->immediateFkViolations = 0;
-        if (out && !returning.names.empty())
-            out->columns(returning.names);
-        runSubquery(*scan.sub, c);
+        beginReturning(returning, out);
+        {
+            const bool savedBorrow = c.borrow;
+            c.borrow = true;
+            try {
+                runSubquery(*scan.sub, c);
+            } catch (...) {
+                c.borrow = savedBorrow;
+                throw;
+            }
+            c.borrow = savedBorrow;
+        }
         const RowStore& rows = scan.sub->rows;
         if (!safeSingleWrite(*tp, Conflict::Default, rows.size(), c))
             c.session->ensureAtomic();
@@ -791,6 +859,14 @@ struct DeletePlan final : ExecPlan
         }
         checkImmediateFks(c);
         return changes;
+    }
+
+    void releaseScratch(std::size_t retain) override
+    {
+        if (scan.sub) {
+            scan.sub->rows.releaseAboveBytes(retain);
+            scan.sub->keys.releaseAbove(retain);
+        }
     }
 };
 
@@ -993,7 +1069,11 @@ struct CursorGuard
         for (const std::unique_ptr<SubqueryPlan>& sub : p.subqueries) {
             release(sub->select.get());
             release(sub->recursive.get());
+            sub->rows.releaseAboveBytes(retain);
+            sub->keys.releaseAbove(retain);
         }
+        if (p.exec)
+            p.exec->releaseScratch(retain);
     }
 };
 
@@ -1013,9 +1093,11 @@ void runProgram(Program& p, Session& s, const std::vector<Value>& params, Result
     fctx.nowUsec = INT64_MIN;
     fctx.conn = s.conn;
     if (p.select) {
-        // A row callback may write through this transaction, and a write may
-        // change pages in place.
-        c.borrow = !((out.each || out.consumer) && s.writable);
+        // Keep zero-copy borrowing active across scans/filters. BufsWriter consumes rows
+        // synchronously without user callbacks; Statement::each in a write txn owns only
+        // the surviving projected output cells right before invoking the callback.
+        c.borrow = true;
+        out.ownBeforeEach = out.each && !out.consumer && s.writable;
         FrameGuard guard{p.frame};
         SelectPlan& sp = *p.select;
         if (!sp.sharedNames) {

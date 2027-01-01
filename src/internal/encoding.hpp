@@ -101,6 +101,8 @@ Value decodeKey(std::string_view& in);
 void decodeKeyInto(std::string_view& in, Value& out, bool borrow = false);
 /// Consumes `count` encoded values without materialising them.
 void skipKeys(std::string_view& in, std::size_t count);
+/// Slices off the trailing table storage key from a secondary index entry key.
+std::string_view indexEntryStorageKey(std::string_view entryKey, std::size_t indexParts, const bool* partDesc);
 
 /// The smallest byte string that sorts after every key starting with `prefix`.
 /// Empty when `prefix` is all 0xff, which means "no upper bound".
@@ -111,6 +113,13 @@ void successorInto(std::string& out, std::string_view prefix);
 // ----------------------------------------------------------------- rows ---
 
 std::string encodeRow(const std::vector<Value>& values);
+/// Computes exact encoded byte size of a row record (filling `codes` and `hdrOut`)
+/// so the caller can write directly into a `nosql::WritableSlice`.
+std::size_t encodeRowSize(const Value* values, std::size_t count, const std::uint8_t* asNull,
+                          std::uint64_t* codes, std::size_t& hdrOut) noexcept;
+/// Writes the encoded row record into `dst` (must hold the byte count returned by encodeRowSize).
+char* encodeRowTo(char* dst, const Value* values, std::size_t count,
+                  const std::uint64_t* codes, std::size_t hdr) noexcept;
 /// Appends the encoding of `count` cells to `out`; cells whose `asNull` byte
 /// is nonzero are stored as NULL whatever they hold.
 void encodeRowInto(std::string& out, const Value* values, std::size_t count,
@@ -134,6 +143,8 @@ int storedNumber(std::string_view in, std::size_t i, std::int64_t& n, double& r)
 // ------------------------------------------------------------ primitives --
 
 void putVarint(std::string& out, std::uint64_t v);
+std::size_t varintBytes(std::uint64_t v) noexcept;
+char* putVarintTo(char* p, std::uint64_t v) noexcept;
 std::uint64_t getVarint(std::string_view& in);
 [[noreturn]] void throwMalformed(const char* what);
 

@@ -8,13 +8,17 @@
 #pragma once
 
 #include <cstddef>
+#include <string_view>
 
 namespace sql::internal {
+
+/// strtod in the C locale (skips leading ASCII whitespace, as strtod does).
+double parseDouble(std::string_view text, std::size_t* consumed = nullptr) noexcept;
 
 /// strtod in the C locale.
 double parseDouble(const char* text, char** end) noexcept;
 
-/// The shortest of 15, 16 and 17 significant digits that reads back as `v`,
+/// The shortest decimal spelling that reads back as `v`,
 /// in the C locale ("1.5", never "1,5"). Returns the length written.
 int formatShortest(char* buf, std::size_t size, double v) noexcept;
 

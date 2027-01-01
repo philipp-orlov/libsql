@@ -406,19 +406,24 @@ void tokenizeInto(std::string_view text, std::vector<Token>& out, bool typed)
 
         // X'0011ff' -- a blob literal, checked before the identifier rule.
         if ((c == 'x' || c == 'X') && i + 1 < text.size() && text[i + 1] == '\'') {
+            i += 2;
+            const std::size_t hexStart = i;
+            while (i < text.size() && text[i] != '\'')
+                ++i;
+            if (i >= text.size() || (i - hexStart) % 2 != 0)
+                unrecognized(text, start, i < text.size() ? i + 1 : i);
+            const std::size_t hexLen = i - hexStart;
+            const std::size_t byteLen = hexLen / 2;
             ++i;
-            std::string hex;
-            if (!readQuoted(text, i, '\'', hex) || hex.size() % 2 != 0)
-                unrecognized(text, start, i);
-            Blob bytes(hex.size() / 2);
-            for (std::size_t k = 0; k < bytes.size(); ++k) {
-                const int hi = hexDigit(hex[k * 2]), lo = hexDigit(hex[k * 2 + 1]);
+            std::byte* dst = t.value.resetBlob(byteLen);
+            for (std::size_t k = 0; k < byteLen; ++k) {
+                const int hi = hexDigit(text[hexStart + k * 2]);
+                const int lo = hexDigit(text[hexStart + k * 2 + 1]);
                 if (hi < 0 || lo < 0)
                     unrecognized(text, start, i);
-                bytes[k] = std::byte(hi * 16 + lo);
+                dst[k] = std::byte(hi * 16 + lo);
             }
             t.kind = Tok::BlobLiteral;
-            t.value = Value(std::move(bytes));
         } else if (kMssql && (c == 'N' || c == 'n') && i + 1 < text.size() && text[i + 1] == '\'') {
             // N'text': a Unicode string. Every string is UTF-8 here.
             ++i;
@@ -698,114 +703,198 @@ void tokenizeInto(std::string_view text, std::vector<Token>& out, bool typed)
 
 namespace {
 
-/// PostgreSQL: whether `text` ends inside a dollar-quoted string ($$ ... or $tag$ ...), outside quotes and comments.
-bool inDollarQuote(std::string_view text)
-{
-    const auto tagChar = [](char ch) {
-        return std::isalnum(static_cast<unsigned char>(ch)) || ch == '_' || static_cast<unsigned char>(ch) >= 0x80;
-    };
-    for (std::size_t i = 0; i < text.size();) {
-        const char ch = text[i];
-        if (ch == '\'' || ch == '"') {
-            const std::size_t close = text.find(ch, i + 1);
-            if (close == std::string_view::npos)
-                return false;
-            i = close + 1;
-        } else if (ch == '-' && i + 1 < text.size() && text[i + 1] == '-') {
-            const std::size_t nl = text.find('\n', i);
-            i = nl == std::string_view::npos ? text.size() : nl + 1;
-        } else if (ch == '/' && i + 1 < text.size() && text[i + 1] == '*') {
-            const std::size_t close = text.find("*/", i + 2);
-            i = close == std::string_view::npos ? text.size() : close + 2;
-        } else if (ch == '$' && (i == 0 || !tagChar(text[i - 1]))) {
-            std::size_t j = i + 1;
-            if (j < text.size() && std::isdigit(static_cast<unsigned char>(text[j]))) {
-                i = j;  // $1: a parameter
-                continue;
-            }
-            while (j < text.size() && tagChar(text[j]))
-                ++j;
-            if (j >= text.size() || text[j] != '$') {
-                i = j;
-                continue;
-            }
-            const std::string_view tag = text.substr(i, j + 1 - i);
-            const std::size_t close = text.find(tag, j + 1);
-            if (close == std::string_view::npos)
-                return true;
-            i = close + tag.size();
-        } else {
-            ++i;
-        }
-    }
-    return false;
-}
-
 }  // namespace
 
 bool isCompleteStatement(std::string_view text)
 {
-    if (kPostgresql && inDollarQuote(text))
-        return false;
-    // A token-level version of sqlite3_complete: track whether the last
-    // significant token is a ';' outside a CREATE TRIGGER body.
-    std::vector<Token> toks;
-    try {
-        toks = tokenize(text);
-    } catch (const Error&) {
-        // An unterminated quote is incomplete; anything else is "complete"
-        // in the sense that running it will report the error.
-        for (char q : {'\'', '"', '`'}) {
-            std::size_t n = 0;
-            for (char ch : text)
-                n += ch == q;
-            if (n % 2)
-                return false;
-        }
-        return true;
-    }
-    // State machine over tokens: in a trigger, `;` only completes after END.
+    // Zero-allocation streaming state machine matching sqlite3_complete:
+    // tracks whether the last significant token is ';' outside a CREATE TRIGGER body.
     bool sawSemi = false;
-    int state = 0;  // 0 normal, 1 saw CREATE, 2 saw CREATE [TEMP] TRIGGER, 3 in body
-    for (std::size_t k = 0; k + 1 < toks.size(); ++k) {
-        const Token& t = toks[k];
-        sawSemi = false;
-        if (t.isPunct(";")) {
+    int state = 0;      // 0 normal, 1 saw CREATE, 2 saw CREATE [TEMP] TRIGGER, 3 in body, 4 other DDL/stmt
+    int caseDepth = 0;  // nested CASE ... END inside trigger body
+    bool pendingEnd = false;
+    const auto tagChar = [](char ch) noexcept {
+        return std::isalnum(static_cast<unsigned char>(ch)) || ch == '_' ||
+               static_cast<unsigned char>(ch) >= 0x80;
+    };
+    const auto wordIs = [](std::string_view w, std::string_view kw) noexcept {
+        return w.size() == kw.size() && equalsNoCase(w, kw);
+    };
+    const std::size_t n = text.size();
+    std::size_t i = 0;
+    while (i < n) {
+        const char ch = text[i];
+        if (isSpace(ch)) {
+            ++i;
+            continue;
+        }
+        if (ch == '-' && i + 1 < n && text[i + 1] == '-') {
+            i += 2;
+            while (i < n && text[i] != '\n')
+                ++i;
+            continue;
+        }
+        if (ch == '/' && i + 1 < n && text[i + 1] == '*') {
+            if (kPostgresql) {
+                int depth = 1;
+                i += 2;
+                while (i < n && depth > 0) {
+                    if (text[i] == '/' && i + 1 < n && text[i + 1] == '*') {
+                        ++depth;
+                        i += 2;
+                    } else if (text[i] == '*' && i + 1 < n && text[i + 1] == '/') {
+                        --depth;
+                        i += 2;
+                    } else {
+                        ++i;
+                    }
+                }
+                if (depth > 0)
+                    return true;  // matches previous catch-block behavior for non-quote lexer error
+                continue;
+            }
+            i += 2;
+            while (i + 1 < n && !(text[i] == '*' && text[i + 1] == '/'))
+                ++i;
+            i = i + 1 < n ? i + 2 : n;
+            continue;
+        }
+        if (kDollarQuotes && ch == '$' && i + 1 < n && (text[i + 1] == '$' || isIdentStart(text[i + 1]))) {
+            std::size_t j = i + 1;
+            while (j < n && tagChar(text[j]))
+                ++j;
+            if (j < n && text[j] == '$') {
+                const std::string_view tag = text.substr(i, j + 1 - i);
+                const std::size_t close = text.find(tag, j + 1);
+                if (close == std::string_view::npos)
+                    return false;
+                i = close + tag.size();
+                sawSemi = false;
+                pendingEnd = false;
+                continue;
+            }
+        }
+        if (kDollarQuotes && (ch == 'E' || ch == 'e') && i + 1 < n && text[i + 1] == '\'') {
+            i += 2;
+            bool closed = false;
+            while (i < n) {
+                if (text[i] == '\\') {
+                    if (i + 1 >= n)
+                        return false;
+                    i += 2;
+                    continue;
+                }
+                if (text[i] == '\'') {
+                    if (i + 1 < n && text[i + 1] == '\'') {
+                        i += 2;
+                        continue;
+                    }
+                    ++i;
+                    closed = true;
+                    break;
+                }
+                ++i;
+            }
+            if (!closed)
+                return false;
+            sawSemi = false;
+            pendingEnd = false;
+            continue;
+        }
+        if (ch == '\'' || ch == '"' || (ch == '`' && !kPostgresql)) {
+            const char q = ch;
+            ++i;
+            bool closed = false;
+            while (i < n) {
+                if (text[i] == q) {
+                    if (i + 1 < n && text[i + 1] == q) {
+                        i += 2;
+                        continue;
+                    }
+                    ++i;
+                    closed = true;
+                    break;
+                }
+                ++i;
+            }
+            if (!closed)
+                return false;
+            sawSemi = false;
+            pendingEnd = false;
+            continue;
+        }
+        if (ch == '[' && !kPostgresql) {
+            ++i;
+            while (i < n && text[i] != ']')
+                ++i;
+            if (i >= n)
+                return true;  // unterminated bracket matches previous catch-block behavior
+            ++i;
+            sawSemi = false;
+            pendingEnd = false;
+            continue;
+        }
+        if (ch == ';') {
+            ++i;
             if (state == 3) {
+                if (pendingEnd && caseDepth == 0) {
+                    state = 0;
+                    sawSemi = true;
+                } else {
+                    sawSemi = false;
+                }
+                pendingEnd = false;
                 continue;
             }
             state = 0;
+            caseDepth = 0;
+            pendingEnd = false;
             sawSemi = true;
             continue;
         }
-        switch (state) {
-            case 0:
-                if (t.isKeyword("CREATE"))
-                    state = 1;
-                break;
-            case 1:
-                if (t.isKeyword("TRIGGER"))
-                    state = 2;
-                else if (!(t.isKeyword("TEMP") || t.isKeyword("TEMPORARY")))
-                    state = 4;
-                break;
-            case 2:
-                if (t.isKeyword("BEGIN"))
-                    state = 3;
-                break;
-            case 3:
-                if (t.isKeyword("END") && k + 1 < toks.size() &&
-                    (toks[k + 1].isPunct(";") || toks[k + 1].kind == Tok::End)) {
-                    // END closes the body only when a ';' follows.
-                    if (toks[k + 1].isPunct(";")) {
-                        state = 0;
-                        sawSemi = true;
-                        ++k;
+        if (isIdentStart(ch)) {
+            const std::size_t start = i;
+            ++i;
+            while (i < n && isIdentChar(text[i]))
+                ++i;
+            const std::string_view w = text.substr(start, i - start);
+            sawSemi = false;
+            pendingEnd = false;
+            switch (state) {
+                case 0:
+                    if (wordIs(w, "CREATE"))
+                        state = 1;
+                    break;
+                case 1:
+                    if (wordIs(w, "TRIGGER"))
+                        state = 2;
+                    else if (!(wordIs(w, "TEMP") || wordIs(w, "TEMPORARY")))
+                        state = 4;
+                    break;
+                case 2:
+                    if (wordIs(w, "BEGIN")) {
+                        state = 3;
+                        caseDepth = 0;
                     }
-                }
-                break;
-            default: break;
+                    break;
+                case 3:
+                    if (wordIs(w, "CASE"))
+                        ++caseDepth;
+                    else if (wordIs(w, "END")) {
+                        if (caseDepth > 0)
+                            --caseDepth;
+                        else
+                            pendingEnd = true;
+                    }
+                    break;
+                default:
+                    break;
+            }
+            continue;
         }
+        ++i;
+        sawSemi = false;
+        pendingEnd = false;
     }
     return sawSemi;
 }

@@ -661,7 +661,7 @@
             acceptKeyword("COLUMN");
             s.action = AlterTableStmt::Action::AddColumn;
             s.defBegin = cur().offset;
-            s.def = columnDef();
+            s.def = std::make_unique<ColumnDef>(columnDef());
             s.defEnd = prevEnd();
             return s;
         }

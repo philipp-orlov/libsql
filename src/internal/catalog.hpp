@@ -18,6 +18,7 @@
 // "i#<id>"; the names carry no object name, so renaming is a catalog edit.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -36,7 +37,7 @@ struct SchemaCache
 {
     std::mutex mtx;
     std::shared_ptr<const Schema> schema;
-    std::uint64_t validAtTxn = 0;
+    std::atomic<std::uint64_t> validAtTxn{0};
     bool catalogSeen = false;
 };
 

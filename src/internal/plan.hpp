@@ -28,6 +28,8 @@ struct ExecPlan
     /// The names of the rows a RETURNING clause gives, for Statement::columnNames before the first run; null for a
     /// statement with none.
     virtual const std::vector<std::string>* returningNames() const { return nullptr; }
+    /// Trims retained scratch buffers above `retainBytes` after a run finishes.
+    virtual void releaseScratch(std::size_t) {}
 };
 
 struct Program
@@ -60,6 +62,7 @@ struct CteDef
     SubqueryPlan* plan = nullptr;  ///< materialized rows, once planned
     bool recursive = false;
     bool planning = false;    ///< inside its own definition
+    std::size_t refs = 0;     ///< references in the enclosing SELECT / sibling CTEs
     std::vector<std::string> names;  ///< known once the initial part is planned
     struct Scope* home = nullptr;
 };

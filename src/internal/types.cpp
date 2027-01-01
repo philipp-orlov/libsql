@@ -3,6 +3,7 @@
 
 #include "internal/types.hpp"
 
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -177,19 +178,7 @@ NumKind parseNumber(std::string_view s, std::int64_t& iout, double& dout, bool w
             }
         }
     }
-    char buf[400];
-    std::string heap;
-    const std::size_t len = end - start;
-    const char* text;
-    if (len < sizeof buf) {
-        std::memcpy(buf, s.data() + start, len);
-        buf[len] = '\0';
-        text = buf;
-    } else {
-        heap.assign(s.data() + start, len);
-        text = heap.c_str();
-    }
-    dout = parseDouble(text, nullptr);
+    dout = parseDouble(s.substr(start, end - start), nullptr);
     return NumKind::Real;
 }
 
@@ -378,8 +367,8 @@ void appendText(const Value& v, std::string& out)
         case Type::Null: return;
         case Type::Integer: {
             char buf[24];
-            const int n = std::snprintf(buf, sizeof buf, "%lld", static_cast<long long>(v.integer()));
-            out.append(buf, std::size_t(n));
+            const auto r = std::to_chars(buf, buf + sizeof buf, v.integer());
+            out.append(buf, std::size_t(r.ptr - buf));
             return;
         }
         case Type::Real: realToText(v.real(), out); return;
@@ -424,6 +413,42 @@ void numericFromText(Value& v, bool preferInt)
 
 void toTextInPlace(Value& v)
 {
+    if (v.type() == Type::Integer) {
+        char buf[24];
+        const auto r = std::to_chars(buf, buf + sizeof buf, v.integer());
+        v.setText(std::string_view(buf, std::size_t(r.ptr - buf)));
+        return;
+    }
+    if (v.type() == Type::Real) {
+        const double d = v.real();
+        if (std::isfinite(d) && d != 0.0) {
+            char buf[64];
+            const int n = formatPrecision(buf, sizeof buf, d, 15);
+            if (n > 0 && std::size_t(n) < sizeof buf) {
+                std::string_view s(buf, std::size_t(n));
+                const std::size_t e = s.find_first_of("eE");
+                const std::string_view mantissa = s.substr(0, e);
+                if (mantissa.find('.') != std::string_view::npos) {
+                    v.setText(s);
+                    return;
+                }
+                if (std::size_t(n) + 2 < sizeof buf) {
+                    char out[66];
+                    std::size_t at = mantissa.size();
+                    std::memcpy(out, mantissa.data(), at);
+                    out[at++] = '.';
+                    out[at++] = '0';
+                    if (e != std::string_view::npos) {
+                        const std::string_view exp = s.substr(e);
+                        std::memcpy(out + at, exp.data(), exp.size());
+                        at += exp.size();
+                    }
+                    v.setText(std::string_view(out, at));
+                    return;
+                }
+            }
+        }
+    }
     std::string s;
     appendText(v, s);
     v.setText(s);

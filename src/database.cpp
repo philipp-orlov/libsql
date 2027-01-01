@@ -18,10 +18,13 @@
 #include "internal/lexer.hpp"
 #include "internal/params.hpp"
 #include "internal/parser.hpp"
+#include "mem/arena.hpp"
+#include "mem/size_class_pool.hpp"
 #include "remote/client.hpp"
 #include "internal/raise.hpp"
 #include "internal/stmt.hpp"
 #include "internal/util.hpp"
+#include "sys/proc.hpp"
 
 #ifdef _WIN32
 #include <process.h>
@@ -43,7 +46,7 @@ struct StoreHandle
     std::filesystem::path path;
     std::string displayPath;  ///< what PRAGMA database_list shows
     nosql::Env env;
-    SchemaCache schema;
+    std::shared_ptr<SchemaCache> schema = std::make_shared<SchemaCache>();
     bool readOnly = false;
     bool scratch = false;  ///< temp/:memory: store: deleted on close
 
@@ -220,14 +223,17 @@ struct Batch
             anyControl = anyControl || m.control;
             anyConnection = anyConnection || m.connection;
             needsWrite = needsWrite || m.mutating || m.writesPragma;
+            if (m.control) {
+                if (controls.size() <= meta.size())
+                    controls.resize(meta.size() + 1);
+                controls[meta.size()] = std::make_unique<TransactionStmt>(std::get<TransactionStmt>(node.body));
+            }
             if (kScripts) {
                 script = script || node.step || m.control;
                 mayWrite = mayWrite || m.mutating || m.writesPragma ||
                            (node.step && node.step->kind == ScriptStep::Kind::ExecSql);
                 calls = calls || (node.step && node.step->kind == ScriptStep::Kind::Exec);
                 steps.push_back(std::move(node.step));
-                controls.push_back(m.control ? std::make_unique<TransactionStmt>(std::get<TransactionStmt>(node.body))
-                                             : nullptr);
             }
             meta.push_back(m);
             fresh.push_back(std::make_unique<StatementNode>(std::move(node)));
@@ -235,12 +241,18 @@ struct Batch
         programs.resize(meta.size());
     }
 
+    bool running = false;  ///< re-entrancy guard when TxnImpl shares DatabaseImpl::cache
+
     std::unique_ptr<StatementNode> freshNode(std::size_t k)
     {
         if (fresh[k])
             return std::move(fresh[k]);
         ParsedBatch again = parsing([&] { return parse(text, &bodyKind); });
-        return std::make_unique<StatementNode>(std::move(again.statements[k]));
+        for (std::size_t i = 0; i < again.statements.size() && i < fresh.size(); ++i) {
+            if (!fresh[i])
+                fresh[i] = std::make_unique<StatementNode>(std::move(again.statements[i]));
+        }
+        return std::move(fresh[k]);
     }
 };
 
@@ -262,6 +274,8 @@ struct BatchCache
     Entry get(std::string_view text)
     {
         if (const auto it = index.find(text); it != index.end()) {
+            if (it->second->get()->running)
+                return std::make_shared<Batch>(text, arenaBlock);
             if (it->second != entries.begin())
                 entries.splice(entries.begin(), entries, it->second);
             return entries.front();
@@ -427,7 +441,6 @@ struct TxnImpl
     std::vector<std::unique_ptr<Level>> levelPool;  ///< ended levels, for reuse
     Session session;
     FuncContext fctx;
-    BatchCache cache;
 
     /// Ends whatever is open, children first: a parent cannot end while a
     /// child is open.
@@ -564,7 +577,7 @@ void openStore(TxnImpl& t, std::size_t i)
     t.roots[i] = write ? writerOf(db, h) : h.env.readTxn();
     if (!t.catalogPool[i])
         t.catalogPool[i] = std::make_unique<Catalog>();
-    t.catalogPool[i]->open(t.roots[i], h.schema);
+    t.catalogPool[i]->open(t.roots[i], *h.schema);
     t.catalogs[i] = t.catalogPool[i].get();
 }
 
@@ -582,12 +595,14 @@ void start(TxnImpl& t, bool write)
     db.liveTxns.fetch_add(1);
     refreshSession(t);
     TxnImpl* self = &t;
-    t.session.openTemp = [self](Session&) {
-        DatabaseImpl& d = *self->db;
+    t.session.openTempArg = self;
+    t.session.openTemp = [](void* arg) {
+        auto* s = static_cast<TxnImpl*>(arg);
+        DatabaseImpl& d = *s->db;
         if (!d.stores[1])
             d.stores[1] = openScratch("temp", d.options);
-        openStore(*self, 1);
-        refreshSession(*self);
+        openStore(*s, 1);
+        refreshSession(*s);
     };
 }
 
@@ -666,7 +681,7 @@ void upgrade(TxnImpl& t)
         t.catalogs[0]->close();
         t.roots[0].abort();
         t.roots[0] = std::move(w);
-        t.catalogs[0]->open(t.roots[0], db.stores[0]->schema);
+        t.catalogs[0]->open(t.roots[0], *db.stores[0]->schema);
         t.writer = true;
         for (std::size_t i = 2; i < db.stores.size(); ++i) {
             if (!db.stores[i] || db.stores[i]->readOnly || !t.catalogs[i])
@@ -914,7 +929,6 @@ std::shared_ptr<TxnImpl> newTxn(const std::shared_ptr<DatabaseImpl>& db, bool re
     }
     if (!t) {
         t = std::make_shared<TxnImpl>();
-        t->cache.configure(db->options);
     }
     t->db = db;
     t->readOnly = readOnly;
@@ -1026,20 +1040,65 @@ void copyStore(nosql::Env& from, const std::filesystem::path& to)
 {
     if (std::filesystem::exists(to))
         throw Error(ErrorCode::Runtime, "output file already exists");
-    nosql::Env out = nosql::Env::configure().maxDbs(512).createIfMissing(true).open(to);
+    static std::atomic<std::uint64_t> tmpSeq{0};
+    const std::filesystem::path tmpPath(
+        to.string() + ".tmp-" + std::to_string(LIBSQL_GETPID()) + "-" +
+        std::to_string(tmpSeq.fetch_add(1, std::memory_order_relaxed)));
+    struct TmpGuard
+    {
+        std::filesystem::path path;
+        bool active = true;
+        ~TmpGuard()
+        {
+            if (active) {
+                std::error_code ec;
+                std::filesystem::remove(path, ec);
+            }
+        }
+    } guard{tmpPath};
+    nosql::Env out = nosql::Env::configure()
+                         .maxDbs(512)
+                         .pageSize(from.pageSize())
+                         .bufferCache(4u << 20)
+                         .dirtyLimit(32ull << 20)
+                         .spillDirtyPages(true)
+                         .preallocate(false)
+                         .createIfMissing(true)
+                         .errorIfExists(true)
+                         .sync(nosql::Durability::None)
+                         .open(tmpPath);
     nosql::Txn src = from.readTxn();
     nosql::Txn dst = out.writeTxn();
-    auto copy = [](const nosql::Db& a, const nosql::Db& b) {
+    constexpr std::uint64_t kBatchBytes = 4u << 20;
+    std::uint64_t batchBytes = 0;
+    auto copyDb = [&](const nosql::Db& a, bool isMain, const std::string& name) {
+        const nosql::DbFlags flags = a.flags() | nosql::DbFlags::Create;
+        nosql::Db b = isMain ? dst.mainDb() : dst.db(nosql::Slice(name), flags);
         nosql::Cursor cur = a.cursor();
-        for (bool ok = cur.first(); ok; ok = cur.next())
-            b.put(cur.key(), cur.value(), nosql::PutMode::Append);
+        nosql::Slice k, v;
+        for (bool ok = cur.first(k, v); ok; ok = cur.next(k, v)) {
+            b.put(k, v, nosql::PutMode::Append);
+            batchBytes += k.size() + v.size() + 32;
+            if (batchBytes >= kBatchBytes) {
+                dst.commit();
+                dst = out.writeTxn();
+                b = isMain ? dst.mainDb() : dst.db(nosql::Slice(name), flags);
+                batchBytes = 0;
+            }
+        }
     };
-    copy(src.mainDb(), dst.mainDb());
+    copyDb(src.mainDb(), true, {});
     for (const std::string& name : src.listDbs())
-        copy(src.db(nosql::Slice(name)), dst.db(nosql::Slice(name), nosql::DbFlags::Create));
+        copyDb(src.db(nosql::Slice(name)), false, name);
     dst.commit();
     src.abort();
+    out.shrink();
     out.sync(true);
+    out.close();
+    if (std::filesystem::exists(to))
+        throw Error(ErrorCode::Runtime, "output file already exists");
+    std::filesystem::rename(tmpPath, to);
+    guard.active = false;
 }
 
 /// ATTACH, DETACH, VACUUM: only outside a transaction.
@@ -1143,13 +1202,25 @@ void finish(ResultConsumer* consumer, const Result& last)
 /// the batch is done; `each` is for every statement.
 Result execBatch(const std::shared_ptr<DatabaseImpl>& dbp, Batch& b,
                  const std::vector<Value>& params, const RowVisitor* each = nullptr,
-                 ResultConsumer* consumer = nullptr)
+                 ResultConsumer* consumer = nullptr, Result* into = nullptr)
 {
     DatabaseImpl& db = *dbp;
-    if (b.script)
-        return execScript(dbp, nullptr, b, params, each, consumer);
+    struct RunningGuard
+    {
+        bool& flag;
+        explicit RunningGuard(bool& f) : flag(f) { flag = true; }
+        ~RunningGuard() { flag = false; }
+    } runningGuard{b.running};
+    if (b.script) {
+        Result r = execScript(dbp, nullptr, b, params, each, consumer);
+        if (into)
+            *into = std::move(r);
+        return r;
+    }
     Result last;
     const std::size_t n = b.meta.size();
+    if (n == 0 && into)
+        ResultBuilder reset(*into);
     if (!db.sqlTxn && !b.anyControl && !b.anyConnection) {
         // One transaction for the whole batch (libsql's contract, V4).
         for (std::size_t k = 0; k < n; ++k)
@@ -1160,7 +1231,7 @@ Result execBatch(const std::shared_ptr<DatabaseImpl>& dbp, Batch& b,
         // The results before the last are dropped where they are made; the last is returned with no move.
         for (std::size_t k = 0; k + 1 < n; ++k)
             (void)runOne(b, k, *t, params, false, each, nullptr, nullptr);
-        Result one = n ? runOne(b, n - 1, *t, params, false, each, nullptr, consumer) : Result();
+        Result one = n ? runOne(b, n - 1, *t, params, false, each, into, consumer) : Result();
         commit(*t);
         finish(consumer, one);
         return one;
@@ -1168,8 +1239,7 @@ Result execBatch(const std::shared_ptr<DatabaseImpl>& dbp, Batch& b,
     for (std::size_t k = 0; k < n; ++k) {
         const StatementMeta& m = b.meta[k];
         if (m.control) {
-            const std::unique_ptr<StatementNode> node = b.freshNode(k);
-            const auto& st = std::get<TransactionStmt>(node->body);
+            const TransactionStmt& st = *b.controls[k];
             switch (st.kind) {
                 case TransactionStmt::Kind::Begin: {
                     if (db.sqlTxn)
@@ -1243,11 +1313,12 @@ Result execBatch(const std::shared_ptr<DatabaseImpl>& dbp, Batch& b,
             try {
                 if (n == 1) {
                     // No Result moved into `last` and dropped.
-                    Result one = runOne(b, k, t, params, true, each, nullptr, consumer);
+                    Result one = runOne(b, k, t, params, true, each, into, consumer);
                     finish(consumer, one);
                     return one;
                 }
-                last = runOne(b, k, t, params, true, each, nullptr, k + 1 == n ? consumer : nullptr);
+                last = runOne(b, k, t, params, true, each, k + 1 == n ? into : nullptr,
+                              k + 1 == n ? consumer : nullptr);
             } catch (...) {
                 if (t.doomed)
                     park(std::move(db.sqlTxn));
@@ -1257,7 +1328,8 @@ Result execBatch(const std::shared_ptr<DatabaseImpl>& dbp, Batch& b,
         }
         Parked held{newTxn(dbp, db.readOnly)};
         start(*held.t, m.mutating || m.writesPragma);
-        last = runOne(b, k, *held.t, params, false, each, nullptr, k + 1 == n ? consumer : nullptr);
+        last = runOne(b, k, *held.t, params, false, each, k + 1 == n ? into : nullptr,
+                      k + 1 == n ? consumer : nullptr);
         commit(*held.t);
     }
     finish(consumer, last);
@@ -1333,16 +1405,95 @@ int columnIndex(const ColumnNames* names, std::size_t size, std::string_view col
 
 }  // namespace
 
-Values::Values(const Value* first, std::size_t count) : size_(count)
+namespace internal {
+
+/// Slab-backed storage owned by a Result: all Value cells live in pool chunks
+/// (64 -> 4096 values) and all non-inline TEXT/BLOB bytes live in a retained
+/// mem::Arena with trailing '\0'. Rewinding on execInto keeps warm chunks in
+/// place for zero-allocation steady-state execution.
+struct ResultStorage
 {
-    data_ = count <= kInline ? reinterpret_cast<Value*>(inline_)
-                             : static_cast<Value*>(::operator new(count * sizeof(Value)));
+    struct CellChunk
+    {
+        mem::SizeClassPool::Block block{};
+        std::size_t capacity = 0;  ///< in Value units
+    };
+
+    mem::Arena bytes{mem::Arena::Options{nullptr, 16u << 10, 8}};
+    std::vector<CellChunk> chunks;
+    std::size_t chunkIdx = 0;
+    std::size_t usedInChunk = 0;
+
+    ~ResultStorage()
+    {
+        mem::SizeClassPool& pool = mem::SizeClassPool::global();
+        for (const CellChunk& c : chunks) {
+            if (c.block.data)
+                pool.release(c.block);
+        }
+    }
+
+    Value* allocateCells(std::size_t count)
+    {
+        if (count == 0)
+            return nullptr;
+        while (chunkIdx < chunks.size() && chunks[chunkIdx].capacity - usedInChunk < count) {
+            ++chunkIdx;
+            usedInChunk = 0;
+        }
+        if (chunkIdx == chunks.size()) {
+            const std::size_t prev = chunks.empty() ? 0 : chunks.back().capacity;
+            const std::size_t target = prev == 0 ? 64 : std::min<std::size_t>(prev * 2, 4096);
+            const std::size_t n = std::max(target, count);
+            const std::size_t reqBytes = n * sizeof(Value);
+            mem::SizeClassPool::Block blk = mem::SizeClassPool::global().acquire(reqBytes);
+            chunks.push_back(CellChunk{blk, blk.capacity / sizeof(Value)});
+            usedInChunk = 0;
+        }
+        Value* at = static_cast<Value*>(chunks[chunkIdx].block.data) + usedInChunk;
+        usedInChunk += count;
+        return at;
+    }
+
+    void copyCellInto(Value& dst, const Value& src)
+    {
+        const Type t = src.type();
+        if (t == Type::Text || t == Type::Blob) {
+            const std::string_view b = src.bytes();
+            if (b.size() > Value::kInlineBytes) {
+                char* mem = static_cast<char*>(bytes.allocate(b.size() + 1, 1));
+                if (!b.empty())
+                    std::memcpy(mem, b.data(), b.size());
+                mem[b.size()] = '\0';
+                new (&dst) Value();
+                dst.setArenaBytes(t, mem, std::uint32_t(b.size()), src.subtype());
+                return;
+            }
+        }
+        new (&dst) Value(src);
+    }
+
+    void rewind() noexcept
+    {
+        bytes.reset();
+        chunkIdx = 0;
+        usedInChunk = 0;
+    }
+};
+
+}  // namespace internal
+
+Values::Values(const Value* first, std::size_t count) : size_(std::uint32_t(count))
+{
+    if (count == 0)
+        return;
+    data_ = static_cast<Value*>(::operator new(count * sizeof(Value)));
     std::size_t built = 0;
     try {
         for (; built < count; ++built)
             new (data_ + built) Value(first[built]);
     } catch (...) {
-        size_ = built;
+        size_ = std::uint32_t(built);
         release();
         throw;
     }
@@ -1351,10 +1502,10 @@ Values::Values(const Value* first, std::size_t count) : size_(count)
 void Values::fill(Value* first, std::size_t count, bool move, Value* cells)
 {
     release();
-    const bool borrow = count > kInline && cells;
-    Value* data = count <= kInline ? reinterpret_cast<Value*>(inline_)
-                  : borrow         ? cells
-                                   : static_cast<Value*>(::operator new(count * sizeof(Value)));
+    if (count == 0)
+        return;
+    const bool borrow = cells != nullptr;
+    Value* data = borrow ? cells : static_cast<Value*>(::operator new(count * sizeof(Value)));
     std::size_t built = 0;
     try {
         for (; built < count; ++built) {
@@ -1368,25 +1519,20 @@ void Values::fill(Value* first, std::size_t count, bool move, Value* cells)
     } catch (...) {
         for (std::size_t i = 0; i < built; ++i)
             data[i].~Value();
-        if (count > kInline && !borrow)
+        if (!borrow)
             ::operator delete(data);
         throw;
     }
     data_ = data;
-    size_ = count;
+    size_ = std::uint32_t(count);
     borrowed_ = borrow;
 }
 
-void Values::refill(const Value* first)
+Values::Values(std::vector<Value>&& values) : size_(std::uint32_t(values.size()))
 {
-    for (std::size_t i = 0; i < size_; ++i)
-        data_[i] = first[i];
-}
-
-Values::Values(std::vector<Value>&& values) : size_(values.size())
-{
-    data_ = size_ <= kInline ? reinterpret_cast<Value*>(inline_)
-                             : static_cast<Value*>(::operator new(size_ * sizeof(Value)));
+    if (size_ == 0)
+        return;
+    data_ = static_cast<Value*>(::operator new(std::size_t(size_) * sizeof(Value)));
     for (std::size_t i = 0; i < size_; ++i)
         new (data_ + i) Value(std::move(values[i]));
 }
@@ -1412,38 +1558,133 @@ Values& Values::operator=(Values&& other) noexcept
 
 void Values::take(Values& other) noexcept
 {
+    data_ = other.data_;
     size_ = other.size_;
     borrowed_ = other.borrowed_;
-    other.borrowed_ = false;
-    if (other.data_ && !other.inlined()) {
-        data_ = other.data_;
-    } else {
-        data_ = reinterpret_cast<Value*>(inline_);
-        for (std::size_t i = 0; i < size_; ++i) {
-            new (data_ + i) Value(std::move(other.data_[i]));
-            other.data_[i].~Value();
-        }
-        if (!other.data_)
-            data_ = nullptr;
-    }
     other.data_ = nullptr;
     other.size_ = 0;
+    other.borrowed_ = false;
 }
 
 void Values::release() noexcept
 {
+    if (!data_)
+        return;
     for (std::size_t i = 0; i < size_; ++i)
         data_[i].~Value();
-    if (data_ && !inlined() && !borrowed_)
+    if (!borrowed_)
         ::operator delete(data_);
     data_ = nullptr;
     size_ = 0;
     borrowed_ = false;
 }
 
-Result::Result(const Result& other)
-    : names_(other.names_), rows_(other.rows_), changes_(other.changes_), lastInsertId_(other.lastInsertId_)
+std::uintptr_t Row::retainNames(const ColumnNames* names)
 {
+    if (!names)
+        return 0;
+    auto* sp = new std::shared_ptr<const ColumnNames>(names->shared_from_this());
+    return reinterpret_cast<std::uintptr_t>(sp) | 1u;
+}
+
+const ColumnNames* Row::namesPtr() const noexcept
+{
+    if (names_ & 1u) {
+        auto* sp = reinterpret_cast<const std::shared_ptr<const ColumnNames>*>(names_ & ~std::uintptr_t(1));
+        return sp ? sp->get() : nullptr;
+    }
+    return reinterpret_cast<const ColumnNames*>(names_);
+}
+
+void Row::releaseNames() noexcept
+{
+    if (names_ & 1u) {
+        auto* sp = reinterpret_cast<std::shared_ptr<const ColumnNames>*>(names_ & ~std::uintptr_t(1));
+        delete sp;
+    }
+    names_ = 0;
+}
+
+Row::Row(const Row& other) : names_(retainNames(other.namesPtr())), values_(other.values_) {}
+
+Row& Row::operator=(const Row& other)
+{
+    if (this != &other) {
+        Row copy(other);
+        *this = std::move(copy);
+    }
+    return *this;
+}
+
+Row& Row::operator=(Row&& other) noexcept
+{
+    if (this != &other) {
+        releaseNames();
+        names_ = other.names_;
+        values_ = std::move(other.values_);
+        other.names_ = 0;
+    }
+    return *this;
+}
+
+internal::ResultStorage& Result::ensureStorage()
+{
+    if (!store_)
+        store_ = std::make_unique<internal::ResultStorage>();
+    return *store_;
+}
+
+void Result::rewindStorage()
+{
+    rows_.clear();
+    if (store_)
+        store_->rewind();
+}
+
+void Result::appendRow(Value* values, std::size_t count, bool)
+{
+    if (count == 0) {
+        rows_.push_back(Row(names_.get(), Values()));
+        return;
+    }
+    internal::ResultStorage& st = ensureStorage();
+    Value* dst = st.allocateCells(count);
+    std::size_t built = 0;
+    try {
+        for (; built < count; ++built)
+            st.copyCellInto(dst[built], values[built]);
+    } catch (...) {
+        for (std::size_t i = 0; i < built; ++i)
+            dst[i].~Value();
+        throw;
+    }
+    Values v;
+    v.attachBorrowed(dst, count);
+    rows_.push_back(Row(names_.get(), std::move(v)));
+}
+
+Result::Result() = default;
+
+Result::Result(const Result& other)
+    : names_(other.names_), changes_(other.changes_), lastInsertId_(other.lastInsertId_)
+{
+    if (other.rows_.empty())
+        return;
+    rows_.reserve(other.rows_.size());
+    internal::ResultStorage& st = ensureStorage();
+    for (const Row& srcRow : other.rows_) {
+        const std::size_t count = srcRow.size();
+        if (count == 0) {
+            rows_.push_back(Row(names_.get(), Values()));
+            continue;
+        }
+        Value* dst = st.allocateCells(count);
+        for (std::size_t i = 0; i < count; ++i)
+            st.copyCellInto(dst[i], srcRow[i]);
+        Values v;
+        v.attachBorrowed(dst, count);
+        rows_.push_back(Row(names_.get(), std::move(v)));
+    }
 }
 
 Result& Result::operator=(const Result& other)
@@ -1457,61 +1698,35 @@ Result& Result::operator=(const Result& other)
 
 Result::Result(Result&& other) noexcept
     : names_(std::move(other.names_)),
-      chunks_(std::move(other.chunks_)),
-      chunkSize_(other.chunkSize_),
-      chunkFree_(other.chunkFree_),
+      store_(std::move(other.store_)),
       rows_(std::move(other.rows_)),
-      spare_(std::move(other.spare_)),
       changes_(other.changes_),
       lastInsertId_(other.lastInsertId_)
 {
-    other.rows_.clear();
-    other.spare_.clear();
-    other.chunks_.clear();
-    other.chunkSize_ = other.chunkFree_ = 0;
+    other.changes_ = 0;
+    other.lastInsertId_ = 0;
 }
 
 Result& Result::operator=(Result&& other) noexcept
 {
     if (this != &other) {
-        // Rows first: they destroy the values that live in our chunks.
+        // Destroy rows before store_ releases the cell chunks.
         rows_.clear();
-        spare_.clear();
+        store_ = std::move(other.store_);
         names_ = std::move(other.names_);
-        chunks_ = std::move(other.chunks_);
-        chunkSize_ = other.chunkSize_;
-        chunkFree_ = other.chunkFree_;
         rows_ = std::move(other.rows_);
-        spare_ = std::move(other.spare_);
         changes_ = other.changes_;
         lastInsertId_ = other.lastInsertId_;
-        other.rows_.clear();
-        other.spare_.clear();
-        other.chunks_.clear();
-        other.chunkSize_ = other.chunkFree_ = 0;
+        other.changes_ = 0;
+        other.lastInsertId_ = 0;
     }
     return *this;
 }
 
 Result::~Result()
 {
-    // The rows destroy the values in the chunks before the chunks go.
+    // Destroy rows before store_ releases the cell chunks.
     rows_.clear();
-}
-
-Value* Result::cells(std::size_t count)
-{
-    if (chunkFree_ < count) {
-        // Chunks double from 64 values up to 4096; a wider row gets its own.
-        const std::size_t next = chunkSize_ == 0 ? 64 : std::min<std::size_t>(chunkSize_ * 2, 4096);
-        const std::size_t n = std::max(next, count);
-        chunks_.emplace_back(new unsigned char[n * sizeof(Value)]);
-        chunkSize_ = n;
-        chunkFree_ = n;
-    }
-    Value* at = reinterpret_cast<Value*>(chunks_.back().get()) + (chunkSize_ - chunkFree_);
-    chunkFree_ -= count;
-    return at;
 }
 
 const Value& RowView::at(std::size_t i) const
@@ -1537,7 +1752,10 @@ const std::vector<std::string>& RowView::columns() const
 
 Row RowView::row() const
 {
-    return Row(*names_, Values(values_, size_));
+    Row r;
+    r.names_ = Row::retainNames(names_->get());
+    r.values_ = Values(values_, size_);
+    return r;
 }
 
 const Value& Row::at(std::size_t i) const
@@ -1549,12 +1767,12 @@ const Value& Row::at(std::size_t i) const
 
 bool Row::has(std::string_view column) const noexcept
 {
-    return columnIndex(names_.get(), values_.size(), column) >= 0;
+    return columnIndex(namesPtr(), values_.size(), column) >= 0;
 }
 
 const Value& Row::at(std::string_view column) const
 {
-    const int i = columnIndex(names_.get(), values_.size(), column);
+    const int i = columnIndex(namesPtr(), values_.size(), column);
     if (i < 0)
         throw Error(ErrorCode::NoSuchColumn, "no such result column: " + std::string(column));
     return values_[std::size_t(i)];
@@ -1600,7 +1818,8 @@ Result Transaction::exec(std::string_view text, const NamedParams& params)
     if (remote_)
         return internal::remoteExec(*remote_->session, text, nullptr, &params, remote_.get(), nullptr, nullptr);
     internal::TxnImpl& t = internal::live(impl_);
-    return exec(text, internal::bindNamed(*t.cache.get(text), params));
+    const std::shared_ptr<internal::Batch> held = t.db->cache.get(text);
+    return exec(text, internal::bindNamed(*held, params));
 }
 
 Result Transaction::exec(std::string_view text, const Params& params)
@@ -1618,7 +1837,8 @@ std::uint64_t Transaction::exec(std::string_view text, const NamedParams& params
     if (remote_)
         return internal::remoteExec(*remote_->session, text, nullptr, &params, remote_.get(), &consumer, nullptr).changes();
     internal::TxnImpl& t = internal::live(impl_);
-    return run(text, internal::bindNamed(*t.cache.get(text), params), &consumer).changes();
+    const std::shared_ptr<internal::Batch> held = t.db->cache.get(text);
+    return run(text, internal::bindNamed(*held, params), &consumer).changes();
 }
 
 Result Transaction::run(std::string_view text, const Params& params, ResultConsumer* consumer)
@@ -1626,8 +1846,14 @@ Result Transaction::run(std::string_view text, const Params& params, ResultConsu
     if (remote_)
         return internal::remoteExec(*remote_->session, text, &params, nullptr, remote_.get(), consumer, nullptr);
     internal::TxnImpl& t = internal::live(impl_);
-    const std::shared_ptr<internal::Batch> held = t.cache.get(text);
+    const std::shared_ptr<internal::Batch> held = t.db->cache.get(text);
     internal::Batch& b = *held;
+    struct RunningGuard
+    {
+        bool& flag;
+        explicit RunningGuard(bool& f) : flag(f) { flag = true; }
+        ~RunningGuard() { flag = false; }
+    } runningGuard{b.running};
     internal::checkCount(b, params);
     if (b.script) {
         try {
@@ -1644,8 +1870,7 @@ Result Transaction::run(std::string_view text, const Params& params, ResultConsu
         if (m.connection)
             throw Error(ErrorCode::Runtime, "cannot ATTACH database within transaction");
         if (m.control) {
-            const std::unique_ptr<internal::StatementNode> node = b.freshNode(k);
-            const auto& st = std::get<internal::TransactionStmt>(node->body);
+            const internal::TransactionStmt& st = *b.controls[k];
             if (st.kind == internal::TransactionStmt::Kind::Begin)
                 throw Error(ErrorCode::Runtime, "cannot start a transaction within a transaction");
             if (st.kind == internal::TransactionStmt::Kind::Commit ||
@@ -1928,7 +2153,8 @@ Statement& Statement::clear()
         return *this;
     }
     internal::StatementImpl& s = live(impl_);
-    s.bound.assign(s.bound.size(), Value());
+    for (Value& v : s.bound)
+        v.clearKeepCapacity();
     return *this;
 }
 
@@ -1965,6 +2191,17 @@ Result Statement::exec(Transaction& txn, std::initializer_list<Value> params)
     }
     bindInPlace(live(impl_), params);
     return exec(txn);
+}
+
+Result& Statement::execInto(Result& out)
+{
+    if (remote_) {
+        internal::remoteExecStatement(*remote_, nullptr, nullptr, &out);
+        return out;
+    }
+    internal::StatementImpl& s = live(impl_);
+    internal::execBatch(s.db, *s.batch, s.bound, nullptr, nullptr, &out);
+    return out;
 }
 
 Result& Statement::execInto(Transaction& txn, Result& out)
@@ -2274,6 +2511,7 @@ Database siblingOf(internal::DatabaseImpl& source, bool readOnly, std::shared_pt
     main->path = source.stores[0]->path;
     main->displayPath = source.stores[0]->displayPath;
     main->env = source.stores[0]->env.share();
+    main->schema = source.stores[0]->schema;
     main->readOnly = readOnly || source.stores[0]->readOnly;
     impl->stores.push_back(std::move(main));
     impl->stores.emplace_back();
@@ -2483,7 +2721,7 @@ auto withSchema(const std::shared_ptr<internal::DatabaseImpl>& impl, Fn&& fn)
 {
     internal::DatabaseImpl& db = internal::open(impl);
     nosql::Txn t = db.stores[0]->env.readTxn();
-    internal::Catalog cat(t, db.stores[0]->schema);
+    internal::Catalog cat(t, *db.stores[0]->schema);
     auto r = fn(cat);
     t.abort();
     return r;
@@ -2604,6 +2842,20 @@ Database Database::connect(std::string_view url, const RemoteOptions& options)
     Database db;
     db.remote_ = internal::remoteConnect(url, options);
     return db;
+}
+
+void Database::releaseMemory()
+{
+    if (!impl_ || remote_)
+        return;
+    impl_->cache.clear();
+    impl_->statements.clear();
+    {
+        std::lock_guard<std::mutex> lk(impl_->poolMutex);
+        impl_->pool.clear();
+    }
+    mem::SizeClassPool::global().trim(true);
+    sys::trimHeap();
 }
 
 void Database::close()

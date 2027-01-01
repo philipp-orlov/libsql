@@ -3,10 +3,13 @@
 
 #include "internal/func.hpp"
 
+#include "base/number.hpp"
+#include "internal/cnumeric.hpp"
 #include "json/escape.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -591,9 +594,10 @@ void appendHeader(std::string& out, std::uint8_t type, std::size_t payload)
     }
 }
 
-void encodeJsonb(const Node& n, std::string& out, std::size_t* offset = nullptr)
+/// Single-buffer backpatching JSONB encoder: avoids O(depth * N) temporary payload strings.
+void encodeJsonb(const Node& n, std::string& out, bool recordIds = false)
 {
-    if (offset != nullptr)
+    if (recordIds)
         const_cast<Node&>(n).id = out.size();
     switch (n.kind) {
         case JKind::Null:
@@ -614,29 +618,53 @@ void encodeJsonb(const Node& n, std::string& out, std::size_t* offset = nullptr)
             break;
         }
         case JKind::Text: {
-            const std::string payload = n.raw.empty() ? n.text : n.raw;
+            const std::string& payload = n.raw.empty() ? n.text : n.raw;
             appendHeader(out, n.jsonbType != 0 ? n.jsonbType : 7, payload.size());
             out += payload;
             break;
         }
-        case JKind::Array: {
-            std::string payload;
-            for (const Node& child : n.array)
-                encodeJsonb(child, payload, offset);
-            appendHeader(out, 11, payload.size());
-            out += payload;
-            break;
-        }
+        case JKind::Array:
         case JKind::Object: {
-            std::string payload;
-            for (const Member& m : n.object) {
-                const std::size_t keyOffset = payload.size();
-                encodeJsonb(m.key, payload, offset);
-                const_cast<Member&>(m).id = keyOffset;
-                encodeJsonb(m.value, payload, offset);
+            const std::uint8_t type = n.kind == JKind::Array ? 11 : 12;
+            const std::size_t hdrAt = out.size();
+            out.append(5, '\0');  // reserve worst-case 5-byte JSONB header
+            const std::size_t bodyAt = out.size();
+            if (n.kind == JKind::Array) {
+                for (const Node& child : n.array)
+                    encodeJsonb(child, out, recordIds);
+            } else {
+                for (const Member& m : n.object) {
+                    const std::size_t keyId = out.size();
+                    encodeJsonb(m.key, out, recordIds);
+                    if (recordIds)
+                        const_cast<Member&>(m).id = keyId;
+                    encodeJsonb(m.value, out, recordIds);
+                }
             }
-            appendHeader(out, 12, payload.size());
-            out += payload;
+            const std::size_t payload = out.size() - bodyAt;
+            std::size_t hdrLen = 1;
+            if (payload <= 11) {
+                out[hdrAt] = char((payload << 4) | type);
+                hdrLen = 1;
+            } else if (payload <= 0xff) {
+                out[hdrAt] = char(0xc0 | type);
+                out[hdrAt + 1] = char(payload);
+                hdrLen = 2;
+            } else if (payload <= 0xffff) {
+                out[hdrAt] = char(0xd0 | type);
+                out[hdrAt + 1] = char((payload >> 8) & 0xff);
+                out[hdrAt + 2] = char(payload & 0xff);
+                hdrLen = 3;
+            } else {
+                out[hdrAt] = char(0xe0 | type);
+                out[hdrAt + 1] = char((payload >> 24) & 0xff);
+                out[hdrAt + 2] = char((payload >> 16) & 0xff);
+                out[hdrAt + 3] = char((payload >> 8) & 0xff);
+                out[hdrAt + 4] = char(payload & 0xff);
+                hdrLen = 5;
+            }
+            if (!recordIds && hdrLen < 5)
+                out.erase(hdrAt + hdrLen, 5 - hdrLen);
             break;
         }
     }
@@ -1064,7 +1092,10 @@ Path parsePath(FuncContext& ctx, std::string_view path)
                 ++pos;
             if (start == pos || pos >= path.size() || path[pos] != ']')
                 ctx.error("bad JSON path: '" + std::string(path) + "'");
-            leg.index = std::strtoll(std::string(path.substr(start, pos - start)).c_str(), nullptr, 10);
+            std::int64_t idx = 0;
+            const std::string_view digits = path.substr(start, pos - start);
+            const auto r = std::from_chars(digits.data(), digits.data() + digits.size(), idx, 10);
+            leg.index = r.ec == std::errc() ? static_cast<long long>(idx) : std::numeric_limits<long long>::max();
             ++pos;
             out.push_back(leg);
         } else {
@@ -1072,6 +1103,253 @@ Path parsePath(FuncContext& ctx, std::string_view path)
         }
     }
     return out;
+}
+
+/// Small thread-local MRU cache for parsed JSON paths to avoid re-parsing the
+/// same path string on every row of a table scan.
+const Path& cachedPath(FuncContext& ctx, std::string_view path)
+{
+    struct Entry
+    {
+        std::string expr;
+        Path parsed;
+        std::uint64_t used = 0;
+    };
+    static constexpr std::size_t kSlots = 4;
+    thread_local Entry cache[kSlots];
+    thread_local std::uint64_t clock = 0;
+    for (Entry& e : cache) {
+        if (!e.expr.empty() && e.expr == path) {
+            e.used = ++clock;
+            return e.parsed;
+        }
+    }
+    Path parsed = parsePath(ctx, path);
+    if (path.size() > 256) {
+        cache[0].expr.assign(path.data(), path.size());
+        cache[0].parsed = std::move(parsed);
+        cache[0].used = ++clock;
+        return cache[0].parsed;
+    }
+    std::size_t victim = 0;
+    for (std::size_t i = 1; i < kSlots; ++i) {
+        if (cache[i].used < cache[victim].used)
+            victim = i;
+    }
+    cache[victim].expr.assign(path.data(), path.size());
+    cache[victim].parsed = std::move(parsed);
+    cache[victim].used = ++clock;
+    return cache[victim].parsed;
+}
+
+/// Zero-allocation structural validator for binary JSONB blobs.
+bool validateJsonbAt(std::string_view bytes, std::size_t& pos, unsigned depth) noexcept
+{
+    if (depth > 1000)
+        return false;
+    std::uint8_t type = 0;
+    std::size_t payload = 0, header = 0;
+    if (!readHeader(bytes, pos, type, payload, header) || type > 12)
+        return false;
+    pos += header;
+    const std::size_t end = pos + payload;
+    if (type == 11) {
+        while (pos < end) {
+            if (!validateJsonbAt(bytes, pos, depth + 1))
+                return false;
+        }
+        return pos == end;
+    }
+    if (type == 12) {
+        while (pos < end) {
+            std::uint8_t kt = 0;
+            std::size_t kp = 0, kh = 0;
+            if (!readHeader(bytes, pos, kt, kp, kh) || kt < 7 || kt > 10)
+                return false;
+            pos += kh + kp;
+            if (pos >= end)
+                return false;
+            if (!validateJsonbAt(bytes, pos, depth + 1))
+                return false;
+        }
+        return pos == end;
+    }
+    pos = end;
+    return true;
+}
+
+bool validateJsonbTree(std::string_view bytes) noexcept
+{
+    std::size_t pos = 0;
+    return validateJsonbAt(bytes, pos, 0) && pos == bytes.size();
+}
+
+const char* jsonbTypeName(std::uint8_t type) noexcept
+{
+    switch (type) {
+        case 0: return "null";
+        case 1: return "true";
+        case 2: return "false";
+        case 3:
+        case 4: return "integer";
+        case 5:
+        case 6: return "real";
+        case 7:
+        case 8:
+        case 9:
+        case 10: return "text";
+        case 11: return "array";
+        case 12: return "object";
+        default: return "null";
+    }
+}
+
+/// Zero-DOM O(depth) JSONB slice lookup. Returns false if caller should fall
+/// back to full DOM parsing (e.g. escaped object key or malformed JSONB).
+/// On true, hitPos == npos means valid JSONB with missing path (SQL NULL).
+bool findJsonbSlice(std::string_view bytes, const Path& path,
+                    std::size_t& hitPos, std::uint8_t& hitType,
+                    std::size_t& hitHeader, std::size_t& hitPayload) noexcept
+{
+    if (!validateJsonbTree(bytes))
+        return false;
+    std::size_t cur = 0;
+    std::uint8_t type = 0;
+    std::size_t payload = 0, header = 0;
+    if (!readHeader(bytes, cur, type, payload, header))
+        return false;
+    for (const PathLeg& leg : path) {
+        if (leg.type == PathLeg::Type::Key) {
+            if (type != 12) {
+                hitPos = std::string_view::npos;
+                return true;
+            }
+            std::size_t child = cur + header;
+            const std::size_t end = child + payload;
+            bool found = false;
+            while (child < end) {
+                std::uint8_t kt = 0, vt = 0;
+                std::size_t kp = 0, kh = 0, vp = 0, vh = 0;
+                if (!readHeader(bytes, child, kt, kp, kh))
+                    return false;
+                const std::string_view keyBody = bytes.substr(child + kh, kp);
+                child += kh + kp;
+                if (!readHeader(bytes, child, vt, vp, vh))
+                    return false;
+                if (kt == 8 || kt == 9)
+                    return false;  // escaped JSONB key: fall back to DOM
+                if (keyBody == leg.key) {
+                    cur = child;
+                    type = vt;
+                    header = vh;
+                    payload = vp;
+                    found = true;
+                    break;
+                }
+                child += vh + vp;
+            }
+            if (!found) {
+                hitPos = std::string_view::npos;
+                return true;
+            }
+        } else {
+            if (type != 11 || leg.type == PathLeg::Type::Append) {
+                hitPos = std::string_view::npos;
+                return true;
+            }
+            long long idx = leg.index;
+            if (leg.type == PathLeg::Type::FromEnd) {
+                long long len = 0;
+                std::size_t child = cur + header;
+                const std::size_t end = child + payload;
+                while (child < end) {
+                    std::uint8_t ct = 0;
+                    std::size_t cp = 0, ch = 0;
+                    if (!readHeader(bytes, child, ct, cp, ch))
+                        return false;
+                    child += ch + cp;
+                    ++len;
+                }
+                idx = len - idx;
+            }
+            if (idx < 0) {
+                hitPos = std::string_view::npos;
+                return true;
+            }
+            std::size_t child = cur + header;
+            const std::size_t end = child + payload;
+            long long i = 0;
+            bool found = false;
+            while (child < end) {
+                std::uint8_t ct = 0;
+                std::size_t cp = 0, ch = 0;
+                if (!readHeader(bytes, child, ct, cp, ch))
+                    return false;
+                if (i == idx) {
+                    cur = child;
+                    type = ct;
+                    header = ch;
+                    payload = cp;
+                    found = true;
+                    break;
+                }
+                child += ch + cp;
+                ++i;
+            }
+            if (!found) {
+                hitPos = std::string_view::npos;
+                return true;
+            }
+        }
+    }
+    hitPos = cur;
+    hitType = type;
+    hitHeader = header;
+    hitPayload = payload;
+    return true;
+}
+
+/// Converts a single validated JSONB element slice into a SQL Value without
+/// parsing the surrounding document.
+bool jsonbSliceToSql(FuncContext& ctx, std::string_view bytes,
+                     std::size_t pos, std::uint8_t type,
+                     std::size_t header, std::size_t payload,
+                     Value& out, bool jsonForContainers)
+{
+    const std::string_view body = bytes.substr(pos + header, payload);
+    switch (type) {
+        case 0: out.setNull(); return true;
+        case 1: out.setInteger(1); return true;
+        case 2: out.setInteger(0); return true;
+        case 3: {
+            std::int64_t value = 0;
+            const auto r = std::from_chars(body.data(), body.data() + body.size(), value, 10);
+            if (r.ec == std::errc() && r.ptr == body.data() + body.size())
+                out.setInteger(value);
+            else
+                out.setReal(parseDouble(body));
+            return true;
+        }
+        case 5:
+        case 6:
+            out.setReal(parseDouble(body));
+            return true;
+        case 7:
+        case 10:
+            out.setText(body);
+            return true;
+        case 11:
+        case 12: {
+            Node sub = JsonbParser(ctx, bytes.substr(pos, header + payload)).parse();
+            if (jsonForContainers)
+                jsonResult(out, toJson(sub));
+            else
+                out.setText(toJson(sub));
+            return true;
+        }
+        default:
+            return false;  // hex int (4) or escaped string (8, 9): use DOM path
+    }
 }
 
 const Node* findPath(const Node& root, const Path& path)
@@ -1147,16 +1425,16 @@ void nodeToSql(const Node& n, Value& out, bool jsonForContainers)
             out.setInteger(0);
             break;
         case JKind::Integer: {
-            char* end = nullptr;
-            const long long value = std::strtoll(n.text.c_str(), &end, 10);
-            if (end != n.text.c_str() && *end == '\0')
+            std::int64_t value = 0;
+            const auto r = std::from_chars(n.text.data(), n.text.data() + n.text.size(), value, 10);
+            if (r.ec == std::errc() && r.ptr == n.text.data() + n.text.size())
                 out.setInteger(value);
             else
-                out.setReal(std::strtod(n.text.c_str(), nullptr));
+                out.setReal(parseDouble(std::string_view(n.text)));
             break;
         }
         case JKind::Real:
-            out.setReal(std::strtod(n.text.c_str(), nullptr));
+            out.setReal(parseDouble(std::string_view(n.text)));
             break;
         case JKind::Text:
             out.setText(n.text);
@@ -1251,14 +1529,28 @@ void fnJsonExtract(FuncContext& ctx, int argc, Args argv, Value& out)
 {
     if (nullDoc(*argv[0], out))
         return;
-    Node root = parseJsonArg(ctx, *argv[0]);
     if (argc == 1) {
         out.setNull();
         return;
     }
+    if (argc == 2 && argv[0]->type() == Type::Blob) {
+        const BlobView blob = argv[0]->blob();
+        const std::string_view bytes(reinterpret_cast<const char*>(blob.data()), blob.size());
+        const Path& path = cachedPath(ctx, textValue(*argv[1], ctx.buf));
+        std::size_t pos = 0, hdr = 0, pay = 0;
+        std::uint8_t type = 0;
+        if (findJsonbSlice(bytes, path, pos, type, hdr, pay)) {
+            if (pos == std::string_view::npos) {
+                out.setNull();
+                return;
+            }
+            if (jsonbSliceToSql(ctx, bytes, pos, type, hdr, pay, out, true))
+                return;
+        }
+    }
+    Node root = parseJsonArg(ctx, *argv[0]);
     if (argc == 2) {
-        std::string scratch;
-        const Node* n = findPath(root, parsePath(ctx, textValue(*argv[1], scratch)));
+        const Node* n = findPath(root, cachedPath(ctx, textValue(*argv[1], ctx.buf)));
         if (n == nullptr) {
             out.setNull();
             return;
@@ -1270,8 +1562,7 @@ void fnJsonExtract(FuncContext& ctx, int argc, Args argv, Value& out)
     array.kind = JKind::Array;
     array.jsonbType = 11;
     for (int i = 1; i < argc; ++i) {
-        std::string scratch;
-        const Node* n = findPath(root, parsePath(ctx, textValue(*argv[i], scratch)));
+        const Node* n = findPath(root, cachedPath(ctx, textValue(*argv[i], ctx.buf)));
         array.array.push_back(n == nullptr ? Node{} : *n);
     }
     jsonResult(out, toJson(array));
@@ -1279,6 +1570,27 @@ void fnJsonExtract(FuncContext& ctx, int argc, Args argv, Value& out)
 
 void fnJsonbExtract(FuncContext& ctx, int argc, Args argv, Value& out)
 {
+    if (nullDoc(*argv[0], out))
+        return;
+    if (argc == 2 && argv[0]->type() == Type::Blob) {
+        const BlobView blob = argv[0]->blob();
+        const std::string_view bytes(reinterpret_cast<const char*>(blob.data()), blob.size());
+        const Path& path = cachedPath(ctx, textValue(*argv[1], ctx.buf));
+        std::size_t pos = 0, hdr = 0, pay = 0;
+        std::uint8_t type = 0;
+        if (findJsonbSlice(bytes, path, pos, type, hdr, pay)) {
+            if (pos == std::string_view::npos) {
+                out.setNull();
+                return;
+            }
+            if (type == 11 || type == 12) {
+                out.setBlob(bytes.data() + pos, hdr + pay);
+                return;
+            }
+            if (jsonbSliceToSql(ctx, bytes, pos, type, hdr, pay, out, true))
+                return;
+        }
+    }
     fnJsonExtract(ctx, argc, argv, out);
     if (out.type() == Type::Text && out.subtype() == kJsonSubtype)
         setBlobResult(out, toJsonb(parseJsonArg(ctx, out)));
@@ -1288,11 +1600,39 @@ void fnJsonArrayLength(FuncContext& ctx, int argc, Args argv, Value& out)
 {
     if (nullDoc(*argv[0], out))
         return;
+    if (argv[0]->type() == Type::Blob) {
+        const BlobView blob = argv[0]->blob();
+        const std::string_view bytes(reinterpret_cast<const char*>(blob.data()), blob.size());
+        static const Path kEmpty;
+        const Path& path = argc == 2 ? cachedPath(ctx, textValue(*argv[1], ctx.buf)) : kEmpty;
+        std::size_t pos = 0, hdr = 0, pay = 0;
+        std::uint8_t type = 0;
+        if (findJsonbSlice(bytes, path, pos, type, hdr, pay)) {
+            if (pos == std::string_view::npos) {
+                out.setNull();
+            } else if (type == 11) {
+                std::int64_t len = 0;
+                std::size_t child = pos + hdr;
+                const std::size_t end = child + pay;
+                while (child < end) {
+                    std::uint8_t ct = 0;
+                    std::size_t cp = 0, ch = 0;
+                    if (!readHeader(bytes, child, ct, cp, ch))
+                        break;
+                    child += ch + cp;
+                    ++len;
+                }
+                out.setInteger(len);
+            } else {
+                out.setInteger(0);
+            }
+            return;
+        }
+    }
     Node root = parseJsonArg(ctx, *argv[0]);
     const Node* n = &root;
     if (argc == 2) {
-        std::string scratch;
-        n = findPath(root, parsePath(ctx, textValue(*argv[1], scratch)));
+        n = findPath(root, cachedPath(ctx, textValue(*argv[1], ctx.buf)));
     }
     if (n == nullptr) {
         out.setNull();
@@ -1307,11 +1647,25 @@ void fnJsonType(FuncContext& ctx, int argc, Args argv, Value& out)
 {
     if (nullDoc(*argv[0], out))
         return;
+    if (argv[0]->type() == Type::Blob) {
+        const BlobView blob = argv[0]->blob();
+        const std::string_view bytes(reinterpret_cast<const char*>(blob.data()), blob.size());
+        static const Path kEmpty;
+        const Path& path = argc == 2 ? cachedPath(ctx, textValue(*argv[1], ctx.buf)) : kEmpty;
+        std::size_t pos = 0, hdr = 0, pay = 0;
+        std::uint8_t type = 0;
+        if (findJsonbSlice(bytes, path, pos, type, hdr, pay)) {
+            if (pos == std::string_view::npos)
+                out.setNull();
+            else
+                out.setText(jsonbTypeName(type));
+            return;
+        }
+    }
     Node root = parseJsonArg(ctx, *argv[0]);
     const Node* n = &root;
     if (argc == 2) {
-        std::string scratch;
-        n = findPath(root, parsePath(ctx, textValue(*argv[1], scratch)));
+        n = findPath(root, cachedPath(ctx, textValue(*argv[1], ctx.buf)));
     }
     if (n == nullptr)
         out.setNull();
@@ -1623,16 +1977,40 @@ void fnJsonArrow(FuncContext& ctx, int argc, Args argv, Value& out)
     (void)argc;
     if (nullDoc(*argv[0], out))
         return;
-    std::string scratch;
-    std::string rhs = textValue(*argv[1], scratch);
-    if (rhs.empty() || rhs[0] != '$') {
-        if (argv[1]->type() == Type::Integer)
-            rhs = "$[" + std::to_string(argv[1]->integer()) + "]";
-        else
-            rhs = "$." + rhs;
+    std::string& rhs = ctx.buf;
+    std::string_view rawRhs;
+    if (argv[1]->type() == Type::Integer) {
+        rhs = "$[" + std::to_string(argv[1]->integer()) + "]";
+        rawRhs = rhs;
+    } else {
+        const std::string text = textValue(*argv[1], ctx.buf2);
+        if (text.empty() || text[0] != '$') {
+            rhs.assign("$.", 2);
+            rhs.append(text);
+            rawRhs = rhs;
+        } else {
+            rhs.assign(text);
+            rawRhs = rhs;
+        }
+    }
+    const Path& path = cachedPath(ctx, rawRhs);
+    if (argv[0]->type() == Type::Blob) {
+        const BlobView blob = argv[0]->blob();
+        const std::string_view bytes(reinterpret_cast<const char*>(blob.data()), blob.size());
+        std::size_t pos = 0, hdr = 0, pay = 0;
+        std::uint8_t type = 0;
+        if (findJsonbSlice(bytes, path, pos, type, hdr, pay)) {
+            if (pos == std::string_view::npos) {
+                out.setNull();
+                return;
+            }
+            Node sub = JsonbParser(ctx, bytes.substr(pos, hdr + pay)).parse();
+            jsonResult(out, toJson(sub));
+            return;
+        }
     }
     Node root = parseJsonArg(ctx, *argv[0]);
-    const Node* found = findPath(root, parsePath(ctx, rhs));
+    const Node* found = findPath(root, path);
     if (found == nullptr) {
         out.setNull();
         return;
@@ -1767,50 +2145,64 @@ struct Row
     std::string path;
 };
 
+/// Computes exact JSONB byte offsets in a single linear O(N) pass (fixes O(D^2 * N) subtree re-encoding).
 void assignIds(Node& n, std::size_t base = 0)
 {
-    std::string encoded;
-    encodeJsonb(n, encoded);
-    n.id = base;
-    if (n.kind == JKind::Array) {
-        std::size_t pos = 0;
-        std::uint8_t type = 0;
-        std::size_t payload = 0;
-        std::size_t header = 0;
-        (void)readHeader(encoded, 0, type, payload, header);
-        pos = header;
-        for (Node& child : n.array) {
-            child.id = base + pos;
-            assignIds(child, child.id);
-            std::size_t childPayload = 0;
-            std::size_t childHeader = 0;
-            std::uint8_t childType = 0;
-            (void)readHeader(encoded, pos, childType, childPayload, childHeader);
-            pos += childHeader + childPayload;
+    auto nodeSize = [](const Node& x) -> std::size_t {
+        switch (x.kind) {
+            case JKind::Null:
+            case JKind::True:
+            case JKind::False: return 1;
+            case JKind::Integer:
+            case JKind::Real:
+            case JKind::Text: {
+                const std::size_t p = x.raw.empty() ? x.text.size() : x.raw.size();
+                return p <= 11 ? 1 + p : (p <= 0xff ? 2 + p : (p <= 0xffff ? 3 + p : 5 + p));
+            }
+            default: return 0;
         }
-    } else if (n.kind == JKind::Object) {
-        std::size_t pos = 0;
-        std::uint8_t type = 0;
-        std::size_t payload = 0;
-        std::size_t header = 0;
-        (void)readHeader(encoded, 0, type, payload, header);
-        pos = header;
-        for (Member& m : n.object) {
-            m.id = base + pos;
-            m.key.id = base + pos;
-            std::size_t keyPayload = 0;
-            std::size_t keyHeader = 0;
-            std::uint8_t keyType = 0;
-            (void)readHeader(encoded, pos, keyType, keyPayload, keyHeader);
-            pos += keyHeader + keyPayload;
-            assignIds(m.value, base + pos);
-            std::size_t valuePayload = 0;
-            std::size_t valueHeader = 0;
-            std::uint8_t valueType = 0;
-            (void)readHeader(encoded, pos, valueType, valuePayload, valueHeader);
-            pos += valueHeader + valuePayload;
+    };
+    std::function<std::size_t(Node&, std::size_t)> walk = [&](Node& x, std::size_t at) -> std::size_t {
+        x.id = at;
+        if (x.kind != JKind::Array && x.kind != JKind::Object)
+            return nodeSize(x);
+        // Compute exact body size first so header length is known in one pass.
+        std::function<std::size_t(const Node&)> measure = [&](const Node& y) -> std::size_t {
+            if (y.kind != JKind::Array && y.kind != JKind::Object)
+                return nodeSize(y);
+            std::size_t body = 0;
+            if (y.kind == JKind::Array) {
+                for (const Node& ch : y.array)
+                    body += measure(ch);
+            } else {
+                for (const Member& m : y.object)
+                    body += measure(m.key) + measure(m.value);
+            }
+            return (body <= 11 ? 1 : (body <= 0xff ? 2 : (body <= 0xffff ? 3 : 5))) + body;
+        };
+        std::size_t body = 0;
+        if (x.kind == JKind::Array) {
+            for (const Node& ch : x.array)
+                body += measure(ch);
+        } else {
+            for (const Member& m : x.object)
+                body += measure(m.key) + measure(m.value);
         }
-    }
+        const std::size_t hdr = body <= 11 ? 1 : (body <= 0xff ? 2 : (body <= 0xffff ? 3 : 5));
+        std::size_t cur = at + hdr;
+        if (x.kind == JKind::Array) {
+            for (Node& ch : x.array)
+                cur += walk(ch, cur);
+        } else {
+            for (Member& m : x.object) {
+                m.id = cur;
+                cur += walk(m.key, cur);
+                cur += walk(m.value, cur);
+            }
+        }
+        return hdr + body;
+    };
+    (void)walk(n, base);
 }
 
 std::string quotePathKey(std::string_view key)
@@ -2193,7 +2585,7 @@ bool pgNumber(const Node& n) noexcept
 bool pgSameScalar(const Node& a, const Node& b)
 {
     if (pgNumber(a) && pgNumber(b))
-        return std::strtod(a.text.c_str(), nullptr) == std::strtod(b.text.c_str(), nullptr);
+        return parseDouble(std::string_view(a.text)) == parseDouble(std::string_view(b.text));
     return a.kind == b.kind && a.text == b.text;
 }
 

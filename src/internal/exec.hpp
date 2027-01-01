@@ -30,6 +30,7 @@
 #include "internal/catalog.hpp"
 #include "internal/encoding.hpp"
 #include "internal/flat_hash.hpp"
+#include "mem/arena.hpp"
 #include "internal/func.hpp"
 #include "sql/json.hpp"
 
@@ -86,24 +87,69 @@ public:
     {
         width_ = width;
         rows_ = 0;
+        payloadBytes_ = 0;
+        if (bytes_)
+            bytes_->reset();
     }
     std::size_t width() const noexcept { return width_; }
     std::size_t size() const noexcept { return rows_; }
     bool empty() const noexcept { return rows_ == 0; }
-    Value* append()
+    Value* append(bool charge = true)
     {
         const std::size_t need = (rows_ + 1) * width_;
         if (cells_.size() < need) {
-            chargeStatement((need - cells_.size()) * sizeof(Value));
+            if (charge)
+                chargeStatement((need - cells_.size()) * sizeof(Value));
             cells_.resize(need);
         }
         return &cells_[rows_++ * width_];
     }
-    void appendRow(const Value* v)
+    void copyCell(Value& dst, const Value& src, bool charge = true)
     {
-        Value* out = append();
+        const Type t = src.type();
+        if (t == Type::Text || t == Type::Blob) {
+            const std::string_view b = src.bytes();
+            if (b.size() > Value::kInlineBytes) {
+                if (!bytes_)
+                    bytes_ = std::make_unique<mem::Arena>(mem::Arena::Options{nullptr, 16u << 10, 2});
+                char* mem = static_cast<char*>(bytes_->allocate(b.size() + 1, 1));
+                if (!b.empty())
+                    std::memcpy(mem, b.data(), b.size());
+                mem[b.size()] = '\0';
+                dst.setArenaBytes(t, mem, std::uint32_t(b.size()), src.subtype());
+                payloadBytes_ += b.size();
+                if (charge)
+                    chargeStatement(b.size());
+                return;
+            }
+        }
+        dst = src;
+    }
+    void copyInto(Value* dst, const Value* src, std::size_t n, bool charge = true)
+    {
+        const std::size_t lim = std::min(n, width_);
+        for (std::size_t i = 0; i < lim; ++i)
+            copyCell(dst[i], src[i], charge);
+    }
+    void appendRow(const Value* v, bool charge = true)
+    {
+        Value* out = append(charge);
         for (std::size_t i = 0; i < width_; ++i)
-            out[i] = v[i];
+            copyCell(out[i], v[i], charge);
+    }
+    void swap(RowStore& other) noexcept
+    {
+        cells_.swap(other.cells_);
+        bytes_.swap(other.bytes_);
+        std::swap(width_, other.width_);
+        std::swap(rows_, other.rows_);
+        std::swap(payloadBytes_, other.payloadBytes_);
+    }
+    void overwriteRow(std::size_t r, const Value* v)
+    {
+        Value* out = &cells_[r * width_];
+        for (std::size_t i = 0; i < width_; ++i)
+            copyCell(out[i], v[i]);
     }
     Value* row(std::size_t i) noexcept { return &cells_[i * width_]; }
     const Value* row(std::size_t i) const noexcept { return &cells_[i * width_]; }
@@ -118,11 +164,25 @@ public:
     {
         if (cells_.capacity() > cells) {
             std::vector<Value>().swap(cells_);
+            bytes_.reset();
             rows_ = 0;
+            payloadBytes_ = 0;
+        }
+    }
+    /// Frees cells and arena once tracked bytes exceed `maxBytes`.
+    void releaseAboveBytes(std::size_t maxBytes)
+    {
+        if (capacityBytes() + payloadBytes_ + (bytes_ ? bytes_->retainedBytes() : 0) > maxBytes) {
+            std::vector<Value>().swap(cells_);
+            bytes_.reset();
+            rows_ = 0;
+            payloadBytes_ = 0;
         }
     }
     /// Gives memory back after an unusually large run.
     std::size_t capacityBytes() const noexcept { return cells_.capacity() * sizeof(Value); }
+    std::size_t payloadBytes() const noexcept { return payloadBytes_; }
+    std::size_t arenaRetainedBytes() const noexcept { return bytes_ ? bytes_->retainedBytes() : 0; }
     void shrink()
     {
         if (cells_.capacity() > (rows_ * width_) * 4 + 1024) {
@@ -133,8 +193,10 @@ public:
 
 private:
     std::vector<Value> cells_;
+    std::unique_ptr<mem::Arena> bytes_;
     std::size_t width_ = 0;
     std::size_t rows_ = 0;
+    std::size_t payloadBytes_ = 0;
 };
 
 /// Receives the rows a select produces. `row` returns false to stop early.
@@ -431,8 +493,8 @@ struct SourceNode
     std::size_t rowIndex = 0;
     std::vector<const Value*> argv;
 
-    // runtime state for RIGHT/FULL joins
-    std::unordered_set<std::string> matchedKeys;
+    // runtime state for RIGHT/FULL joins (allocated lazily)
+    std::unique_ptr<FlatKeySet> matchedKeys;
 
     /// An inner or LEFT-joined table whose rows do not depend on the sources
     /// before it is read once per execution and replayed from memory
@@ -501,10 +563,23 @@ inline constexpr std::size_t kHashCacheCells = (std::size_t(1) << 30) / sizeof(V
 
 struct AggInfo
 {
+    enum class FastAgg : std::uint8_t
+    {
+        None = 0,
+        CountStar,
+        Count,
+        Sum,
+        Total,
+        Avg,
+        Min,
+        Max,
+    };
     Expr* call = nullptr;
     const FunctionDef* def = nullptr;
     bool countStar = false;
     bool minMax = false;  ///< min() or max(), for the bare-column rule
+    FastAgg fast = FastAgg::None;
+    std::uint32_t slotIndex = 0;  ///< index within inlineAggs (fast != None) or generalAggs
 };
 
 struct WinInfo
@@ -529,22 +604,41 @@ struct AggSlot
     std::vector<OrderedStep> ordered;
 };
 
-/// One group of an aggregate query: the first row seen (or the row of the
-/// min/max), and the aggregates' running states. Its key is the matching
-/// member of GroupTable::index.
-struct Group
+/// Inline running state for standard non-distinct, non-ordered built-in
+/// aggregates (count, sum, total, avg, min, max): zero per-group heap alloc.
+struct InlineAgg
 {
-    std::vector<Value> sample;
-    std::vector<AggSlot> aggs;
+    std::int64_t cnt = 0;
+    std::int64_t isum = 0;
+    double sum = 0.0;
+    double err = 0.0;
+    Value best;
+    bool approx = false;
+    bool overflow = false;
+    bool have = false;
+
+    void reset() noexcept
+    {
+        cnt = 0;
+        isum = 0;
+        sum = 0.0;
+        err = 0.0;
+        best.setNull();
+        approx = false;
+        overflow = false;
+        have = false;
+    }
 };
 
-/// The groups of one run, kept on the plan and reused by the next run, so a
-/// repeated aggregate query stops allocating once its groups have been seen.
+/// The groups of one run, kept flat on the plan and reused by the next run,
+/// so a repeated aggregate query stops allocating once its groups are seen.
 struct GroupTable
 {
-    std::vector<std::unique_ptr<Group>> groups;
     std::size_t used = 0;
-    FlatKeySet index;  ///< group key -> position in `groups`
+    FlatKeySet index;                   ///< group key -> group id [0, used)
+    RowStore samples;                   ///< width == CorePlan::sampleSlots.size()
+    std::vector<InlineAgg> inlineAggs;  ///< gi * fastAggCount + a.slotIndex
+    std::vector<AggSlot> generalAggs;   ///< gi * generalAggCount + a.slotIndex
     std::vector<std::uint32_t> order;
 };
 
@@ -625,6 +719,9 @@ struct CorePlan
     bool passThrough = false;
     FlatKeySet seen;
     std::vector<const Value*> argv;
+    std::vector<std::uint32_t> sampleSlots;
+    std::uint32_t fastAggCount = 0;
+    std::uint32_t generalAggCount = 0;
     GroupTable groupTable;
 };
 
@@ -908,7 +1005,8 @@ struct Session
     int storeIndex(std::string_view name) const;
     Catalog& catalog(std::size_t i) { return *stores[i].catalog; }
     /// Called when a statement needs the temp store and it is not open yet.
-    std::function<void(Session&)> openTemp;
+    void (*openTemp)(void*) = nullptr;
+    void* openTempArg = nullptr;
     /// Set from another thread by Database::interrupt().
     const std::atomic<bool>* interrupt = nullptr;
     /// True inside an explicit transaction (PRAGMA foreign_keys is then a no-op).
@@ -933,5 +1031,13 @@ inline std::size_t scratchRetain(const Ctx& c) noexcept
     return c.session && c.session->conn ? std::size_t(c.session->conn->scratchRetain.load(std::memory_order_relaxed))
                                         : std::size_t(1) << 20;
 }
+
+/// Streaming FOR JSON renderer implemented in src/json.cpp.
+/// Streams JSON directly into `out` (with `O(1)` row memory for FOR JSON PATH
+/// and flat FOR JSON AUTO), falling back to a flat RowStore only for nested
+/// FOR JSON AUTO grouping.
+void streamForJson(const JsonOptions& options, const std::vector<std::string>& paths,
+                   std::size_t columns, std::size_t retainBytes,
+                   const std::function<void(RowSink&)>& produce, std::string& out);
 
 }  // namespace sql::internal

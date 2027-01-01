@@ -94,6 +94,23 @@ if(SQL_BUILD_PYTHON OR SQL_BUILD_C_API OR SQL_BUILD_SQLITE3_API)
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
 
+# --- shared utilities (libcore) -------------------------------------------
+# Configure libcore once before libnosql/libbufs/libhttp/librpc so every
+# sibling sees consistent options (such as CORE_NET_IO_URING).
+if(NOT TARGET core::base)
+    if(NOT EXISTS "${SQL_LIBCORE_DIR}/CMakeLists.txt")
+        message(FATAL_ERROR "libcore not found. Run git submodule update --init, or set SQL_LIBCORE_DIR.")
+    endif()
+    set(CORE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    if(SQL_INSTALL)
+        set(CORE_INSTALL ON CACHE BOOL "Install libcore with libsql" FORCE)
+    endif()
+    if(DEFINED HTTP_WITH_IO_URING)
+        set(CORE_NET_IO_URING ${HTTP_WITH_IO_URING} CACHE BOOL "" FORCE)
+    endif()
+    add_subdirectory("${SQL_LIBCORE_DIR}" libcore)
+endif()
+
 # --- the storage engine ---------------------------------------------------
 # Prefer an installed libnosql; fall back to SQL_NOSQL_DIR. Its own
 # tests and samples stay out of this build either way.
@@ -153,6 +170,9 @@ if((SQL_WITH_REMOTE OR SQL_BUILD_TOOLS) AND NOT TARGET http)
         set(HTTP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
         set(HTTP_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
         set(HTTP_LIBCORE_DIR "${SQL_LIBCORE_DIR}" CACHE PATH "" FORCE)
+        if(SQL_WITH_REMOTE)
+            set(HTTP_WITH_SYNC_WS_CLIENT ON CACHE BOOL "" FORCE)
+        endif()
         if(SQL_WITH_TLS)
             find_package(OpenSSL 1.1.1 QUIET)
             if(OpenSSL_FOUND)
@@ -179,15 +199,6 @@ if(SQL_WITH_REMOTE AND NOT TARGET rpc)
     set(RPC_HTTP_DIR "${SQL_HTTP_DIR}" CACHE PATH "" FORCE)
     set(RPC_LIBCORE_DIR "${SQL_LIBCORE_DIR}" CACHE PATH "" FORCE)
     add_subdirectory("${SQL_RPC_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/librpc")
-endif()
-
-# libcore supplies libbase (hashBytes64): normally arrives with libnosql; from SQL_LIBCORE_DIR otherwise.
-if(NOT TARGET core::base)
-    if(NOT EXISTS "${SQL_LIBCORE_DIR}/CMakeLists.txt")
-        message(FATAL_ERROR "libcore not found. Run git submodule update --init, or set SQL_LIBCORE_DIR.")
-    endif()
-    set(CORE_BUILD_TESTS OFF CACHE BOOL "")
-    add_subdirectory("${SQL_LIBCORE_DIR}" libcore)
 endif()
 
 add_library(sql
@@ -223,7 +234,7 @@ add_library(sql
     src/internal/types.cpp
 )
 add_library(sql::sql ALIAS sql)
-target_link_libraries(sql PUBLIC $<BUILD_INTERFACE:core::mem> $<BUILD_INTERFACE:core::json> $<BUILD_INTERFACE:core::base>)
+target_link_libraries(sql PUBLIC $<BUILD_INTERFACE:core::mem> $<BUILD_INTERFACE:core::json> $<BUILD_INTERFACE:core::base> $<BUILD_INTERFACE:core::hash>)
 
 target_include_directories(sql
     PUBLIC  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -246,7 +257,13 @@ if(SQL_WITH_BUFS)
     # install export would have to resolve. Readers of the generated header need libbufs PUBLIC
     # anyway. It has no install rules yet, so it is a build-tree dependency: an installed libsql
     # expects libbufs on the include path.
-    set_property(TARGET sql PROPERTY INTERFACE_LINK_LIBRARIES nosql::nosql $<BUILD_INTERFACE:bufs::bufs>)
+    set_property(TARGET sql PROPERTY INTERFACE_LINK_LIBRARIES
+        nosql::nosql
+        $<BUILD_INTERFACE:core::mem>
+        $<BUILD_INTERFACE:core::json>
+        $<BUILD_INTERFACE:core::base>
+        $<BUILD_INTERFACE:core::hash>
+        $<BUILD_INTERFACE:bufs::bufs>)
     target_compile_definitions(sql PUBLIC SQL_WITH_BUFS=1)
 endif()
 
@@ -316,7 +333,9 @@ if(SQL_BUILD_C_API)
     add_library(sql_c SHARED src/c_api.cpp)
     target_link_libraries(sql_c PRIVATE sql)
     set_target_properties(sql_c PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
-    install(TARGETS sql_c LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    if(SQL_INSTALL)
+        install(TARGETS sql_c LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    endif()
 endif()
 
 # libsql in place of SQLite: a program includes compat/sqlite3/sqlite3.h and links this libsqlite3. It is built and
@@ -334,11 +353,13 @@ if(SQL_BUILD_SQLITE3_API)
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/sqlite3
         ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/sqlite3
         CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
-    install(TARGETS sql_sqlite3
-        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/libsql-sqlite3
-        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}/libsql-sqlite3
-        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-    install(FILES compat/sqlite3/sqlite3.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/libsql-sqlite3)
+    if(SQL_INSTALL)
+        install(TARGETS sql_sqlite3
+            LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/libsql-sqlite3
+            ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}/libsql-sqlite3
+            RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+        install(FILES compat/sqlite3/sqlite3.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/libsql-sqlite3)
+    endif()
 endif()
 
 if(SQL_INSTALL)

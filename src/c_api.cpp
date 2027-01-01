@@ -35,6 +35,49 @@ struct sql_table
 
 namespace {
 
+template <class T, std::size_t Cap = 16>
+class HandlePool
+{
+public:
+    ~HandlePool()
+    {
+        for (std::size_t i = 0; i < count_; ++i)
+            delete items_[i];
+    }
+    T* acquire()
+    {
+        if (count_ > 0)
+            return items_[--count_];
+        return new T();
+    }
+    void release(T* p) noexcept
+    {
+        if (!p)
+            return;
+        if (count_ < Cap)
+            items_[count_++] = p;
+        else
+            delete p;
+    }
+
+private:
+    T* items_[Cap]{};
+    std::size_t count_ = 0;
+};
+
+thread_local HandlePool<sql_txn> txnPool;
+thread_local HandlePool<sql_stmt> stmtPool;
+thread_local HandlePool<sql_result> resultPool;
+thread_local HandlePool<sql_table> tablePool;
+thread_local sql::Params tlsParams;
+
+struct ParamsGuard
+{
+    sql::Params& p;
+    explicit ParamsGuard(sql::Params& params) noexcept : p(params) { p.clear(); }
+    ~ParamsGuard() { p.clear(); }
+};
+
 thread_local std::string lastError;
 thread_local int lastConstraint = 0;
 
@@ -65,26 +108,35 @@ int guarded(F&& fn) noexcept
 
 std::string_view view(const char* p, size_t n) { return std::string_view(p ? p : "", n); }
 
-sql::Value toValue(const sql_value& v)
+void fillRefParams(sql::Params& params, const sql_value* values, size_t n)
 {
-    switch (v.type) {
-    case SQL_NULL: return sql::Value();
-    case SQL_INTEGER: return sql::Value(v.i);
-    case SQL_REAL: return sql::Value(v.d);
-    case SQL_DATETIME: return sql::Value(sql::Datetime{v.i});
-    case SQL_TEXT: return sql::Value::text(view(static_cast<const char*>(v.data), v.size));
-    case SQL_BLOB: return sql::Value::blob(v.data, v.size);
+    params.clear();
+    params.reserve(n);
+    for (size_t i = 0; i < n; i++) {
+        const sql_value& v = values[i];
+        switch (v.type) {
+            case SQL_NULL: params.emplace_back(); break;
+            case SQL_INTEGER: params.emplace_back(v.i); break;
+            case SQL_REAL: params.emplace_back(v.d); break;
+            case SQL_DATETIME: params.emplace_back(sql::Datetime{v.i}); break;
+            case SQL_TEXT: params.push_back(sql::Value::textRef(view(static_cast<const char*>(v.data), v.size))); break;
+            case SQL_BLOB: params.push_back(sql::Value::blobRef(v.data, v.size)); break;
+            default: throw sql::Error(sql::ErrorCode::InvalidArgument, "unknown value type");
+        }
     }
-    throw sql::Error(sql::ErrorCode::InvalidArgument, "unknown value type");
 }
 
-sql::Params toParams(const sql_value* values, size_t n)
+void assignInPlace(sql::Value& dst, const sql_value& v)
 {
-    sql::Params params;
-    params.reserve(n);
-    for (size_t i = 0; i < n; i++)
-        params.push_back(toValue(values[i]));
-    return params;
+    switch (v.type) {
+        case SQL_NULL: dst.setNull(); return;
+        case SQL_INTEGER: dst.setInteger(v.i); return;
+        case SQL_REAL: dst.setReal(v.d); return;
+        case SQL_DATETIME: dst.setDatetime(sql::Datetime{v.i}); return;
+        case SQL_TEXT: dst.setText(view(static_cast<const char*>(v.data), v.size)); return;
+        case SQL_BLOB: dst.setBlob(v.data, v.size); return;
+    }
+    throw sql::Error(sql::ErrorCode::InvalidArgument, "unknown value type");
 }
 
 void fromValue(const sql::Value& v, sql_value* out) noexcept
@@ -202,7 +254,16 @@ int sql_open_reader(sql_db* db, sql_db** out)
 int sql_exec(sql_db* db, const char* text, size_t len, const sql_value* params, size_t n, sql_result** out)
 {
     return guarded([&] {
-        *out = new sql_result{db->db.exec(view(text, len), toParams(params, n))};
+        ParamsGuard pg(tlsParams);
+        fillRefParams(tlsParams, params, n);
+        sql_result* r = resultPool.acquire();
+        try {
+            r->result = db->db.exec(view(text, len), tlsParams);
+        } catch (...) {
+            resultPool.release(r);
+            throw;
+        }
+        *out = r;
         return 0;
     });
 }
@@ -244,7 +305,15 @@ void sql_interrupt(sql_db* db)
 int sql_begin(sql_db* db, int read_only, sql_txn** out)
 {
     return guarded([&] {
-        *out = new sql_txn{read_only ? db->db.beginRead() : db->db.begin()};
+        sql_txn* t = txnPool.acquire();
+        try {
+            t->txn = read_only ? db->db.beginRead() : db->db.begin();
+        } catch (...) {
+            t->txn = sql::Transaction();
+            txnPool.release(t);
+            throw;
+        }
+        *out = t;
         return 0;
     });
 }
@@ -252,7 +321,16 @@ int sql_begin(sql_db* db, int read_only, sql_txn** out)
 int sql_txn_exec(sql_txn* txn, const char* text, size_t len, const sql_value* params, size_t n, sql_result** out)
 {
     return guarded([&] {
-        *out = new sql_result{txn->txn.exec(view(text, len), toParams(params, n))};
+        ParamsGuard pg(tlsParams);
+        fillRefParams(tlsParams, params, n);
+        sql_result* r = resultPool.acquire();
+        try {
+            r->result = txn->txn.exec(view(text, len), tlsParams);
+        } catch (...) {
+            resultPool.release(r);
+            throw;
+        }
+        *out = r;
         return 0;
     });
 }
@@ -263,7 +341,8 @@ int sql_commit(sql_txn* txn)
         txn->txn.commit();
         return 0;
     });
-    delete txn;
+    txn->txn = sql::Transaction();
+    txnPool.release(txn);
     return rc;
 }
 
@@ -275,18 +354,33 @@ void sql_rollback(sql_txn* txn)
         txn->txn.rollback();
     } catch (...) {
     }
-    delete txn;
+    txn->txn = sql::Transaction();
+    txnPool.release(txn);
 }
 
 int sql_prepare(sql_db* db, const char* text, size_t len, sql_stmt** out)
 {
     return guarded([&] {
-        *out = new sql_stmt{db->db.prepare(view(text, len))};
+        sql_stmt* st = stmtPool.acquire();
+        try {
+            st->stmt = db->db.prepare(view(text, len));
+        } catch (...) {
+            st->stmt = sql::Statement();
+            stmtPool.release(st);
+            throw;
+        }
+        *out = st;
         return 0;
     });
 }
 
-void sql_stmt_free(sql_stmt* stmt) { delete stmt; }
+void sql_stmt_free(sql_stmt* stmt)
+{
+    if (!stmt)
+        return;
+    stmt->stmt = sql::Statement();
+    stmtPool.release(stmt);
+}
 
 int sql_stmt_parameters(sql_stmt* stmt)
 {
@@ -316,7 +410,7 @@ int sql_stmt_writes(sql_stmt* stmt)
 int sql_stmt_bind(sql_stmt* stmt, int index, const sql_value* value)
 {
     return guarded([&] {
-        stmt->stmt.bind(static_cast<size_t>(index), toValue(*value));
+        assignInPlace(stmt->stmt.parameter(static_cast<size_t>(index)), *value);
         return 0;
     });
 }
@@ -332,12 +426,29 @@ int sql_stmt_clear(sql_stmt* stmt)
 int sql_stmt_exec(sql_stmt* stmt, sql_txn* txn, sql_result** out)
 {
     return guarded([&] {
-        *out = new sql_result{txn ? stmt->stmt.exec(txn->txn) : stmt->stmt.exec()};
+        sql_result* r = resultPool.acquire();
+        try {
+            if (txn)
+                stmt->stmt.execInto(txn->txn, r->result);
+            else
+                stmt->stmt.execInto(r->result);
+        } catch (...) {
+            resultPool.release(r);
+            throw;
+        }
+        *out = r;
         return 0;
     });
 }
 
-void sql_result_free(sql_result* r) { delete r; }
+void sql_result_free(sql_result* r)
+{
+    if (!r)
+        return;
+    if (r->result.size() > 4096)
+        r->result = sql::Result();
+    resultPool.release(r);
+}
 size_t sql_result_columns(sql_result* r) { return r->result.columns().size(); }
 
 int sql_result_column_name(sql_result* r, size_t column, const char** name, size_t* len)
@@ -394,12 +505,30 @@ int sql_tables(sql_db* db, const char** names, size_t* len, size_t* count)
 int sql_table_open(sql_db* db, const char* name, size_t len, sql_table** out)
 {
     return guarded([&] {
-        *out = new sql_table{db->db.table(view(name, len))};
+        sql_table* t = tablePool.acquire();
+        try {
+            t->info = db->db.table(view(name, len));
+        } catch (...) {
+            t->info.name.clear();
+            t->info.sql.clear();
+            t->info.columns.clear();
+            tablePool.release(t);
+            throw;
+        }
+        *out = t;
         return 0;
     });
 }
 
-void sql_table_free(sql_table* t) { delete t; }
+void sql_table_free(sql_table* t)
+{
+    if (!t)
+        return;
+    t->info.name.clear();
+    t->info.sql.clear();
+    t->info.columns.clear();
+    tablePool.release(t);
+}
 int sql_table_columns(sql_table* t) { return static_cast<int>(t->info.columns.size()); }
 
 int sql_table_column(sql_table* t, int index, const char** name, size_t* name_len, const char** declared, size_t* declared_len, int* flags)

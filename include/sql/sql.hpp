@@ -37,6 +37,7 @@ struct DatabaseImpl;
 struct TxnImpl;
 struct StatementImpl;
 struct ResultBuilder;
+struct ResultStorage;
 struct RemoteSession;
 struct RemoteTxn;
 struct RemoteStatement;
@@ -92,7 +93,7 @@ struct IndexInfo
 };
 
 /// Result column names, shared by a Result and its Rows.
-struct ColumnNames
+struct ColumnNames : std::enable_shared_from_this<ColumnNames>
 {
     std::vector<std::string> names;
     /// `alias.column` for a result column that is a plain column reference,
@@ -105,8 +106,8 @@ struct ColumnNames
 
 // ------------------------------------------------------------- results ----
 
-/// The values of one row. Up to four live inside the object, so a narrow
-/// result costs no allocation per row; wider rows keep theirs on the heap.
+/// The values of one row. Inside a Result, every row points into its Result's
+/// slab storage (`borrowed_ == true`), so Values itself is just 16 bytes.
 class Values
 {
 public:
@@ -129,32 +130,43 @@ public:
 
 private:
     friend struct internal::ResultBuilder;
+    friend struct internal::ResultStorage;
     friend class Result;
-    /// Builds the values in place from `first`, moving them when `move`. A
-    /// row wider than the inline space goes into `cells` when given (memory
-    /// its Result owns) instead of a heap block of its own.
+    /// Builds the values in place from `first` into `cells` (slab storage owned by Result)
+    /// when given, or a standalone heap array otherwise.
     void fill(Value* first, std::size_t count, bool move, Value* cells = nullptr);
-    /// Copies size() values from `first` over the ones held, each cell
-    /// keeping its buffer, so a recycled row allocates nothing.
-    void refill(const Value* first);
-
-    static constexpr std::size_t kInline = 4;
-    bool inlined() const noexcept { return data_ == reinterpret_cast<const Value*>(inline_); }
+    /// Adopts an already-constructed slice of `count` cells in ResultStorage.
+    void attachBorrowed(Value* cells, std::size_t count) noexcept
+    {
+        release();
+        data_ = cells;
+        size_ = std::uint32_t(count);
+        borrowed_ = true;
+    }
     void take(Values& other) noexcept;
     void release() noexcept;
 
     Value* data_ = nullptr;
-    std::size_t size_ = 0;
-    bool borrowed_ = false;  ///< data_ is in a Result's cell chunk, not ours to free
-    alignas(Value) unsigned char inline_[kInline * sizeof(Value)];
+    std::uint32_t size_ = 0;
+    bool borrowed_ = false;  ///< data_ lives in a Result's ResultStorage chunk, not ours to free
 };
 
-/// One result row. Values are owned, so a row outlives the statement and the
-/// transaction that produced it.
+static_assert(sizeof(Values) == 16, "Values must stay 16 bytes");
+
+/// One 24-byte result row. Values are owned by the Result (or directly by a
+/// copied Row), so a row outlives the statement and transaction that produced it.
 class Row
 {
 public:
-    Row() = default;
+    Row() noexcept = default;
+    Row(const Row& other);
+    Row(Row&& other) noexcept : names_(other.names_), values_(std::move(other.values_))
+    {
+        other.names_ = 0;
+    }
+    Row& operator=(const Row& other);
+    Row& operator=(Row&& other) noexcept;
+    ~Row() { releaseNames(); }
 
     std::size_t size() const noexcept { return values_.size(); }
     bool empty() const noexcept { return values_.empty(); }
@@ -173,13 +185,20 @@ private:
     friend class Result;
     friend class RowView;
     friend struct internal::ResultBuilder;
-    Row(const std::shared_ptr<const ColumnNames>& names, Values values)
-        : names_(names), values_(std::move(values))
+    /// Borrows `names` (low bit 0; owned by enclosing Result).
+    Row(const ColumnNames* names, Values values) noexcept
+        : names_(reinterpret_cast<std::uintptr_t>(names)), values_(std::move(values))
     {}
+    /// Owns a heap-allocated shared_ptr wrapper (low bit 1; used when detached from Result).
+    static std::uintptr_t retainNames(const ColumnNames* names);
+    const ColumnNames* namesPtr() const noexcept;
+    void releaseNames() noexcept;
 
-    std::shared_ptr<const ColumnNames> names_;
+    std::uintptr_t names_ = 0;
     Values values_;
 };
+
+static_assert(sizeof(Row) == 24, "Row must stay 24 bytes");
 
 /// A row as it streams past Statement::each: valid only during the call. Its
 /// text and blob cells may borrow bytes from the database file (see
@@ -271,7 +290,7 @@ public:
 class Result
 {
 public:
-    Result() = default;
+    Result();
     Result(Result&& other) noexcept;
     Result& operator=(Result&& other) noexcept;
     /// Copies own their values.
@@ -302,20 +321,16 @@ public:
 
 private:
     friend struct internal::ResultBuilder;
-    /// Room for `count` values in the result's cell chunks.
-    Value* cells(std::size_t count);
+    friend struct internal::ResultStorage;
+    internal::ResultStorage& ensureStorage();
+    void rewindStorage();
+    void appendRow(Value* values, std::size_t count, bool move);
 
     std::shared_ptr<const ColumnNames> names_;
-    /// Raw memory for the values of rows wider than Values' inline space: a
-    /// few chunks per result instead of one heap block per row. Declared
-    /// before rows_, which destroy the values in them.
-    std::vector<std::unique_ptr<unsigned char[]>> chunks_;
-    std::size_t chunkSize_ = 0;  ///< values the last chunk holds
-    std::size_t chunkFree_ = 0;  ///< of which still unused
+    /// Slab-backed storage for all Value cells and non-inline text/blob bytes.
+    /// Declared before rows_ so rows_ destroy before storage frees chunks.
+    std::unique_ptr<internal::ResultStorage> store_;
     std::vector<Row> rows_;
-    /// Rows of an earlier run kept by Statement::execInto, refilled in place
-    /// (each cell keeps its buffer) by the next run of the same statement.
-    std::vector<Row> spare_;
     std::uint64_t changes_ = 0;
     std::int64_t lastInsertId_ = 0;
 };
@@ -455,10 +470,12 @@ public:
     std::uint64_t exec(ResultConsumer& consumer);
     std::uint64_t exec(Transaction& txn, ResultConsumer& consumer);
 
-    /// Runs inside `txn` into `out`, reusing it: the rows `out` holds from
-    /// its last run of this statement are refilled in place, each cell
-    /// keeping its buffer, so a warm run allocates nothing. `out` keeps the
-    /// rows of its largest run until it is destroyed. Returns `out`.
+    /// Runs in a transaction of its own (or inside `txn`) into `out`, reusing
+    /// it: the rows `out` holds from its last run of this statement are
+    /// refilled in place, each cell keeping its buffer, so a warm run
+    /// allocates nothing. `out` keeps the rows of its largest run until it is
+    /// destroyed. Returns `out`.
+    Result& execInto(Result& out);
     Result& execInto(Transaction& txn, Result& out);
 
     /// Runs like exec(), but hands each row to `fn` as it is produced instead
@@ -1092,6 +1109,9 @@ public:
     /// only after everything built on the Env is gone. Sub-database names
     /// used by libsql itself are reserved; pick your own.
     nosql::Env& env() const;
+
+    /// Releases idle cached statements, pooled transactions, and unused pool pages.
+    void releaseMemory();
 
     /// A local database closes its store; a remote one says goodbye to the
     /// server and closes the connection (its statements and transactions

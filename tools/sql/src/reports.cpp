@@ -3,12 +3,13 @@
 
 #include "reports.hpp"
 
+#include "json/json.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
-#include <iterator>
 #include <stdexcept>
 #include <system_error>
 
@@ -16,155 +17,34 @@ namespace sqlweb {
 
 namespace {
 
-// A strict JSON checker: no extensions, no trailing commas, no comments, escapes and numbers as RFC 8259 has them.
-class JsonCheck
+bool withinMaxDepth(std::string_view text, int maxDepth) noexcept
 {
-public:
-    explicit JsonCheck(std::string_view text) : s_(text) {}
-
-    bool run()
-    {
-        skip();
-        if (!value(0))
-            return false;
-        skip();
-        return i_ == s_.size();
-    }
-
-private:
-    void skip()
-    {
-        while (i_ < s_.size() && (s_[i_] == ' ' || s_[i_] == '\t' || s_[i_] == '\n' || s_[i_] == '\r'))
-            ++i_;
-    }
-    bool literal(std::string_view word)
-    {
-        if (s_.substr(i_, word.size()) != word)
-            return false;
-        i_ += word.size();
-        return true;
-    }
-    bool value(int depth)
-    {
-        if (depth > 64 || i_ >= s_.size())
-            return false;
-        switch (s_[i_]) {
-        case '{': return object(depth);
-        case '[': return array(depth);
-        case '"': return string();
-        case 't': return literal("true");
-        case 'f': return literal("false");
-        case 'n': return literal("null");
-        default: return number();
-        }
-    }
-    bool object(int depth)
-    {
-        ++i_;
-        skip();
-        if (i_ < s_.size() && s_[i_] == '}') {
-            ++i_;
-            return true;
-        }
-        for (;;) {
-            skip();
-            if (i_ >= s_.size() || s_[i_] != '"' || !string())
-                return false;
-            skip();
-            if (i_ >= s_.size() || s_[i_++] != ':')
-                return false;
-            skip();
-            if (!value(depth + 1))
-                return false;
-            skip();
-            if (i_ >= s_.size())
-                return false;
-            if (s_[i_] == ',') {
-                ++i_;
-                continue;
+    int depth = 0;
+    bool inString = false;
+    bool escape = false;
+    for (char c : text) {
+        if (inString) {
+            if (escape) {
+                escape = false;
+            } else if (c == '\\') {
+                escape = true;
+            } else if (c == '"') {
+                inString = false;
             }
-            return s_[i_++] == '}';
+            continue;
         }
-    }
-    bool array(int depth)
-    {
-        ++i_;
-        skip();
-        if (i_ < s_.size() && s_[i_] == ']') {
-            ++i_;
-            return true;
-        }
-        for (;;) {
-            skip();
-            if (!value(depth + 1))
+        if (c == '"') {
+            inString = true;
+        } else if (c == '{' || c == '[') {
+            if (++depth > maxDepth)
                 return false;
-            skip();
-            if (i_ >= s_.size())
-                return false;
-            if (s_[i_] == ',') {
-                ++i_;
-                continue;
-            }
-            return s_[i_++] == ']';
-        }
-    }
-    bool string()
-    {
-        ++i_;
-        while (i_ < s_.size()) {
-            const unsigned char c = static_cast<unsigned char>(s_[i_++]);
-            if (c == '"')
-                return true;
-            if (c < 0x20)
-                return false;
-            if (c == '\\') {
-                if (i_ >= s_.size())
-                    return false;
-                const char e = s_[i_++];
-                if (e == 'u') {
-                    for (int k = 0; k < 4; ++k)
-                        if (i_ >= s_.size() || !std::isxdigit(static_cast<unsigned char>(s_[i_++])))
-                            return false;
-                } else if (std::string_view("\"\\/bfnrt").find(e) == std::string_view::npos) {
-                    return false;
-                }
-            }
-        }
-        return false;
-    }
-    bool digits()
-    {
-        const std::size_t start = i_;
-        while (i_ < s_.size() && s_[i_] >= '0' && s_[i_] <= '9')
-            ++i_;
-        return i_ > start;
-    }
-    bool number()
-    {
-        if (i_ < s_.size() && s_[i_] == '-')
-            ++i_;
-        if (i_ < s_.size() && s_[i_] == '0')
-            ++i_;
-        else if (!digits())
-            return false;
-        if (i_ < s_.size() && s_[i_] == '.') {
-            ++i_;
-            if (!digits())
+        } else if (c == '}' || c == ']') {
+            if (--depth < 0)
                 return false;
         }
-        if (i_ < s_.size() && (s_[i_] == 'e' || s_[i_] == 'E')) {
-            ++i_;
-            if (i_ < s_.size() && (s_[i_] == '+' || s_[i_] == '-'))
-                ++i_;
-            if (!digits())
-                return false;
-        }
-        return true;
     }
-
-    std::string_view s_;
-    std::size_t i_ = 0;
-};
+    return !inString && depth == 0;
+}
 
 }  // namespace
 
@@ -184,7 +64,13 @@ bool ReportStore::validName(std::string_view name)
 
 bool ReportStore::validJson(std::string_view text)
 {
-    return JsonCheck(text).run();
+    if (!withinMaxDepth(text, 64))
+        return false;
+    json::Json parsed;
+    std::string err;
+    json::Json::Limits limits;
+    limits.maxBytes = kMaxBytes;
+    return json::Json::parse(text, parsed, err, limits);
 }
 
 std::filesystem::path ReportStore::file(std::string_view name) const
@@ -221,10 +107,18 @@ std::optional<std::string> ReportStore::read(std::string_view name) const
 {
     if (!validName(name))
         return std::nullopt;
-    std::ifstream in(file(name), std::ios::binary);
+    const auto path = file(name);
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(path, ec);
+    if (ec || size > kMaxBytes)
+        return std::nullopt;
+    std::ifstream in(path, std::ios::binary);
     if (!in)
         return std::nullopt;
-    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::string text;
+    text.resize(static_cast<std::size_t>(size));
+    if (size > 0 && !in.read(text.data(), static_cast<std::streamsize>(size)))
+        return std::nullopt;
     return text;
 }
 

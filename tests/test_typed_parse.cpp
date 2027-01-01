@@ -130,8 +130,8 @@ TEST(analyticalClausesAreRead)
 {
     const ParsedBatch b = typed("SELECT * EXCLUDE (a, b), t.* EXCLUDE c FROM t QUALIFY row_number() OVER (ORDER BY a) = 1");
     const SelectCore& c = core(b);
-    CHECK_EQ(c.columns[0].exclude.size(), 2u);
-    CHECK_EQ(c.columns[1].exclude.at(0), "c");
+    CHECK_EQ(c.columns[0].starMods->exclude.size(), 2u);
+    CHECK_EQ(c.columns[1].starMods->exclude.at(0), "c");
     CHECK(c.from.at(0).alias.empty());
     CHECK(c.qualify != nullptr);
     const ParsedBatch f = typed("SELECT * FROM read_csv('a.csv', delim => '|', header = true)");
@@ -216,9 +216,9 @@ TEST(starsHaveOptions)
                           "COLUMNS('x.*') + 1, COLUMNS(t.* EXCLUDE (a, b)), n: 1 + 2 FROM t");
     const std::vector<ResultColumn>& c = core(b).columns;
     CHECK_EQ(c.size(), 6u);
-    CHECK(c[0].exclude.at(0) == "a" && c[0].replace.at(1).first == "c" && c[0].rename.at(0).second == "e");
-    CHECK(c[1].starTable == "t" && c[1].replace.size() == 1);
-    CHECK(c[2].like && c[2].like->negated && c[2].like->distinct && c[2].like->rhs->literal.toText() == "a%");
+    CHECK(c[0].starMods->exclude.at(0) == "a" && c[0].starMods->replace.at(1).first == "c" && c[0].starMods->rename.at(0).second == "e");
+    CHECK(c[1].starTable == "t" && c[1].starMods->replace.size() == 1);
+    CHECK(c[2].starMods->like && c[2].starMods->like->negated && c[2].starMods->like->distinct && c[2].starMods->like->rhs->literal.toText() == "a%");
     CHECK(c[3].expr->lhs->name == "columns" && !c[3].expr->lhs->star);
     CHECK(c[4].expr->star && c[4].expr->table == "t" && c[4].expr->list.size() == 2);
     CHECK_EQ(c[5].alias, "n");

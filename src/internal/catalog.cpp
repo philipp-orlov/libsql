@@ -255,7 +255,7 @@ std::shared_ptr<const Schema> loadSchema(nosql::Txn& txn)
     std::vector<std::pair<std::string, StatementNode>> defs;
     for (Record& r : tables) {
         StatementNode node = parseOne(r.sql);
-        auto t = std::make_unique<Table>(buildTable(std::get<CreateTableStmt>(node.body), r.sql));
+        auto t = std::make_shared<Table>(buildTable(std::get<CreateTableStmt>(node.body), r.sql));
         t->name = r.name;
         t->id = r.id;
         t->dataDb = tableDb(r.id);
@@ -285,10 +285,10 @@ std::shared_ptr<const Schema> loadSchema(nosql::Txn& txn)
         ix.name = r.name;
         ix.id = r.id;
         ix.entriesDb = indexDb(r.id);
-        s->indexes.push_back(std::make_unique<Index>(std::move(ix)));
+        s->indexes.push_back(std::make_shared<Index>(std::move(ix)));
     }
     for (Record& r : views) {
-        auto v = std::make_unique<View>();
+        auto v = std::make_shared<View>();
         v->name = r.name;
         v->sql = r.sql;
         v->id = r.id;
@@ -296,12 +296,12 @@ std::shared_ptr<const Schema> loadSchema(nosql::Txn& txn)
     }
     for (auto [key, value] : db.prefix(nosql::Slice(&kTrigger, 1))) {
         (void)key;
-        s->triggers.push_back(std::make_unique<Trigger>(buildTrigger(decodeRecord(viewOf(value)))));
+        s->triggers.push_back(std::make_shared<Trigger>(buildTrigger(decodeRecord(viewOf(value)))));
     }
     for (auto [key, value] : db.prefix(nosql::Slice(&kRoutine, 1))) {
         (void)key;
         Record r = decodeRecord(viewOf(value));
-        auto routine = std::make_unique<Routine>();
+        auto routine = std::make_shared<Routine>();
         routine->name = std::move(r.name);
         routine->sql = std::move(r.sql);
         routine->function = r.kind == 'F';
@@ -311,12 +311,12 @@ std::shared_ptr<const Schema> loadSchema(nosql::Txn& txn)
     for (auto [key, value] : db.prefix(nosql::Slice(&kSeqDef, 1))) {
         (void)key;
         Record r = decodeRecord(viewOf(value));
-        s->sequences.push_back(std::make_unique<Sequence>(decodeSequence(r)));
+        s->sequences.push_back(std::make_shared<Sequence>(decodeSequence(r)));
     }
     for (auto [key, value] : db.prefix(nosql::Slice(&kTypeDef, 1))) {
         (void)key;
         Record r = decodeRecord(viewOf(value));
-        s->types.push_back(std::make_unique<UserType>(decodeType(r)));
+        s->types.push_back(std::make_shared<UserType>(decodeType(r)));
     }
     std::sort(s->triggers.begin(), s->triggers.end(),
               [](const auto& a, const auto& b) { return a->id < b->id; });
@@ -351,7 +351,7 @@ void Catalog::open(nosql::Txn& txn, SchemaCache& cache)
         std::lock_guard<std::mutex> lk(cache.mtx);
         seen = cache.catalogSeen;
         schema_ = cache.schema;
-        if (schema_ && cache.validAtTxn == snapshot)
+        if (schema_ && cache.validAtTxn.load(std::memory_order_acquire) == snapshot)
             return;
     }
     if (!seen) {
@@ -367,15 +367,15 @@ void Catalog::open(nosql::Txn& txn, SchemaCache& cache)
         std::uint64_t(readInt(meta(), std::string_view(&kVersion, 1), 0));
     if (schema_ && schema_->version == version) {
         std::lock_guard<std::mutex> lk(cache.mtx);
-        if (cache.schema == schema_ && cache.validAtTxn < snapshot)
-            cache.validAtTxn = snapshot;
+        if (cache.schema == schema_ && cache.validAtTxn.load(std::memory_order_relaxed) < snapshot)
+            cache.validAtTxn.store(snapshot, std::memory_order_release);
         return;
     }
     schema_ = loadSchema(txn);
     std::lock_guard<std::mutex> lk(cache.mtx);
     if (!cache.schema || cache.schema->version < version) {
         cache.schema = schema_;
-        cache.validAtTxn = snapshot;
+        cache.validAtTxn.store(snapshot, std::memory_order_release);
     }
 }
 
@@ -406,6 +406,10 @@ Schema& Catalog::edit()
         schema_ = edited_;
         meta(true);
         storeVersion();
+    } else if (levels_.size() > 1 && edited_ == levels_.back().edited) {
+        // Savepoint isolation: copy the schema before editing inside a nested savepoint.
+        edited_ = edited_->clone();
+        schema_ = edited_;
     }
     edited_->stamp = nextSchemaStamp();
     resetCaches();
@@ -457,7 +461,7 @@ void Catalog::addTable(Table t)
     t.dataDb = tableDb(t.id);
     putObject(kObject, t.name, 't', t.name, t.id, t.sql);
     txn().db(sliceOf(t.dataDb), nosql::DbFlags::Create);
-    s.tables.push_back(std::make_unique<Table>(std::move(t)));
+    s.tables.push_back(std::make_shared<Table>(std::move(t)));
     s.settle();
 }
 
@@ -467,7 +471,7 @@ void Catalog::addIndex(Index ix)
     ix.entriesDb = indexDb(ix.id);
     putObject(kObject, ix.name, 'i', ix.table, ix.id, ix.sql);
     txn().db(sliceOf(ix.entriesDb), nosql::DbFlags::Create);
-    s.indexes.push_back(std::make_unique<Index>(std::move(ix)));
+    s.indexes.push_back(std::make_shared<Index>(std::move(ix)));
     s.settle();
 }
 
@@ -475,14 +479,14 @@ void Catalog::addView(View v)
 {
     Schema& s = edit();
     putObject(kObject, v.name, 'v', v.name, v.id, v.sql);
-    s.views.push_back(std::make_unique<View>(std::move(v)));
+    s.views.push_back(std::make_shared<View>(std::move(v)));
 }
 
 void Catalog::addTrigger(Trigger t)
 {
     Schema& s = edit();
     putObject(kTrigger, t.name, 'g', t.table, t.id, t.sql);
-    s.triggers.push_back(std::make_unique<Trigger>(std::move(t)));
+    s.triggers.push_back(std::make_shared<Trigger>(std::move(t)));
 }
 
 void Catalog::dropIndex(std::string_view name)
@@ -553,7 +557,7 @@ void Catalog::addRoutine(Routine r)
 {
     Schema& s = edit();
     putObject(kRoutine, r.name, r.function ? 'F' : 'P', std::string_view(), r.id, r.sql);
-    s.routines.push_back(std::make_unique<Routine>(std::move(r)));
+    s.routines.push_back(std::make_shared<Routine>(std::move(r)));
 }
 
 void Catalog::dropRoutine(std::string_view name)
@@ -572,7 +576,7 @@ void Catalog::addSequence(Sequence q)
 {
     Schema& s = edit();
     putObject(kSeqDef, q.name, 'S', q.ownerTable, q.id, encodeSequence(q));
-    s.sequences.push_back(std::make_unique<Sequence>(std::move(q)));
+    s.sequences.push_back(std::make_shared<Sequence>(std::move(q)));
 }
 
 void Catalog::dropSequence(std::string_view name)
@@ -596,7 +600,10 @@ void Catalog::replaceSequence(std::string_view oldName, Sequence q)
             if (!equalsNoCase(oldName, q.name))
                 eraseObject(kSeqDef, it->name);
             putObject(kSeqDef, q.name, 'S', q.ownerTable, q.id, encodeSequence(q));
-            *it = std::move(q);
+            if (it.use_count() > 1)
+                it = std::make_shared<Sequence>(std::move(q));
+            else
+                *it = std::move(q);
             return;
         }
     }
@@ -606,7 +613,7 @@ void Catalog::addType(UserType t)
 {
     Schema& s = edit();
     putObject(kTypeDef, t.name, t.isEnum ? 'E' : 'D', std::string_view(), t.id, encodeType(t));
-    s.types.push_back(std::make_unique<UserType>(std::move(t)));
+    s.types.push_back(std::make_shared<UserType>(std::move(t)));
     s.settle();
 }
 
@@ -631,7 +638,10 @@ void Catalog::replaceType(std::string_view oldName, UserType t)
             if (!equalsNoCase(oldName, t.name))
                 eraseObject(kTypeDef, it->name);
             putObject(kTypeDef, t.name, t.isEnum ? 'E' : 'D', std::string_view(), t.id, encodeType(t));
-            *it = std::move(t);
+            if (it.use_count() > 1)
+                it = std::make_shared<UserType>(std::move(t));
+            else
+                *it = std::move(t);
             s.settle();
             return;
         }
@@ -682,12 +692,17 @@ void Catalog::replaceTable(std::string_view oldName, Table t)
         if (!equalsNoCase(oldName, t.name)) {
             for (auto& q : s.sequences) {
                 if (equalsNoCase(q->ownerTable, oldName)) {
+                    if (q.use_count() > 1)
+                        q = std::make_shared<Sequence>(*q);
                     q->ownerTable = t.name;
                     putObject(kSeqDef, q->name, 'S', q->ownerTable, q->id, encodeSequence(*q));
                 }
             }
         }
-        *p = std::move(t);
+        if (p.use_count() > 1)
+            p = std::make_shared<Table>(std::move(t));
+        else
+            *p = std::move(t);
         break;
     }
     s.settle();
@@ -703,7 +718,10 @@ void Catalog::replaceIndex(std::string_view oldName, Index ix)
         ix.id = p->id;
         ix.entriesDb = p->entriesDb;
         putObject(kObject, ix.name, 'i', ix.table, ix.id, ix.sql);
-        *p = std::move(ix);
+        if (p.use_count() > 1)
+            p = std::make_shared<Index>(std::move(ix));
+        else
+            *p = std::move(ix);
         break;
     }
     s.settle();
@@ -718,7 +736,10 @@ void Catalog::replaceView(std::string_view oldName, View v)
         eraseObject(kObject, oldName);
         v.id = p->id;
         putObject(kObject, v.name, 'v', v.name, v.id, v.sql);
-        *p = std::move(v);
+        if (p.use_count() > 1)
+            p = std::make_shared<View>(std::move(v));
+        else
+            *p = std::move(v);
         break;
     }
 }
@@ -732,7 +753,10 @@ void Catalog::replaceTrigger(std::string_view oldName, Trigger t)
         eraseObject(kTrigger, oldName);
         t.id = p->id;
         putObject(kTrigger, t.name, 'g', t.table, t.id, t.sql);
-        *p = std::move(t);
+        if (p.use_count() > 1)
+            p = std::make_shared<Trigger>(std::move(t));
+        else
+            *p = std::move(t);
         break;
     }
 }
@@ -883,7 +907,7 @@ void Catalog::committed(std::uint64_t txnid)
         cache_->catalogSeen = true;
     }
     if (cache_->schema == schema_)
-        cache_->validAtTxn = txnid;
+        cache_->validAtTxn.store(txnid, std::memory_order_release);
 }
 
 void Catalog::pushLevel(nosql::Txn& child)
@@ -901,6 +925,8 @@ void Catalog::popLevel(bool committedChild)
         if (schema_ != top.schema) {
             schema_ = top.schema;
             edited_ = top.edited;
+            if (schema_)
+                const_cast<Schema&>(*schema_).settle();
         }
         resetCaches();
     }

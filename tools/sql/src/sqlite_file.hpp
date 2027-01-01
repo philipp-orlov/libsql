@@ -74,6 +74,8 @@ private:
     std::vector<SchemaRow> schema_;
     std::string payload_;
     std::vector<sql::Value> record_;
+    std::vector<std::vector<std::uint8_t>> pageStack_;
+    std::vector<std::uint8_t> overflowPage_;
 };
 
 /// Receives each warning: an object that was skipped, and why.

@@ -236,17 +236,22 @@ std::size_t arenaBlockSize() noexcept;
 
 struct ResultColumn
 {
+    /// Typed parse: `* EXCLUDE (a, b)`, `* REPLACE (e AS a)`, `* RENAME (a AS b)`, and `* [NOT] LIKE 'a%'`: a Like without lhs.
+    struct StarModifiers
+    {
+        std::vector<std::string> exclude;
+        std::vector<std::pair<std::string, ExprPtr>> replace;
+        std::vector<std::pair<std::string, std::string>> rename;
+        ExprPtr like;
+    };
     ExprPtr expr;  ///< null for a star
     std::string alias;
-    bool star = false;
     std::string starTable;  ///< `t.*`; empty for a bare `*`
-    /// Typed parse: `* EXCLUDE (a, b)`, `* REPLACE (e AS a)`, `* RENAME (a AS b)`, and `* [NOT] LIKE 'a%'`: a Like without lhs.
-    std::vector<std::string> exclude;
-    std::vector<std::pair<std::string, ExprPtr>> replace;
-    std::vector<std::pair<std::string, std::string>> rename;
-    ExprPtr like;
+    std::unique_ptr<StarModifiers> starMods;
     std::uint32_t begin = 0, end = 0;
+    bool star = false;
 };
+static_assert(sizeof(ResultColumn) <= 96, "ResultColumn exceeded 96-byte budget");
 
 enum class JoinType : std::uint8_t
 {
@@ -654,8 +659,8 @@ struct AlterTableStmt
     std::uint32_t exprBegin = 0, exprEnd = 0;    ///< ... SET DEFAULT expression
     std::string schema, table;
     std::string column, newName;
-    ColumnDef def;
-    TableConstraint constraint;
+    std::unique_ptr<ColumnDef> def;
+    std::unique_ptr<TableConstraint> constraint;
     bool notValid = false;  ///< ADD CONSTRAINT ... NOT VALID: the rows there are not checked
     std::uint32_t defBegin = 0, defEnd = 0;  ///< span of the column definition
     /// PostgreSQL: ADD COLUMN IF NOT EXISTS and DROP COLUMN IF EXISTS do nothing when the column is there, or is not.
@@ -837,6 +842,7 @@ struct StatementNode
     /// The statement writes though its form reads: a SELECT that calls nextval(), a sequence's DDL.
     bool writes = false;
 };
+static_assert(sizeof(StatementNode) <= 320, "StatementNode exceeded 320-byte budget");
 
 /// True for statements that need a write transaction.
 bool mutates(const StatementNode& s) noexcept;

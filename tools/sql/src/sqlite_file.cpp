@@ -257,7 +257,9 @@ void Reader::walk(std::uint32_t number, bool index, int depth, const RowFn& fn)
     // SQLite itself allows 20 levels.
     if (depth > 20)
         damaged("a b-tree is deeper than 20 pages");
-    std::vector<std::uint8_t> page;
+    if (pageStack_.size() <= std::size_t(depth))
+        pageStack_.resize(std::size_t(depth) + 1);
+    std::vector<std::uint8_t>& page = pageStack_[std::size_t(depth)];
     readPage(number, page);
     const std::size_t header = number == 1 ? 100 : 0;
     const std::uint8_t type = page[header];
@@ -312,11 +314,10 @@ void Reader::readPayload(const std::uint8_t* p, const std::uint8_t* end, std::ui
     if (local == size)
         return;
     std::uint32_t next = be32(p + local);
-    std::vector<std::uint8_t> page;
     while (payload_.size() < size) {
-        readPage(next, page);
-        next = be32(page.data());
-        payload_.append(reinterpret_cast<const char*>(page.data()) + 4,
+        readPage(next, overflowPage_);
+        next = be32(overflowPage_.data());
+        payload_.append(reinterpret_cast<const char*>(overflowPage_.data()) + 4,
                         std::size_t(std::min<std::uint64_t>(size - payload_.size(), usable_ - 4)));
     }
 }
@@ -361,12 +362,12 @@ void Reader::decode()
             }
         } else if (type & 1) {
             if (encoding_ == 1)
-                record_.emplace_back(
-                    std::string_view(reinterpret_cast<const char*>(body), std::size_t(size)));
+                record_.push_back(Value::textRef(
+                    std::string_view(reinterpret_cast<const char*>(body), std::size_t(size))));
             else
                 record_.emplace_back(utf8(body, std::size_t(size), encoding_ == 3));
         } else {
-            record_.push_back(Value::blob(body, std::size_t(size)));
+            record_.push_back(Value::blobRef(body, std::size_t(size)));
         }
         body += size;
     }

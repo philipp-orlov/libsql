@@ -468,29 +468,35 @@
     {
         if (!typed_)
             return;
+        auto mods = [&]() -> ResultColumn::StarModifiers& {
+            if (!rc.starMods)
+                rc.starMods = std::make_unique<ResultColumn::StarModifiers>();
+            return *rc.starMods;
+        };
         if (acceptKeyword("EXCLUDE"))
-            oneOrMany([&] { rc.exclude.push_back(name()); });
+            oneOrMany([&] { mods().exclude.push_back(name()); });
         if (acceptKeyword("REPLACE"))
             oneOrMany([&] {
                 ExprPtr e = expr();
                 expectKeyword("AS");
-                rc.replace.emplace_back(name(), std::move(e));
+                mods().replace.emplace_back(name(), std::move(e));
             });
         if (acceptKeyword("RENAME"))
             oneOrMany([&] {
                 std::string from = name();
                 expectKeyword("AS");
-                rc.rename.emplace_back(std::move(from), name());
+                mods().rename.emplace_back(std::move(from), name());
             });
         const bool negated = cur().isKeyword("NOT") && (peek().isKeyword("LIKE") || peek().isKeyword("ILIKE"));
         if (negated)
             ++at_;
         if (cur().isKeyword("LIKE") || cur().isKeyword("ILIKE")) {
-            rc.like = makeExpr(ExprKind::Like);
-            rc.like->op = std::uint8_t(LikeKind::Like);
-            rc.like->negated = negated;
-            rc.like->distinct = take().isKeyword("ILIKE");
-            rc.like->rhs = bitwise();
+            auto& m = mods();
+            m.like = makeExpr(ExprKind::Like);
+            m.like->op = std::uint8_t(LikeKind::Like);
+            m.like->negated = negated;
+            m.like->distinct = take().isKeyword("ILIKE");
+            m.like->rhs = bitwise();
         }
     }
 
@@ -509,11 +515,13 @@
             e->star = true;
             ResultColumn rc;
             starOptions(rc);
-            if (!rc.replace.empty() || !rc.rename.empty() || rc.like)
-                throw Error(ErrorCode::Unsupported, "COLUMNS(*) takes only EXCLUDE");
-            for (const std::string& x : rc.exclude) {
-                e->list.push_back(makeExpr(ExprKind::Column));
-                e->list.back()->name = x;
+            if (rc.starMods) {
+                if (!rc.starMods->replace.empty() || !rc.starMods->rename.empty() || rc.starMods->like)
+                    throw Error(ErrorCode::Unsupported, "COLUMNS(*) takes only EXCLUDE");
+                for (const std::string& x : rc.starMods->exclude) {
+                    e->list.push_back(makeExpr(ExprKind::Column));
+                    e->list.back()->name = x;
+                }
             }
         } else {
             e->list.push_back(expr());

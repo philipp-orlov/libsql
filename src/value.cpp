@@ -5,6 +5,7 @@
 // them.
 
 #include <algorithm>
+#include <charconv>
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
@@ -12,6 +13,7 @@
 #include <cstring>
 #include <limits>
 
+#include "base/encoding.hpp"
 #include "internal/cnumeric.hpp"
 #include "internal/util.hpp"
 #include "sql/sql.hpp"
@@ -245,33 +247,82 @@ std::size_t formatDatetimeIso(Datetime when, char* buf, std::size_t size)
 
 void Value::setBytes(Type t, const char* p, std::size_t n)
 {
+    if (n > 0x7FFFFFFFu)
+        throw Error(ErrorCode::Runtime, "string or blob value exceeds maximum size");
     sub_ = 0;
     if (store_ == kHeap) {
-        if (n <= u_.ext.capacity) {
+        Ext e = readExt();
+        if (n <= e.capacity) {
             if (n)
-                std::memmove(u_.ext.data, p, n);
-            u_.ext.size = n;
+                std::memmove(e.data, p, n);
+            e.data[n] = '\0';
+            e.size = std::uint32_t(n);
+            writeExt(e);
             type_ = t;
             return;
         }
     } else if (n <= kInlineBytes) {
         if (n)
-            std::memmove(u_.inl, p, n);
+            std::memmove(raw_, p, n);
+        raw_[n] = '\0';
         store_ = kInline;
         size_ = std::uint8_t(n);
         type_ = t;
         return;
     }
     // Grows: `p` may lie in the old buffer, so it is freed only after.
-    const std::size_t cap = store_ == kHeap ? std::max(n, u_.ext.capacity * 2) : n;
-    char* fresh = static_cast<char*>(::operator new(cap));
-    std::memcpy(fresh, p, n);
+    const std::size_t oldCap = store_ == kHeap ? std::size_t(readExt().capacity) : 0;
+    const std::size_t cap = std::min<std::size_t>(0x7FFFFFFFu, store_ == kHeap ? std::max(n, oldCap * 2) : n);
+    char* fresh = static_cast<char*>(::operator new(cap + 1));
+    if (n)
+        std::memcpy(fresh, p, n);
+    fresh[n] = '\0';
     release();
     store_ = kHeap;
-    u_.ext.data = fresh;
-    u_.ext.size = n;
-    u_.ext.capacity = cap;
+    writeExt(Ext{fresh, std::uint32_t(n), std::uint32_t(cap)});
     type_ = t;
+}
+
+char* Value::prepareWrite(Type t, std::size_t n)
+{
+    if (n > 0x7FFFFFFFu)
+        throw Error(ErrorCode::Runtime, "string or blob value exceeds maximum size");
+    sub_ = 0;
+    if (store_ == kHeap) {
+        Ext e = readExt();
+        if (n <= e.capacity) {
+            e.data[n] = '\0';
+            e.size = std::uint32_t(n);
+            writeExt(e);
+            type_ = t;
+            return e.data;
+        }
+    } else if (n <= kInlineBytes) {
+        raw_[n] = '\0';
+        store_ = kInline;
+        size_ = std::uint8_t(n);
+        type_ = t;
+        return raw_;
+    }
+    const std::size_t oldCap = store_ == kHeap ? std::size_t(readExt().capacity) : 0;
+    const std::size_t cap = std::min<std::size_t>(0x7FFFFFFFu, store_ == kHeap ? std::max(n, oldCap * 2) : n);
+    char* fresh = static_cast<char*>(::operator new(cap + 1));
+    fresh[n] = '\0';
+    release();
+    store_ = kHeap;
+    writeExt(Ext{fresh, std::uint32_t(n), std::uint32_t(cap)});
+    type_ = t;
+    return fresh;
+}
+
+char* Value::resetText(std::size_t n)
+{
+    return prepareWrite(Type::Text, n);
+}
+
+std::byte* Value::resetBlob(std::size_t n)
+{
+    return reinterpret_cast<std::byte*>(prepareWrite(Type::Blob, n));
 }
 
 // Out of line and never inlined: GCC cannot tell which member of the union a
@@ -287,11 +338,10 @@ void Value::freeBytes(char* p) noexcept
 void Value::copyFrom(const Value& other)
 {
     if (other.type_ == Type::Text || other.type_ == Type::Blob) {
-        u_.i = 0;
         const std::string_view b = other.bytes();
         setBytes(other.type_, b.data(), b.size());
     } else {
-        u_ = other.u_;
+        std::memcpy(raw_, other.raw_, sizeof raw_);
         type_ = other.type_;
     }
     sub_ = other.sub_;
@@ -304,7 +354,7 @@ void Value::assign(const Value& other)
         setBytes(other.type_, b.data(), b.size());
     } else {
         release();
-        u_ = other.u_;
+        std::memcpy(raw_, other.raw_, sizeof raw_);
         type_ = other.type_;
     }
     sub_ = other.sub_;
@@ -330,10 +380,10 @@ std::string Value::toText() const
     switch (type()) {
         case Type::Null: return std::string();
         case Type::Text: return std::string(bytes());
-        case Type::Integer: return std::to_string(u_.i);
-        case Type::Datetime: return formatDatetime(Datetime{u_.i});
+        case Type::Integer: return std::to_string(readInt());
+        case Type::Datetime: return formatDatetime(Datetime{readInt()});
         case Type::Real: {
-            const double d = u_.r;
+            const double d = readReal();
             // The shortest spelling that reads back as the same double, so
             // exact values stay tidy and inexact ones stay honest.
             char buf[40];
@@ -341,15 +391,8 @@ std::string Value::toText() const
             return std::string(buf, std::size_t(n));
         }
         case Type::Blob: {
-            static const char* kHex = "0123456789abcdef";
             const std::string_view b = bytes();
-            std::string out(b.size() * 2, '\0');
-            for (std::size_t i = 0; i < b.size(); ++i) {
-                const auto byte = static_cast<unsigned char>(b[i]);
-                out[i * 2] = kHex[byte >> 4];
-                out[i * 2 + 1] = kHex[byte & 0x0f];
-            }
-            return out;
+            return base::hexEncode(b.data(), b.size());
         }
     }
     return std::string();
@@ -381,8 +424,8 @@ bool Value::truthy() const noexcept
     switch (type()) {
         case Type::Null: return false;
         case Type::Integer:
-        case Type::Datetime: return u_.i != 0;
-        case Type::Real: return u_.r != 0.0;
+        case Type::Datetime: return readInt() != 0;
+        case Type::Real: return readReal() != 0.0;
         case Type::Text:
         case Type::Blob: return !bytes().empty();
     }
@@ -398,19 +441,34 @@ Value Value::cast(Type target) const
         case Type::Integer:
             switch (type()) {
                 case Type::Real: {
-                    const double d = u_.r;
+                    const double d = readReal();
                     if (!(d >= -9.2233720368547758e18 && d < 9.2233720368547758e18))
                         mismatch("real value is out of INTEGER range");
                     return Value(std::int64_t(d));
                 }
-                case Type::Datetime: return Value(u_.i);
+                case Type::Datetime: return Value(readInt());
                 case Type::Text: {
-                    const std::string s(bytes());
-                    char* end = nullptr;
-                    const long long v = std::strtoll(s.c_str(), &end, 10);
-                    if (end == s.c_str() || *end != '\0')
-                        mismatch("'" + s + "' is not an INTEGER");
-                    return Value(std::int64_t(v));
+                    const std::string_view s = bytes();
+                    std::size_t i = 0;
+                    while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' ||
+                                            s[i] == '\r' || s[i] == '\f' || s[i] == '\v'))
+                        ++i;
+                    const bool neg = i < s.size() && s[i] == '-';
+                    if (i < s.size() && (s[i] == '-' || s[i] == '+'))
+                        ++i;
+                    const char* first = s.data() + i;
+                    const char* last = s.data() + s.size();
+                    std::uint64_t mag = 0;
+                    const auto r = std::from_chars(first, last, mag, 10);
+                    if (r.ec != std::errc() || r.ptr != last || first == last)
+                        mismatch("'" + std::string(s) + "' is not an INTEGER");
+                    if (!neg && mag <= std::uint64_t(std::numeric_limits<std::int64_t>::max()))
+                        return Value(std::int64_t(mag));
+                    if (neg && mag <= (std::uint64_t(1) << 63))
+                        return Value(mag == (std::uint64_t(1) << 63)
+                                         ? std::numeric_limits<std::int64_t>::min()
+                                         : -std::int64_t(mag));
+                    mismatch("'" + std::string(s) + "' is not an INTEGER");
                 }
                 default: break;
             }
@@ -419,13 +477,13 @@ Value Value::cast(Type target) const
         case Type::Real:
             switch (type()) {
                 case Type::Integer:
-                case Type::Datetime: return Value(double(u_.i));
+                case Type::Datetime: return Value(double(readInt()));
                 case Type::Text: {
-                    const std::string s(bytes());
-                    char* end = nullptr;
-                    const double v = internal::parseDouble(s.c_str(), &end);
-                    if (end == s.c_str() || *end != '\0')
-                        mismatch("'" + s + "' is not a REAL");
+                    const std::string_view s = bytes();
+                    std::size_t consumed = 0;
+                    const double v = internal::parseDouble(s, &consumed);
+                    if (consumed == 0 || consumed != s.size())
+                        mismatch("'" + std::string(s) + "' is not a REAL");
                     return Value(v);
                 }
                 default: break;
@@ -434,7 +492,7 @@ Value Value::cast(Type target) const
 
         case Type::Datetime:
             switch (type()) {
-                case Type::Integer: return Value(Datetime{u_.i});
+                case Type::Integer: return Value(Datetime{readInt()});
                 case Type::Text: return Value(parseDatetime(bytes()));
                 default: break;
             }
@@ -464,8 +522,8 @@ bool operator==(const Value& a, const Value& b) noexcept
     switch (a.type_) {
         case Type::Null: return true;
         case Type::Integer:
-        case Type::Datetime: return a.u_.i == b.u_.i;
-        case Type::Real: return a.u_.r == b.u_.r;
+        case Type::Datetime: return a.readInt() == b.readInt();
+        case Type::Real: return a.readReal() == b.readReal();
         case Type::Text:
         case Type::Blob: return a.bytes() == b.bytes();
     }
@@ -506,13 +564,13 @@ int compare(const Value& a, const Value& b) noexcept
         case Type::Null: return 0;
         case Type::Integer:
             if (b.type() == Type::Integer)
-                return cmp3(a.u_.i, b.u_.i);
-            return cmp3(double(a.u_.i), b.u_.r);
+                return cmp3(a.readInt(), b.readInt());
+            return cmp3(double(a.readInt()), b.readReal());
         case Type::Real:
             if (b.type() == Type::Real)
-                return cmp3(a.u_.r, b.u_.r);
-            return cmp3(a.u_.r, double(b.u_.i));
-        case Type::Datetime: return cmp3(a.u_.i, b.u_.i);
+                return cmp3(a.readReal(), b.readReal());
+            return cmp3(a.readReal(), double(b.readInt()));
+        case Type::Datetime: return cmp3(a.readInt(), b.readInt());
         case Type::Text:
         case Type::Blob: return cmp3(a.bytes().compare(b.bytes()), 0);
     }

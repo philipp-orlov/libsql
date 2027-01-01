@@ -283,7 +283,9 @@ public:
     {
         std::lock_guard<std::mutex> lock(mutex_);
         tasks_.push_back(std::move(task));
-        if (tasks_.size() > idle_)
+        // A libnosql store has a single writer slot, so one worker thread suffices
+        // and avoids the unlocked-window thread-spawn race.
+        if (threads_.empty())
             threads_.emplace_back([this] { work(); });
         else
             wake_.notify_one();
@@ -805,7 +807,8 @@ struct Session : std::enable_shared_from_this<Session>
             reply[lastDone + 1] = std::uint8_t(reply[lastDone + 1] & ~kDoneMore);
         request.payload = std::vector<std::uint8_t>();
         auto self = shared_from_this();
-        server.loop.tryPost([self, reply = std::move(reply)]() mutable { self->finished(std::move(reply)); });
+        if (!server.loop.tryPost([self, reply = std::move(reply)]() mutable { self->finished(std::move(reply)); }))
+            server.loop.postControl([self, reply = std::move(reply)]() mutable { self->finished(std::move(reply)); });
     }
 
     /// A DONE token with MORE: execute() takes MORE away from the last one.

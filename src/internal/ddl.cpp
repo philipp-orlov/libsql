@@ -38,7 +38,7 @@ std::size_t storeFor(Session& s, const std::string& schema, bool temp)
         if (!schema.empty() && !equalsNoCase(schema, "temp"))
             error("temporary table name must be unqualified");
         if (!s.stores[1].catalog)
-            s.openTemp(s);
+            s.openTemp(s.openTempArg);
         return 1;
     }
     if (schema.empty())
@@ -47,7 +47,7 @@ std::size_t storeFor(Session& s, const std::string& schema, bool temp)
     if (i < 0)
         error("unknown database " + schema);
     if (i == 1 && !s.stores[1].catalog)
-        s.openTemp(s);
+        s.openTemp(s.openTempArg);
     return std::size_t(i);
 }
 
@@ -1233,7 +1233,7 @@ struct AlterPlan final : ExecPlan
 
         switch (st.action) {
             case A::AddConstraint: {
-                const TableConstraint& tc = st.constraint;
+                const TableConstraint& tc = *st.constraint;
                 std::string text = p->text.substr(st.defBegin, st.defEnd - st.defBegin);
                 if (!tc.name.empty() && (find(tc.name) || cat.findIndex(tc.name)))
                     error("constraint \"" + tc.name + "\" for relation \"" + tableName + "\" already exists");
@@ -1578,7 +1578,7 @@ struct AlterPlan final : ExecPlan
                 return 0;
             }
             case AlterTableStmt::Action::AddColumn: {
-                const ColumnDef& d = st.def;
+                const ColumnDef& d = *st.def;
                 if (t.find(d.name) >= 0 && t.find(d.name) < int(t.columns.size())) {
                     if (st.ifExists)
                         return 0;  // ADD COLUMN IF NOT EXISTS

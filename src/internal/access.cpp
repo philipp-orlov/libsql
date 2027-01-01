@@ -1060,7 +1060,7 @@ bool nextOther(SourceNode& s, Ctx& c)
                 return false;
             const Value* r = rows.row(s.rowIndex);
             for (std::size_t i = 0; i < s.width; ++i)
-                c.slots[s.base + i] = r[i];
+                c.slots[s.base + i].borrow(r[i]);
             if (s.keepRowKey)
                 s.rowKey.assign(reinterpret_cast<const char*>(&s.rowIndex), sizeof s.rowIndex);
             ++s.rowIndex;
@@ -1447,6 +1447,10 @@ void releaseSourceScratch(SourceNode& s, std::size_t retainBytes)
     const std::size_t hashBytes =
         s.hashKeys.memory() +
         (s.hashFirst.capacity() + s.hashLast.capacity() + s.hashNext.capacity()) * sizeof(std::uint32_t);
+    if (s.matchedKeys) {
+        s.matchedKeys->releaseAbove(retainBytes);
+        s.matchedKeys->clear();
+    }
     if (s.cache.capacityBytes() <= retainBytes && hashBytes <= retainBytes)
         return;
     // The cache and the table over it go together; both are rebuilt by the next run.

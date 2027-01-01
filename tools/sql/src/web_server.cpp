@@ -36,40 +36,39 @@ extern "C" {
 extern const char _binary_index_html_gz_start[];
 extern const char _binary_index_html_gz_end[];
 }
+#endif
+#if defined(SQL_EMBEDDED_INDEX_HTML) || (defined(SQL_TOOL_REPORTS) && defined(SQL_EMBEDDED_FONTS))
 #include <zlib.h>
 #endif
 
 namespace sqlweb {
 namespace {
 
-#ifdef SQL_EMBEDDED_INDEX_HTML
-// For the rare client that does not accept gzip; inflated once, on first use.
-const std::string& embeddedIndexPlain()
+#if defined(SQL_EMBEDDED_INDEX_HTML) || (defined(SQL_TOOL_REPORTS) && defined(SQL_EMBEDDED_FONTS))
+// Inflates an embedded gzip asset on demand for clients without Accept-Encoding: gzip,
+// instead of pinning a permanent uncompressed copy in RAM.
+std::string inflateGzip(const char* begin, const char* end)
 {
-    static const std::string plain = [] {
-        z_stream stream{};
-        if (inflateInit2(&stream, 16 + MAX_WBITS) != Z_OK)
-            throw std::runtime_error("cannot initialize zlib");
-        stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(_binary_index_html_gz_start));
-        stream.avail_in =
-            static_cast<uInt>(_binary_index_html_gz_end - _binary_index_html_gz_start);
-        std::string out;
-        char chunk[64 * 1024];
-        int result;
-        do {
-            stream.next_out = reinterpret_cast<Bytef*>(chunk);
-            stream.avail_out = sizeof(chunk);
-            result = inflate(&stream, Z_NO_FLUSH);
-            if (result != Z_OK && result != Z_STREAM_END) {
-                inflateEnd(&stream);
-                throw std::runtime_error("the embedded index.html is not valid gzip");
-            }
-            out.append(chunk, sizeof(chunk) - stream.avail_out);
-        } while (result != Z_STREAM_END);
-        inflateEnd(&stream);
-        return out;
-    }();
-    return plain;
+    z_stream stream{};
+    if (inflateInit2(&stream, 16 + MAX_WBITS) != Z_OK)
+        throw std::runtime_error("cannot initialize zlib");
+    stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(begin));
+    stream.avail_in = static_cast<uInt>(end - begin);
+    std::string out;
+    char chunk[64 * 1024];
+    int result;
+    do {
+        stream.next_out = reinterpret_cast<Bytef*>(chunk);
+        stream.avail_out = sizeof(chunk);
+        result = inflate(&stream, Z_NO_FLUSH);
+        if (result != Z_OK && result != Z_STREAM_END) {
+            inflateEnd(&stream);
+            throw std::runtime_error("embedded asset is not valid gzip");
+        }
+        out.append(chunk, sizeof(chunk) - stream.avail_out);
+    } while (result != Z_STREAM_END);
+    inflateEnd(&stream);
+    return out;
 }
 #endif
 
@@ -264,8 +263,17 @@ struct WebServer::Impl
         // The faces reports are drawn and exported with. The names never change for a version, so they may be cached.
         auto font = [](const char* begin, const char* end) {
             return [begin, end](http::HttpContext& context) {
-                context.header("Cache-Control", "public, max-age=86400").header("Content-Encoding", "gzip").header("X-Content-Type-Options", "nosniff");
-                context.bytes(begin, static_cast<std::size_t>(end - begin), "font/ttf");
+                context.header("Cache-Control", "public, max-age=86400")
+                    .header("Vary", "Accept-Encoding")
+                    .header("X-Content-Type-Options", "nosniff");
+                if (context.request().headers.get("Accept-Encoding").find("gzip") !=
+                    std::string_view::npos) {
+                    context.header("Content-Encoding", "gzip");
+                    context.bytes(begin, static_cast<std::size_t>(end - begin), "font/ttf");
+                } else {
+                    const std::string plain = inflateGzip(begin, end);
+                    context.bytes(plain.data(), plain.size(), "font/ttf");
+                }
             };
         };
         server.onGet("/fonts/LiberationSans-Regular.ttf", font(_binary_LiberationSans_Regular_ttf_gz_start, _binary_LiberationSans_Regular_ttf_gz_end));
@@ -316,7 +324,7 @@ struct WebServer::Impl
     }
 
     // index.html keeps its name across a release, unlike the files it may load, so it is never cached.
-    void serveIndex(http::HttpContext& context) const
+    void serveIndex(http::HttpContext& context, bool headOnly = false) const
     {
         context.header("Cache-Control", "no-cache").header("X-Frame-Options", "DENY");
         context.header("X-Content-Type-Options", "nosniff");
@@ -326,11 +334,20 @@ struct WebServer::Impl
             if (context.request().headers.get("Accept-Encoding").find("gzip") !=
                 std::string_view::npos) {
                 context.header("Content-Encoding", "gzip");
+                if (headOnly) {
+                    context.status(200).header("Content-Type", "text/html; charset=utf-8");
+                    return;
+                }
                 context.bytes(_binary_index_html_gz_start,
                               _binary_index_html_gz_end - _binary_index_html_gz_start,
                               "text/html; charset=utf-8");
             } else {
-                context.text(embeddedIndexPlain(), "text/html; charset=utf-8");
+                if (headOnly) {
+                    context.status(200).header("Content-Type", "text/html; charset=utf-8");
+                    return;
+                }
+                context.text(inflateGzip(_binary_index_html_gz_start, _binary_index_html_gz_end),
+                             "text/html; charset=utf-8");
             }
             return;
         }
@@ -338,6 +355,10 @@ struct WebServer::Impl
         std::ifstream file(options.publicDir + "/index.html", std::ios::binary);
         if (!file) {
             context.status(404).text("Not Found");
+            return;
+        }
+        if (headOnly) {
+            context.status(200).header("Content-Type", "text/html; charset=utf-8");
             return;
         }
         std::ostringstream contents;
@@ -386,14 +407,14 @@ struct WebServer::Impl
     void registerFrontEnd()
     {
         for (const char* path : {"/", "/index.html"}) {
-            server.onGet(path, [this](http::HttpContext& context) { serveIndex(context); });
-            server.onHead(path, [this](http::HttpContext& context) { serveIndex(context); });
+            server.onGet(path, [this](http::HttpContext& context) { serveIndex(context, false); });
+            server.onHead(path, [this](http::HttpContext& context) { serveIndex(context, true); });
         }
 #ifdef SQL_TOOL_REPORTS
         // /reports is the runner alone, for customers (the same page; it looks at its address to decide).
         for (const char* path : {"/reports", "/reports/"}) {
-            server.onGet(path, [this](http::HttpContext& context) { serveIndex(context); });
-            server.onHead(path, [this](http::HttpContext& context) { serveIndex(context); });
+            server.onGet(path, [this](http::HttpContext& context) { serveIndex(context, false); });
+            server.onHead(path, [this](http::HttpContext& context) { serveIndex(context, true); });
         }
 #endif
         // Only a directory named with --public is served: a ./public that happens to sit in the

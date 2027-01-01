@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Functions of the caller's: how a connection finds them, and how the engine calls them.
+#include <atomic>
 #include <mutex>
 #include <unordered_map>
 
@@ -60,6 +61,7 @@ struct Names
     std::mutex mtx;
     std::unordered_map<std::string, int> count;
 };
+std::atomic<std::size_t> gTotalUserFunctions{0};
 
 Names& names()
 {
@@ -73,6 +75,10 @@ void countName(const std::string& name, int by)
     std::lock_guard<std::mutex> lock(n.mtx);
     if ((n.count[name] += by) <= 0)
         n.count.erase(name);
+    if (by > 0)
+        gTotalUserFunctions.fetch_add(std::size_t(by), std::memory_order_release);
+    else
+        gTotalUserFunctions.fetch_sub(std::size_t(-by), std::memory_order_release);
 }
 
 const FunctionDef* findUser(const ConnectionState* conn, std::string_view name, int argc)
@@ -154,6 +160,8 @@ bool removeUserFunction(ConnectionState& conn, std::string_view name, int argc)
 
 bool userFunctionName(std::string_view name)
 {
+    if (gTotalUserFunctions.load(std::memory_order_acquire) == 0)
+        return false;
     Names& n = names();
     std::lock_guard<std::mutex> lock(n.mtx);
     return !n.count.empty() && n.count.count(toLower(name)) != 0;

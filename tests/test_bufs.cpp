@@ -459,8 +459,7 @@ TEST(bufs_row_api_equals_write)
     const std::vector<std::uint8_t> expectedBytes(expected.begin(), expected.end());
 
     BufsWriter byHand;
-    const std::vector<std::string> blank(3);
-    byHand.begin(ResultShape{r.columns(), r.qualifiedColumns(), blank});
+    byHand.begin(ResultShape{r.columns(), r.qualifiedColumns(), r.declaredTypes()});
     for (const Row& row : r)
         CHECK(byHand.row(row.begin(), row.size()));
     byHand.end(r.changes(), r.lastInsertId());
@@ -498,7 +497,7 @@ TEST(bufs_write_equals_exec)
     Stream direct(w1.exec(db, q));
     Stream viaResult(w2.write(db.exec(q)));
     CHECK_EQ(direct.messages.size(), viaResult.messages.size());
-    // The columns' data is identical; only decl_type differs (write() has none).
+    // Both paths preserve declared types identically.
     for (std::size_t c = 0; c < 3; ++c) {
         CHECK(direct.col(c).encoding() == viaResult.col(c).encoding());
         CHECK(direct.col(c).width() == viaResult.col(c).width());
@@ -506,8 +505,8 @@ TEST(bufs_write_equals_exec)
         CHECK_EQ(direct.col(c).u8().size(), viaResult.col(c).u8().size());
     }
     CHECK_EQ(std::string(direct.rs().columns()[0].declType()), std::string("INTEGER"));
-    CHECK_EQ(std::string(viaResult.rs().columns()[0].declType()), std::string());
-    CHECK_EQ(direct.bytes.size() - viaResult.bytes.size(), direct.bytes.size() - viaResult.bytes.size());
+    CHECK_EQ(std::string(viaResult.rs().columns()[0].declType()), std::string("INTEGER"));
+    CHECK(direct.bytes == viaResult.bytes);
 }
 
 namespace {

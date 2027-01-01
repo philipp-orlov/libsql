@@ -530,8 +530,11 @@ private:
         declTypes_.resize(n);
         for (std::size_t i = 0; i < n; ++i)
             declTypes_[i].assign(infos[i].declType());
+        if (same)
+            same = columns_->types == declTypes_;
         if (!same) {
             auto fresh = std::make_shared<ColumnNames>();
+            fresh->types = declTypes_;
             for (std::size_t i = 0; i < n; ++i) {
                 fresh->names.emplace_back(infos[i].name());
                 if (anyQualified)

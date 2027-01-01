@@ -24,8 +24,11 @@
 #include <vector>
 
 #include "internal/catalog.hpp"
+#include "internal/cnumeric.hpp"
+#include "mem/size_class_pool.hpp"
 #include "nosql/nosql.hpp"
 #include "sql/sql.hpp"
+#include "sys/proc.hpp"
 
 struct sqlite3_value
 {
@@ -33,7 +36,9 @@ struct sqlite3_value
     sql::Value own;    ///< sqlite3_value_dup: the copy that v points to
     std::string text;  ///< the value as text, ended by a zero; made when asked for
     bool made = false;
-    std::u16string text16;  ///< the value as UTF-16; made at each call that asks for it
+    std::u16string text16;  ///< the value as UTF-16; cached so text16() + bytes16() never frees the buffer
+    bool made16 = false;
+    int order16 = 0;
 };
 
 struct sqlite3_context
@@ -56,6 +61,7 @@ struct Rows final : sql::ResultConsumer
     std::vector<sql::Value> cells;
     std::vector<std::string> names, declTypes;
     std::size_t columns = 0, count = 0;
+    std::size_t heapBytes = 0;
 
     void begin(const sql::ResultShape& shape) override
     {
@@ -68,8 +74,18 @@ struct Rows final : sql::ResultConsumer
         const std::size_t at = count * columns;
         if (cells.size() < at + columns)
             cells.resize(std::max(at + columns, cells.size() * 2));
-        for (std::size_t i = 0; i < columns; ++i)
+        for (std::size_t i = 0; i < columns; ++i) {
             cells[at + i] = r[i];  // a copy that owns its bytes
+            if (cells[at + i].type() == sql::Type::Text) {
+                const std::size_t n = cells[at + i].text().size();
+                if (n > sql::Value::kInlineBytes)
+                    heapBytes += n;
+            } else if (cells[at + i].type() == sql::Type::Blob) {
+                const std::size_t n = cells[at + i].blob().size();
+                if (n > sql::Value::kInlineBytes)
+                    heapBytes += n;
+            }
+        }
         ++count;
         return true;
     }
@@ -94,6 +110,7 @@ struct sqlite3
     std::vector<sqlite3_stmt*> stmts;
     int callbackCode = 0;  ///< the code a callback asked for: it replaces the code of the error that follows
     std::u16string errMsg16;
+    std::string errMsg16Source;
     void (*updateHook)(void*, int, char const*, char const*, sqlite3_int64) = nullptr;
     void* updateArg = nullptr;
     int (*commitHook)(void*) = nullptr;
@@ -127,6 +144,7 @@ struct sqlite3_stmt
     std::size_t row = 0;  ///< Running: 1 + the index of the current row
     int lastRc = SQLITE_OK;  ///< the extended code of the last run
     std::vector<std::u16string> names16, declTypes16;
+    std::vector<std::uint8_t> names16Made, declTypes16Made;
 };
 
 namespace {
@@ -339,7 +357,7 @@ double realPrefix(const std::string& s)
             j = k;
         }
     }
-    return std::strtod(s.substr(i, j - i).c_str(), nullptr);
+    return sql::internal::parseDouble(s.substr(i, j - i));
 }
 
 sqlite3_int64 int64Of(sqlite3_value& c)
@@ -408,6 +426,7 @@ void pointAtRow(sqlite3_stmt* s)
     for (std::size_t i = 0; i < n; ++i) {
         s->cols[i].v = first + i;
         s->cols[i].made = false;
+        s->cols[i].made16 = false;
     }
 }
 
@@ -416,8 +435,12 @@ void rewind(sqlite3_stmt* s)
     s->state = sqlite3_stmt::Ready;
     s->row = 0;
     s->rows.count = 0;
-    if (s->rows.cells.size() > kCellsKept)
+    if (s->rows.cells.size() > kCellsKept || s->rows.heapBytes > (256u << 10)) {
         std::vector<sql::Value>().swap(s->rows.cells);
+        s->rows.heapBytes = 0;
+    }
+    s->names16Made.clear();
+    s->declTypes16Made.clear();
 }
 
 bool blank(char c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
@@ -862,9 +885,13 @@ const void* text16Of(sqlite3_value* value, int order)
     try {
         if (!value || !value->v || value->v->isNull())
             return nullptr;
+        if (value->made16 && value->order16 == order)
+            return value->text16.c_str();
         value->text16 = toUtf16(textOf(*value));
         if (foreignOrder(order))
             swapBytes(value->text16);
+        value->made16 = true;
+        value->order16 = order;
         return value->text16.c_str();
     } catch (...) {
         return nullptr;
@@ -2182,6 +2209,8 @@ const unsigned char* sqlite3_value_text(sqlite3_value* value)
     try {
         if (!value || !value->v || value->v->isNull())
             return nullptr;
+        if (value->v->type() == sql::Type::Text && value->v->nulTerminated())
+            return reinterpret_cast<const unsigned char*>(value->v->text().data());
         return reinterpret_cast<const unsigned char*>(textOf(*value).c_str());
     } catch (...) {
         return nullptr;
@@ -2721,7 +2750,11 @@ const void* sqlite3_errmsg16(sqlite3* db)
         return kNoMemory;
     Lock lock(db->mtx);
     try {
-        db->errMsg16 = toUtf16(sqlite3_errmsg(db));
+        const char* msg = sqlite3_errmsg(db);
+        if (db->errMsg16Source != msg) {
+            db->errMsg16Source = msg;
+            db->errMsg16 = toUtf16(msg);
+        }
         return db->errMsg16.c_str();
     } catch (...) {
         return kNoMemory;
@@ -2749,10 +2782,17 @@ const void* sqlite3_column_name16(sqlite3_stmt* s, int column)
         return nullptr;
     Lock lock(s->db->mtx);
     try {
-        if (s->names16.size() <= std::size_t(column))
-            s->names16.resize(std::size_t(column) + 1);
-        s->names16[std::size_t(column)] = toUtf16(name);
-        return s->names16[std::size_t(column)].c_str();
+        const std::size_t colCount = std::max(std::size_t(sqlite3_column_count(s)), std::size_t(column) + 1);
+        if (s->names16.size() < colCount) {
+            s->names16.resize(colCount);
+            s->names16Made.resize(colCount, 0);
+        }
+        const std::size_t i = std::size_t(column);
+        if (!s->names16Made[i]) {
+            s->names16[i] = toUtf16(name);
+            s->names16Made[i] = 1;
+        }
+        return s->names16[i].c_str();
     } catch (...) {
         return nullptr;
     }
@@ -2764,10 +2804,17 @@ const void* sqlite3_column_decltype16(sqlite3_stmt* s, int column)
         return nullptr;
     Lock lock(s->db->mtx);
     try {
-        if (s->declTypes16.size() <= std::size_t(column))
-            s->declTypes16.resize(std::size_t(column) + 1);
-        s->declTypes16[std::size_t(column)] = toUtf16(type);
-        return s->declTypes16[std::size_t(column)].c_str();
+        const std::size_t colCount = std::max(std::size_t(sqlite3_column_count(s)), std::size_t(column) + 1);
+        if (s->declTypes16.size() < colCount) {
+            s->declTypes16.resize(colCount);
+            s->declTypes16Made.resize(colCount, 0);
+        }
+        const std::size_t i = std::size_t(column);
+        if (!s->declTypes16Made[i]) {
+            s->declTypes16[i] = toUtf16(type);
+            s->declTypes16Made[i] = 1;
+        }
+        return s->declTypes16[i].c_str();
     } catch (...) {
         return nullptr;
     }
@@ -3050,8 +3097,36 @@ void sqlite3_randomness(int bytes, void* out)
     for (int i = 0; i < bytes; ++i)
         at[i] = static_cast<unsigned char>(engine());
 }
-int sqlite3_release_memory(int) { return 0; }
-int sqlite3_db_release_memory(sqlite3*) { return SQLITE_OK; }
+int sqlite3_release_memory(int)
+{
+    mem::SizeClassPool::global().trim(true);
+    sys::trimHeap();
+    return 0;
+}
+int sqlite3_db_release_memory(sqlite3* db)
+{
+    if (!db)
+        return SQLITE_OK;
+    Lock lock(db->mtx);
+    for (sqlite3_stmt* s : db->stmts) {
+        if (s->state != sqlite3_stmt::Running) {
+            std::vector<sql::Value>().swap(s->rows.cells);
+            s->rows.heapBytes = 0;
+            for (sqlite3_value& v : s->cols) {
+                std::string().swap(v.text);
+                std::u16string().swap(v.text16);
+                v.made = false;
+                v.made16 = false;
+            }
+            s->names16.clear();
+            s->names16Made.clear();
+            s->declTypes16.clear();
+            s->declTypes16Made.clear();
+        }
+    }
+    db->db.releaseMemory();
+    return SQLITE_OK;
+}
 sqlite3_int64 sqlite3_memory_used(void) { return 0; }
 sqlite3_int64 sqlite3_memory_highwater(int) { return 0; }
 sqlite3_int64 sqlite3_soft_heap_limit64(sqlite3_int64) { return 0; }

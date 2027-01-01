@@ -30,13 +30,29 @@ void storedKeyCollation(Collation c)
 }
 
 template <class T>
-const T* findByName(const std::vector<std::unique_ptr<T>>& v, std::string_view name) noexcept
+const T* findByName(const std::vector<std::shared_ptr<T>>& v, std::string_view name) noexcept
 {
     for (const auto& p : v) {
         if (equalsNoCase(p->name, name))
             return p.get();
     }
     return nullptr;
+}
+
+int compareNoCase(std::string_view a, std::string_view b) noexcept
+{
+    const std::size_t n = std::min(a.size(), b.size());
+    for (std::size_t i = 0; i < n; ++i) {
+        unsigned char ca = static_cast<unsigned char>(a[i]);
+        unsigned char cb = static_cast<unsigned char>(b[i]);
+        if (ca >= 'A' && ca <= 'Z')
+            ca = static_cast<unsigned char>(ca + 32);
+        if (cb >= 'A' && cb <= 'Z')
+            cb = static_cast<unsigned char>(cb + 32);
+        if (ca != cb)
+            return ca < cb ? -1 : 1;
+    }
+    return a.size() == b.size() ? 0 : (a.size() < b.size() ? -1 : 1);
 }
 
 /// The text of `e` as it appears in `source` (for stored expressions).
@@ -81,7 +97,13 @@ bool Table::hasGenerated() const noexcept
 
 const Table* Schema::findTable(std::string_view name) const noexcept
 {
-    return findByName(tables, name);
+    auto it = std::lower_bound(tables.begin(), tables.end(), name,
+                               [](const std::shared_ptr<Table>& t, std::string_view n) {
+                                   return compareNoCase(t->name, n) < 0;
+                               });
+    if (it != tables.end() && equalsNoCase((*it)->name, name))
+        return it->get();
+    return nullptr;
 }
 const Index* Schema::findIndex(std::string_view name) const noexcept
 {
@@ -160,21 +182,13 @@ std::shared_ptr<Schema> Schema::clone() const
     s->version = version;
     s->userVersion = userVersion;
     s->applicationId = applicationId;
-    for (const auto& t : tables)
-        s->tables.push_back(std::make_unique<Table>(*t));
-    for (const auto& i : indexes)
-        s->indexes.push_back(std::make_unique<Index>(*i));
-    for (const auto& v : views)
-        s->views.push_back(std::make_unique<View>(*v));
-    for (const auto& t : triggers)
-        s->triggers.push_back(std::make_unique<Trigger>(*t));
-    for (const auto& r : routines)
-        s->routines.push_back(std::make_unique<Routine>(*r));
-    for (const auto& q : sequences)
-        s->sequences.push_back(std::make_unique<Sequence>(*q));
-    for (const auto& t : types)
-        s->types.push_back(std::make_unique<UserType>(*t));
-    s->settle();
+    s->tables = tables;
+    s->indexes = indexes;
+    s->views = views;
+    s->triggers = triggers;
+    s->routines = routines;
+    s->sequences = sequences;
+    s->types = types;
     return s;
 }
 
@@ -187,20 +201,24 @@ std::uint64_t nextSchemaStamp() noexcept
 void Schema::settle()
 {
     std::sort(tables.begin(), tables.end(), [](const auto& a, const auto& b) {
-        return toLower(a->name) < toLower(b->name);
+        return compareNoCase(a->name, b->name) < 0;
     });
     for (std::size_t i = 0; i < tables.size(); ++i) {
+        if (tables[i].use_count() > 1)
+            tables[i] = std::make_shared<Table>(*tables[i]);
         tables[i]->position = unsigned(i);
         tables[i]->indexes.clear();
     }
     for (std::size_t i = 0; i < indexes.size(); ++i) {
+        if (indexes[i].use_count() > 1)
+            indexes[i] = std::make_shared<Index>(*indexes[i]);
         indexes[i]->position = unsigned(i);
-        for (auto& t : tables) {
-            if (equalsNoCase(t->name, indexes[i]->table)) {
-                t->indexes.push_back(indexes[i].get());
-                break;
-            }
-        }
+        auto it = std::lower_bound(tables.begin(), tables.end(), indexes[i]->table,
+                                   [](const std::shared_ptr<Table>& t, std::string_view n) {
+                                       return compareNoCase(t->name, n) < 0;
+                                   });
+        if (it != tables.end() && equalsNoCase((*it)->name, indexes[i]->table))
+            (*it)->indexes.push_back(indexes[i].get());
     }
     // A column whose type names an enum or a domain: it converts to that, and a domain's rules apply to it.
     if constexpr (!kPostgresql)

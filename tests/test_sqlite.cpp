@@ -747,6 +747,148 @@ TEST(aBatchThatDetachesKeepsRunning)
     CHECK_THROWS(db.exec("SELECT v FROM aux.t"), ErrorCode::NoSuchTable);
 }
 
+TEST(savepointDdlRollbackIsolation)
+{
+    tst::Scratch s("sqlite");
+    Database db(s.file());
+    db.exec("BEGIN");
+    db.exec("CREATE TABLE sp_t (x INT)");
+    db.exec("INSERT INTO sp_t VALUES (1)");
+    db.exec("SAVEPOINT s1");
+    db.exec("CREATE TABLE sp_u (y INT)");
+    db.exec("ALTER TABLE sp_t ADD COLUMN z INT");
+    db.exec("ROLLBACK TO s1");
+    db.exec("RELEASE s1");
+    db.exec("COMMIT");
+    CHECK_THROWS(db.exec("SELECT y FROM sp_u"), ErrorCode::NoSuchTable);
+    const Result info = db.exec("PRAGMA table_info(sp_t)");
+    CHECK_EQ(info.size(), std::size_t(1));
+    CHECK_EQ(info[0][1].text(), std::string("x"));
+    CHECK_EQ(tst::only(db.exec("SELECT x FROM sp_t")), std::string("1"));
+}
+
+TEST(indexedForeignKeyParentActions)
+{
+    tst::Scratch s("sqlite");
+    Database db(s.file());
+    db.exec("PRAGMA foreign_keys = ON");
+    db.exec("CREATE TABLE p_res (id INTEGER PRIMARY KEY)");
+    db.exec("CREATE TABLE c_res (id INTEGER PRIMARY KEY, pid INT REFERENCES p_res(id) ON DELETE RESTRICT)");
+    db.exec("CREATE INDEX c_res_pid ON c_res(pid)");
+    db.exec("CREATE TABLE p_cas (id INTEGER PRIMARY KEY)");
+    db.exec("CREATE TABLE c_cas (id INTEGER PRIMARY KEY, pid INT REFERENCES p_cas(id) ON DELETE CASCADE ON UPDATE CASCADE)");
+    db.exec("CREATE INDEX c_cas_pid ON c_cas(pid)");
+    {
+        Transaction t = db.begin();
+        Statement ip1 = db.prepare("INSERT INTO p_res VALUES (?)");
+        Statement ic1 = db.prepare("INSERT INTO c_res VALUES (?, ?)");
+        Statement ip2 = db.prepare("INSERT INTO p_cas VALUES (?)");
+        Statement ic2 = db.prepare("INSERT INTO c_cas VALUES (?, ?)");
+        for (int i = 1; i <= 20; ++i) {
+            ip1.exec(t, {Value(std::int64_t(i))});
+            ip2.exec(t, {Value(std::int64_t(i))});
+        }
+        for (int i = 1; i <= 2000; ++i) {
+            const std::int64_t pid = (i % 20) + 1;
+            ic1.exec(t, {Value(std::int64_t(i)), Value(pid)});
+            ic2.exec(t, {Value(std::int64_t(i)), Value(pid)});
+        }
+        t.commit();
+    }
+    CHECK_THROWS(db.exec("DELETE FROM p_res WHERE id = 5"), ErrorCode::ConstraintViolation);
+    db.exec("UPDATE p_cas SET id = 50 WHERE id = 5");
+    CHECK_EQ(tst::only(db.exec("SELECT COUNT(*) FROM c_cas WHERE pid = 50")), std::string("100"));
+    db.exec("DELETE FROM p_cas WHERE id = 50");
+    CHECK_EQ(tst::only(db.exec("SELECT COUNT(*) FROM c_cas")), std::string("1900"));
+    CHECK_EQ(tst::only(db.exec("PRAGMA integrity_check")), std::string("ok"));
+}
+
+TEST(windowFirstLastNthValueLarge)
+{
+    tst::Scratch s("sqlite");
+    Database db(s.file());
+    db.exec("CREATE TABLE w (id INTEGER PRIMARY KEY, grp INT, v INT)");
+    {
+        Transaction t = db.begin();
+        Statement ins = db.prepare("INSERT INTO w VALUES (?, ?, ?)");
+        for (int i = 1; i <= 5000; ++i)
+            ins.exec(t, {Value(std::int64_t(i)), Value(std::int64_t(i % 10)), Value(std::int64_t(i * 3))});
+        t.commit();
+    }
+    const Result r1 = db.exec(
+        "SELECT first_value(v) OVER (PARTITION BY grp ORDER BY id "
+        "  ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), "
+        "last_value(v) OVER (PARTITION BY grp ORDER BY id "
+        "  ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), "
+        "nth_value(v, 2) OVER (PARTITION BY grp ORDER BY id "
+        "  ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) "
+        "FROM w WHERE grp = 1");
+    CHECK_EQ(r1.size(), std::size_t(500));
+    CHECK_EQ(r1[0][0].integer(), std::int64_t(3));
+    CHECK_EQ(r1[0][1].integer(), std::int64_t(4991 * 3));
+    CHECK_EQ(r1[0][2].integer(), std::int64_t(11 * 3));
+    const Result r2 = db.exec(
+        "SELECT first_value(v) OVER (PARTITION BY grp ORDER BY id "
+        "  ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) "
+        "FROM w WHERE grp = 1 ORDER BY id LIMIT 2");
+    CHECK_EQ(r2[0][0].integer(), std::int64_t(11 * 3));
+    CHECK_EQ(r2[1][0].integer(), std::int64_t(3));
+}
+
+TEST(singleUseCtePushesPredicateDown)
+{
+    tst::Scratch s("sqlite");
+    Database db(s.file());
+    db.exec("CREATE TABLE ct (id INTEGER PRIMARY KEY, k INT, v TEXT)");
+    db.exec("CREATE INDEX ct_k ON ct(k)");
+    {
+        Transaction t = db.begin();
+        Statement ins = db.prepare("INSERT INTO ct VALUES (?, ?, ?)");
+        for (int i = 1; i <= 500; ++i)
+            ins.exec(t, {Value(std::int64_t(i)), Value(std::int64_t(i)), Value("v" + std::to_string(i))});
+        t.commit();
+    }
+    const std::string pushed = tst::flatten(
+        db.exec("EXPLAIN QUERY PLAN WITH c AS (SELECT id, k FROM ct) SELECT id FROM c WHERE k = 42"));
+    CHECK(pushed.find("SEARCH ct") != std::string::npos);
+    CHECK(pushed.find("ct_k") != std::string::npos);
+
+    const std::string mat = tst::flatten(
+        db.exec("EXPLAIN QUERY PLAN WITH c AS MATERIALIZED (SELECT id, k FROM ct) SELECT id FROM c WHERE k = 42"));
+    CHECK(mat.find("SCAN ct") != std::string::npos);
+
+    const Result selfJoin = db.exec(
+        "WITH c AS (SELECT id, k FROM ct) SELECT a.id, b.k FROM c a JOIN c b ON a.id = b.id WHERE a.k = 42");
+    CHECK_EQ(selfJoin.size(), std::size_t(1));
+    CHECK_EQ(selfJoin[0][0].integer(), std::int64_t(42));
+    CHECK_EQ(selfJoin[0][1].integer(), std::int64_t(42));
+}
+
+TEST(statementScopedCustomCollation)
+{
+    tst::Scratch s("sqlite");
+    Database db(s.file());
+    db.createCollation("REVCMP", [](std::string_view a, std::string_view b) {
+        const int c = a.compare(b);
+        return c < 0 ? 1 : (c > 0 ? -1 : 0);
+    });
+    db.exec("CREATE TABLE col_t (s TEXT)");
+    {
+        Transaction t = db.begin();
+        Statement ins = db.prepare("INSERT INTO col_t VALUES (?)");
+        for (int i = 0; i < 2000; ++i)
+            ins.exec(t, {Value("item_" + std::to_string(10000 + i))});
+        t.commit();
+    }
+    for (int run = 0; run < 3; ++run) {
+        const Result ord = db.exec("SELECT s FROM col_t ORDER BY s COLLATE REVCMP LIMIT 2");
+        CHECK_EQ(ord[0][0].text(), std::string("item_11999"));
+        CHECK_EQ(ord[1][0].text(), std::string("item_11998"));
+        const Result grp = db.exec("SELECT s, COUNT(*) FROM col_t GROUP BY s COLLATE REVCMP");
+        CHECK_EQ(grp.size(), std::size_t(2000));
+    }
+}
+
 int main()
 {
     return tst::runAll("sqlite");

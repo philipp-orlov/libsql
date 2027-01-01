@@ -40,6 +40,9 @@ inline void chargeStatement(std::size_t bytes)
         throw Error(ErrorCode::Runtime, "statement memory limit exceeded (PRAGMA hard_heap_limit)");
 }
 
+/// Clears statement-scoped custom collation labels (defined in collation.cpp).
+void clearStatementCollationLabels() noexcept;
+
 /// The outermost statement owns the budget; a statement a trigger runs shares it.
 struct StatementMemoryScope
 {
@@ -53,8 +56,10 @@ struct StatementMemoryScope
     }
     ~StatementMemoryScope()
     {
-        if (owner)
+        if (owner) {
+            clearStatementCollationLabels();
             t_statementMemory = nullptr;
+        }
     }
     StatementMemoryScope(const StatementMemoryScope&) = delete;
     StatementMemoryScope& operator=(const StatementMemoryScope&) = delete;

@@ -3,7 +3,7 @@
 #   <build>/tools/sql/bufs_golden/sql_bufs_golden > tools/sql/ui/src/app/bufs/golden.ts
 add_executable(sql_bufs_golden main.cpp)
 target_include_directories(sql_bufs_golden PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(sql_bufs_golden PRIVATE sql http)
+target_link_libraries(sql_bufs_golden PRIVATE sql)
 set(SQL_GOLDEN_TS ${CMAKE_CURRENT_SOURCE_DIR}/../sql/ui/src/app/bufs/golden.ts)
 # A PostgreSQL build casts a blob to text as \x hex, so its output differs from the committed file by design.
 if(NOT SQL_DIALECT STREQUAL "postgresql")

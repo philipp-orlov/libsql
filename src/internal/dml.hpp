@@ -51,6 +51,7 @@ struct IndexWriter
     /// written; `newIn` false when a partial index leaves the row out.
     std::string newEntry, newFlags;
     bool newIn = false;
+    nosql::Cursor cursor;  ///< cached for uniqueness conflict probes
 };
 
 struct FkParent
@@ -61,6 +62,7 @@ struct FkParent
     std::vector<int> parentColumns;  ///< in the parent, matching fk->columns
     const Index* parentIndex = nullptr;  ///< null when the parent key is its primary key
     bool parentIsRowid = false;
+    nosql::Cursor cursor;  ///< cached for parent index existence probes
 };
 
 struct FkChild
@@ -71,6 +73,7 @@ struct FkChild
     std::vector<int> parentColumns;
     TablePlan* plan = nullptr;  ///< the child's writer, for CASCADE / SET NULL
     const Index* childIndex = nullptr;  ///< an index whose leading columns are the FK
+    std::vector<std::uint8_t> childIndexDesc;  ///< per index part, whether descending
 };
 
 struct TablePlan
@@ -104,7 +107,10 @@ struct TablePlan
     /// without any needs no statement transaction and keeps no copy of its rows for them.
     bool fkWork(bool enabled) const noexcept { return enabled && (!fkPlanned || !parents.empty() || !children.empty()); }
     // scratch
-    std::string key, oldKey, payload, entry, probe;
+    std::string key, oldKey, payload, entry, probe, fkKey, fkPrefix;
+    std::vector<std::uint64_t> codeScratch;
+    std::vector<Value> savedRow, upsertValues, fkWant;
+    std::vector<int> changedCols;
     /// Per column: stored as NULL (the rowid alias, virtual generated columns).
     std::vector<std::uint8_t> storedNull;
     std::string flags;  ///< an index entry's value: see entryFor
@@ -206,7 +212,6 @@ private:
     void runTriggerBody(TriggerPlan& tr, TablePlan& tp, Ctx& c);
 
     Planner& planner_;
-    Program& prog_;
     std::map<const Table*, std::unique_ptr<TablePlan>> plans_;
 };
 

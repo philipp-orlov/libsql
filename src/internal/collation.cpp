@@ -4,22 +4,20 @@
 // Collations of the caller's (Database::createCollation, sqlite3_create_collation).
 //
 // The engine sorts, groups and joins on keys that compare as bytes, and a caller's collation is only a comparison.
-// So each collation keeps the texts it has seen in its own order, and gives each of them a label: a byte string
-// whose order among the labels is the order of the texts. A label never changes, and a new one always fits
-// between its neighbors, so the keys made earlier stay right. Texts that compare equal share a label.
-//
-// The labels live as long as the registration and are not stored: a custom collation cannot order an index or a key
-// (schema.cpp refuses that, or keeps such an index in byte order).
+// Each thread keeps a statement-scoped map of seen texts to order-preserving byte labels, charged to StatementMemory
+// and cleared when the outermost statement ends — avoiding unbounded process-global retention and global atomic
+// contention on every comparison.
 #include <array>
 #include <atomic>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <vector>
 
-#include "sql/error.hpp"
-
+#include "internal/flat_hash.hpp"
 #include "internal/types.hpp"
 #include "internal/util.hpp"
+#include "sql/error.hpp"
 
 namespace sql::internal {
 
@@ -42,10 +40,7 @@ void appendDigit(std::string& label, std::uint64_t d)
         label.push_back(char(d >> shift));
 }
 
-/// A label above lo and below hi (lo null: no lower bound; hi null: no upper bound). A label is a row of 8-byte
-/// numbers, most significant byte first, so labels order as their bytes do. The new label takes the middle of the
-/// gap. In a run of texts that arrive in ascending (run > 0) or descending (run < 0) order it stays near the
-/// neighbor it follows, so that a long run does not halve the gap at each text.
+/// A label above lo and below hi (lo null: no lower bound; hi null: no upper bound).
 std::string between(const std::string* lo, const std::string* hi, int run)
 {
     std::string out;
@@ -64,64 +59,26 @@ std::string between(const std::string* lo, const std::string* hi, int run)
         }
         appendDigit(out, a);
         if (a < b)
-            upper = false;  // below hi from here on, whatever follows
+            upper = false;
     }
 }
 
-struct Custom
+int safeCompare(const CollationFn& fn, std::string_view a, std::string_view b) noexcept
 {
-    explicit Custom(CollationFn f) : fn(std::move(f)), labels(Less{this}) {}
-
-    int compare(std::string_view a, std::string_view b) const noexcept
-    {
-        try {
-            const int r = fn(a, b);
-            return r < 0 ? -1 : (r > 0 ? 1 : 0);
-        } catch (...) {
-            return 0;  // a comparison has no way to fail
-        }
+    try {
+        const int r = fn(a, b);
+        return r < 0 ? -1 : (r > 0 ? 1 : 0);
+    } catch (...) {
+        return 0;
     }
-
-    struct Less
-    {
-        using is_transparent = void;
-        const Custom* owner;
-        bool operator()(std::string_view a, std::string_view b) const noexcept { return owner->compare(a, b) < 0; }
-    };
-
-    /// The label of s, made on its first use.
-    void key(std::string_view s, std::string& out)
-    {
-        std::lock_guard<std::mutex> lock(mtx);
-        auto at = labels.lower_bound(s);
-        if (at != labels.end() && !labels.key_comp()(s, at->first)) {
-            out = at->second;
-            return;
-        }
-        const std::string* above = at == labels.end() ? nullptr : &at->second;
-        const std::string* below = at == labels.begin() ? nullptr : &std::prev(at)->second;
-        const int run = below && *below == last ? 1 : above && *above == last ? -1 : 0;
-        std::string label = between(below, above, run);
-        last = label;
-        out = label;
-        labels.emplace_hint(at, std::string(s), std::move(label));
-    }
-
-    CollationFn fn;
-    std::mutex mtx;
-    std::map<std::string, std::string, Less> labels;
-    std::string last;  ///< the label made last: tells a run of ordered texts
-};
+}
 
 struct Registry
 {
-    /// Calls inside a comparison now. A replaced collation is freed when this is seen at zero after it was unlinked.
-    std::atomic<int> users{0};
-    std::vector<Custom*> retired;
-    std::mutex mtx;                         ///< for the writers; readers load the pointers
-    std::array<std::string, kSlots> names;  ///< a slot keeps its name for good: schemas and plans hold its number
+    std::mutex mtx;
+    std::array<std::string, kSlots> names;
     std::atomic<std::size_t> used{0};
-    std::array<std::atomic<Custom*>, kSlots> live{};
+    std::array<std::shared_ptr<const CollationFn>, kSlots> live{};
 };
 
 Registry& registry()
@@ -130,34 +87,71 @@ Registry& registry()
     return *r;
 }
 
-struct Use
-{
-    Use() { registry().users.fetch_add(1); }
-    ~Use() { registry().users.fetch_sub(1); }
-};
-
-/// Call with a Use alive.
-Custom* customOf(Collation c) noexcept
+std::shared_ptr<const CollationFn> fnOf(Collation c) noexcept
 {
     const std::size_t slot = std::size_t(c) - 3;
-    return slot < kSlots ? registry().live[slot].load() : nullptr;
+    return slot < kSlots ? std::atomic_load_explicit(&registry().live[slot], std::memory_order_acquire) : nullptr;
 }
 
-/// Takes `old` out of use. Call with the registry locked, after the slot stopped pointing at it.
-void retire(Registry& r, Custom* old)
+struct LocalLabels
 {
-    if (old)
-        r.retired.push_back(old);
-    if (r.users.load() != 0)
-        return;  // a comparison is running: the next change of the registry frees them
-    for (Custom* c : r.retired)
-        delete c;
-    r.retired.clear();
-}
+    struct Less
+    {
+        using is_transparent = void;
+        const CollationFn* fn;
+        bool operator()(std::string_view a, std::string_view b) const noexcept
+        {
+            return safeCompare(*fn, a, b) < 0;
+        }
+    };
+    struct Bucket
+    {
+        std::shared_ptr<const CollationFn> fn;
+        std::map<std::string, std::string, Less> labels;
+        std::string last;
+        explicit Bucket(std::shared_ptr<const CollationFn> f)
+            : fn(std::move(f)), labels(Less{fn.get()})
+        {}
+    };
+    std::array<std::unique_ptr<Bucket>, kSlots> buckets{};
 
+    void key(Collation c, const std::shared_ptr<const CollationFn>& fn, std::string_view s, std::string& out)
+    {
+        const std::size_t slot = std::size_t(c) - 3;
+        if (!buckets[slot] || buckets[slot]->fn.get() != fn.get())
+            buckets[slot] = std::make_unique<Bucket>(fn);
+        Bucket& b = *buckets[slot];
+        auto at = b.labels.lower_bound(s);
+        if (at != b.labels.end() && !b.labels.key_comp()(s, at->first)) {
+            out = at->second;
+            return;
+        }
+        const std::string* above = at == b.labels.end() ? nullptr : &at->second;
+        const std::string* below = at == b.labels.begin() ? nullptr : &std::prev(at)->second;
+        const int run = below && *below == b.last ? 1 : above && *above == b.last ? -1 : 0;
+        std::string label = between(below, above, run);
+        chargeStatement(s.size() + label.size() + 64);
+        b.last = label;
+        out = label;
+        b.labels.emplace_hint(at, std::string(s), std::move(label));
+    }
+
+    void clear() noexcept
+    {
+        for (auto& b : buckets)
+            b.reset();
+    }
+};
+
+thread_local LocalLabels t_labels;
 thread_local int schemaLoads = 0;
 
 }  // namespace
+
+void clearStatementCollationLabels() noexcept
+{
+    t_labels.clear();
+}
 
 void registerCollation(std::string_view name, CollationFn fn)
 {
@@ -172,12 +166,28 @@ void registerCollation(std::string_view name, CollationFn fn)
     while (slot < used && !equalsNoCase(r.names[slot], name))
         ++slot;
     if (slot == used) {
-        if (used == kSlots)
-            throw Error(ErrorCode::Unsupported, "too many collations: a process can register 252 names");
-        r.names[slot] = std::string(name);
-        r.used.store(used + 1, std::memory_order_release);
+        // Reuse an unregistered slot if no schema load is referencing it by number.
+        std::size_t deadSlot = used;
+        if (used == kSlots && schemaLoads == 0) {
+            for (std::size_t i = 0; i < used; ++i) {
+                if (!std::atomic_load_explicit(&r.live[i], std::memory_order_relaxed)) {
+                    deadSlot = i;
+                    break;
+                }
+            }
+        }
+        if (deadSlot < used) {
+            slot = deadSlot;
+            r.names[slot] = std::string(name);
+        } else {
+            if (used == kSlots)
+                throw Error(ErrorCode::Unsupported, "too many collations: a process can register 252 names");
+            r.names[slot] = std::string(name);
+            r.used.store(used + 1, std::memory_order_release);
+        }
     }
-    retire(r, r.live[slot].exchange(new Custom(std::move(fn))));
+    auto fresh = std::make_shared<const CollationFn>(std::move(fn));
+    std::atomic_store_explicit(&r.live[slot], std::move(fresh), std::memory_order_release);
 }
 
 bool unregisterCollation(std::string_view name) noexcept
@@ -185,12 +195,13 @@ bool unregisterCollation(std::string_view name) noexcept
     Registry& r = registry();
     std::lock_guard<std::mutex> lock(r.mtx);
     const std::size_t used = r.used.load(std::memory_order_relaxed);
-    for (std::size_t slot = 0; slot < used; ++slot)
+    for (std::size_t slot = 0; slot < used; ++slot) {
         if (equalsNoCase(r.names[slot], name)) {
-            Custom* old = r.live[slot].exchange(nullptr);
-            retire(r, old);
+            const auto old = std::atomic_exchange_explicit(
+                &r.live[slot], std::shared_ptr<const CollationFn>{}, std::memory_order_release);
             return old != nullptr;
         }
+    }
     return false;
 }
 
@@ -209,12 +220,13 @@ std::optional<Collation> customCollationOfName(std::string_view name)
     Registry& r = registry();
     std::lock_guard<std::mutex> lock(r.mtx);
     const std::size_t used = r.used.load(std::memory_order_relaxed);
-    for (std::size_t slot = 0; slot < used; ++slot)
+    for (std::size_t slot = 0; slot < used; ++slot) {
         if (equalsNoCase(r.names[slot], name)) {
-            if (r.live[slot].load() || schemaLoads > 0)
+            if (std::atomic_load_explicit(&r.live[slot], std::memory_order_relaxed) || schemaLoads > 0)
                 return Collation(slot + 3);
             return std::nullopt;
         }
+    }
     if (schemaLoads == 0 || used == kSlots || name.empty())
         return std::nullopt;
     r.names[used] = std::string(name);
@@ -225,7 +237,8 @@ std::optional<Collation> customCollationOfName(std::string_view name)
 bool collationLive(Collation c) noexcept
 {
     const std::size_t slot = std::size_t(c) - 3;
-    return slot >= kSlots || registry().live[slot].load() != nullptr;
+    return slot >= kSlots ||
+           std::atomic_load_explicit(&registry().live[slot], std::memory_order_acquire) != nullptr;
 }
 
 const char* customCollationName(Collation c) noexcept
@@ -240,27 +253,25 @@ std::vector<std::string> customCollationNames()
     Registry& r = registry();
     const std::size_t used = r.used.load(std::memory_order_acquire);
     std::vector<std::string> out;
-    for (std::size_t slot = 0; slot < used; ++slot)
-        if (r.live[slot].load(std::memory_order_acquire))
+    for (std::size_t slot = 0; slot < used; ++slot) {
+        if (std::atomic_load_explicit(&r.live[slot], std::memory_order_acquire))
             out.push_back(r.names[slot]);
+    }
     return out;
 }
 
 int customCompare(std::string_view a, std::string_view b, Collation c) noexcept
 {
-    const Use use;
-    if (Custom* custom = customOf(c))
-        return custom->compare(a, b);
-    // Unregistered while a schema or a plan still names it: byte order.
+    if (const auto fn = fnOf(c))
+        return safeCompare(*fn, a, b);
     const int r = a.compare(b);
     return r < 0 ? -1 : (r > 0 ? 1 : 0);
 }
 
 void customKey(std::string& out, std::string_view s, Collation c)
 {
-    const Use use;
-    if (Custom* custom = customOf(c))
-        custom->key(s, out);
+    if (const auto fn = fnOf(c))
+        t_labels.key(c, fn, s, out);
     else
         out.assign(s.data(), s.size());
 }

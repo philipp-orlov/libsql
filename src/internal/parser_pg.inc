@@ -2809,7 +2809,7 @@
                     }
                     s.action = AlterTableStmt::Action::AddConstraint;
                     s.defBegin = cur().offset;
-                    s.constraint = tableConstraint();
+                    s.constraint = std::make_unique<TableConstraint>(tableConstraint());
                     s.defEnd = prevEnd();
                     // What only changes how PostgreSQL checks it; NOT VALID leaves the rows there unchecked.
                     for (;;) {
@@ -2827,8 +2827,8 @@
                             break;
                         }
                     }
-                    if (s.notValid && s.constraint.kind != TableConstraint::Kind::Check &&
-                        s.constraint.kind != TableConstraint::Kind::ForeignKey)
+                    if (s.notValid && s.constraint->kind != TableConstraint::Kind::Check &&
+                        s.constraint->kind != TableConstraint::Kind::ForeignKey)
                         throw Error(ErrorCode::Unsupported, "only CHECK and FOREIGN KEY constraints can be NOT VALID");
                     out.push_back(pgNode(std::move(s), begin));
                     continue;
@@ -2837,7 +2837,7 @@
                 s.ifExists = acceptIfNotExists();
                 s.action = AlterTableStmt::Action::AddColumn;
                 s.defBegin = cur().offset;
-                s.def = columnDef();
+                s.def = std::make_unique<ColumnDef>(columnDef());
                 s.defEnd = prevEnd();
             } else if (acceptKeyword("DROP")) {
                 if (acceptKeyword("CONSTRAINT")) {

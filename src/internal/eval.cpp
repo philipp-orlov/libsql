@@ -439,6 +439,21 @@ int compareRows(BinaryOp op, const Expr& l, const Expr& r, Ctx& c, bool nullSafe
 
 void concat(const Value& a, const Value& b, Value& out)
 {
+    if (a.type() == Type::Text && b.type() == Type::Text) {
+        const std::string_view sa = a.text();
+        const std::string_view sb = b.text();
+        if (sa.size() + sb.size() > 0x7FFFFFFFu)
+            throw Error(ErrorCode::Runtime, "string or blob value exceeds maximum size");
+        // Guard against aliasing when &out == &a or &out == &b.
+        if (&out != &a && &out != &b) {
+            char* dst = out.resetText(sa.size() + sb.size());
+            if (!sa.empty())
+                std::memcpy(dst, sa.data(), sa.size());
+            if (!sb.empty())
+                std::memcpy(dst + sa.size(), sb.data(), sb.size());
+            return;
+        }
+    }
     std::string s;
     appendText(a, s);
     appendText(b, s);
@@ -455,7 +470,7 @@ std::uint32_t escapeOf(const Expr& e, Ctx& c, bool& isNull)
         isNull = true;
         return 0;
     }
-    std::string scratch;
+    std::string& scratch = c.fctx->buf;
     const std::string_view s = textOf(v, scratch);
     std::size_t i = 0;
     if (s.empty())
@@ -493,9 +508,8 @@ const Value& evalLike(const Expr& e, Ctx& c)
         const std::size_t z = v.find('\0');
         return z == std::string_view::npos ? v : v.substr(0, z);
     };
-    std::string sx, sp;
-    const std::string_view tx = cstr(textOf(x, sx));
-    const std::string_view tp = cstr(textOf(p, sp));
+    const std::string_view tx = cstr(textOf(x, c.fctx->buf));
+    const std::string_view tp = cstr(textOf(p, c.fctx->buf2));
     if (tp.size() > 50000)
         throw Error(ErrorCode::Runtime, "LIKE or GLOB pattern too complex");
     bool m;
@@ -543,6 +557,36 @@ const Value& evalInList(const Expr& e, Ctx& c)
 const Value& evalInSelect(const Expr& e, Ctx& c)
 {
     SubqueryPlan& s = *e.sub;
+    // Fast path for scalar LHS (the common case): zero std::vector allocations per row.
+    if (e.lhs->kind != ExprKind::RowValue) {
+        const Value& v = eval(*e.lhs, c);
+        runSubquery(s, c);
+        if (s.keys.empty() && !s.hasNull) {
+            setTruth(e.scratch, e.negated);
+            return e.scratch;
+        }
+        if (v.isNull()) {
+            e.scratch.setNull();
+            return e.scratch;
+        }
+        std::string& key = c.fctx->buf2;
+        key.clear();
+        if (s.keyAffinity[0] != Affinity::Blob ||
+            (e.lhs->strictDatetime && v.type() == Type::Text)) {
+            Value conv = v;
+            applyComparisonAffinity(conv, s.keyAffinity[0]);
+            appendKey(key, conv, s.keyCollation[0]);
+        } else {
+            appendKey(key, v, s.keyCollation[0]);
+        }
+        if (s.keys.contains(key))
+            setTruth(e.scratch, !e.negated);
+        else if (s.hasNull)
+            e.scratch.setNull();
+        else
+            setTruth(e.scratch, e.negated);
+        return e.scratch;
+    }
     RowOperand lhs;
     rowOperand(*e.lhs, c, lhs);
     runSubquery(s, c);

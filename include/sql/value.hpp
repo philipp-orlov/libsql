@@ -19,6 +19,12 @@
 
 namespace sql {
 
+namespace internal {
+struct ResultStorage;
+struct ResultBuilder;
+class RowStore;
+}  // namespace internal
+
 /// Storage classes, in the order values of different classes sort in.
 enum class Type : std::uint8_t
 {
@@ -88,27 +94,29 @@ private:
     std::size_t size_ = 0;
 };
 
-/// One cell. Default-constructed cells are NULL.
+/// One 24-byte cell. Default-constructed cells are NULL.
 ///
-/// A TEXT or BLOB cell either owns its bytes or borrows them. Rows handed to
-/// Statement::each and arguments handed to functions may borrow bytes that
-/// live in the database file: such a cell is valid for as long as the row or
-/// the call. Copying a cell always yields one that owns its bytes; moving or
-/// swapping carries a borrow along.
+/// A TEXT or BLOB cell stores its bytes inline (up to 19 bytes, NUL-terminated),
+/// in a heap buffer it owns (NUL-terminated), in an enclosing container's arena
+/// (NUL-terminated, reported as owned), or borrowed (kRef). Copying a cell
+/// always yields one that owns its bytes; moving or swapping carries borrows
+/// and arena links along.
 class Value
 {
 public:
-    Value() noexcept { u_.i = 0; }
+    static constexpr std::size_t kInlineBytes = 19;  ///< +1 trailing '\0' inside raw_[20]
+
+    Value() noexcept = default;
     Value(std::nullptr_t) noexcept : Value() {}
     /// Every integral type, `bool` included, lands in one INTEGER cell.
     template <class T, std::enable_if_t<std::is_integral_v<T>, int> = 0>
     Value(T i) noexcept : type_(Type::Integer)
     {
-        u_.i = std::int64_t(i);
+        writeInt(std::int64_t(i));
     }
-    Value(double d) noexcept : type_(Type::Real) { u_.r = d; }
+    Value(double d) noexcept : type_(Type::Real) { writeReal(d); }
     Value(float d) noexcept : Value(double(d)) {}
-    Value(Datetime d) noexcept : type_(Type::Datetime) { u_.i = d.usec; }
+    Value(Datetime d) noexcept : type_(Type::Datetime) { writeInt(d.usec); }
     Value(std::string_view s) { initBytes(Type::Text, s.data(), s.size()); }
     Value(const std::string& s) : Value(std::string_view(s)) {}
     Value(const char* s) : Value(std::string_view(s ? s : "")) {}
@@ -117,9 +125,8 @@ public:
 
     Value(const Value& other)
     {
-        // A scalar, or text short enough to sit in the cell: the cell itself is the copy.
         if (other.store_ == kInline) {
-            u_ = other.u_;
+            std::memcpy(raw_, other.raw_, sizeof raw_);
             type_ = other.type_;
             sub_ = other.sub_;
             size_ = other.size_;
@@ -128,22 +135,20 @@ public:
         }
     }
     Value(Value&& other) noexcept
-        : u_(other.u_),
-          type_(other.type_),
+        : type_(other.type_),
           store_(other.store_),
           sub_(other.sub_),
           size_(other.size_)
     {
+        std::memcpy(raw_, other.raw_, sizeof raw_);
         other.type_ = Type::Null;
         other.store_ = kInline;
     }
     Value& operator=(const Value& other)
     {
         if (this != &other) {
-            // Nothing to free here and nothing to allocate there: copy the cell. A buffer this
-            // cell owns is kept for the text it may hold next (assign).
             if (store_ != kHeap && other.store_ == kInline) {
-                u_ = other.u_;
+                std::memcpy(raw_, other.raw_, sizeof raw_);
                 type_ = other.type_;
                 store_ = kInline;
                 sub_ = other.sub_;
@@ -158,7 +163,7 @@ public:
     {
         if (this != &other) {
             release();
-            u_ = other.u_;
+            std::memcpy(raw_, other.raw_, sizeof raw_);
             type_ = other.type_;
             store_ = other.store_;
             sub_ = other.sub_;
@@ -193,14 +198,17 @@ public:
     Type type() const noexcept { return type_; }
     bool isNull() const noexcept { return type_ == Type::Null; }
     bool isNumeric() const noexcept { return type_ == Type::Integer || type_ == Type::Real; }
-    /// True for TEXT or BLOB whose bytes this cell does not own.
+    /// True for TEXT or BLOB whose bytes this cell borrows externally (kRef).
     bool borrowed() const noexcept { return store_ == kRef; }
-    /// Makes a borrowing cell own a copy of its bytes; otherwise does nothing.
+    /// True when TEXT or BLOB bytes are guaranteed to have a trailing '\0' at data()[size()].
+    bool nulTerminated() const noexcept { return store_ != kRef; }
+    /// Makes a borrowing or arena-backed cell own a copy of its bytes; otherwise does nothing.
     void own()
     {
-        if (store_ == kRef) {
+        if (store_ == kRef || store_ == kArena) {
+            const Ext e = readExt();
             Value owned;
-            owned.setBytes(type_, u_.ext.data, u_.ext.size);
+            owned.setBytes(type_, e.data, e.size);
             owned.sub_ = sub_;
             swap(owned);
         }
@@ -210,19 +218,19 @@ public:
     std::int64_t integer() const
     {
         if (type_ == Type::Integer)
-            return u_.i;
+            return readInt();
         wrongType(Type::Integer);
     }
     double real() const
     {
         if (type_ == Type::Real)
-            return u_.r;
+            return readReal();
         wrongType(Type::Real);
     }
     Datetime datetime() const
     {
         if (type_ == Type::Datetime)
-            return Datetime{u_.i};
+            return Datetime{readInt()};
         wrongType(Type::Datetime);
     }
     std::string_view text() const
@@ -258,13 +266,14 @@ public:
     std::uint8_t subtype() const noexcept { return sub_; }
     void setSubtype(std::uint8_t s) noexcept { sub_ = s; }
 
-    // --- in-place setters: a cell that already owns a buffer for text or a
-    // blob keeps it, so refilling a row of cells allocates nothing once the
-    // buffers have grown to fit ---
+    // --- in-place setters ---
     /// Exchanges two values, borrows included; nothing is copied.
     void swap(Value& other) noexcept
     {
-        std::swap(u_, other.u_);
+        char tmp[sizeof raw_];
+        std::memcpy(tmp, raw_, sizeof raw_);
+        std::memcpy(raw_, other.raw_, sizeof raw_);
+        std::memcpy(other.raw_, tmp, sizeof raw_);
         std::swap(type_, other.type_);
         std::swap(store_, other.store_);
         std::swap(sub_, other.sub_);
@@ -277,32 +286,45 @@ public:
         sub_ = 0;
         type_ = Type::Null;
     }
+    /// Sets this cell to NULL while retaining any owned heap buffer for the next setText/setBlob.
+    void clearKeepCapacity() noexcept
+    {
+        sub_ = 0;
+        type_ = Type::Null;
+        size_ = 0;
+        if (store_ == kRef || store_ == kArena)
+            store_ = kInline;
+    }
     void setInteger(std::int64_t i) noexcept
     {
         release();
         sub_ = 0;
         type_ = Type::Integer;
-        u_.i = i;
+        writeInt(i);
     }
     void setReal(double d) noexcept
     {
         release();
         sub_ = 0;
         type_ = Type::Real;
-        u_.r = d;
+        writeReal(d);
     }
     void setDatetime(Datetime d) noexcept
     {
         release();
         sub_ = 0;
         type_ = Type::Datetime;
-        u_.i = d.usec;
+        writeInt(d.usec);
     }
     void setText(std::string_view s) { setBytes(Type::Text, s.data(), s.size()); }
     void setBlob(const void* data, std::size_t size)
     {
         setBytes(Type::Blob, static_cast<const char*>(data), size);
     }
+    /// Allocates (or reuses) space for `n` bytes plus a trailing '\0' and returns the writable pointer.
+    char* resetText(std::size_t n);
+    std::byte* resetBlob(std::size_t n);
+
     /// Borrowing setters: the bytes must outlive the cell's use of them.
     void setTextRef(std::string_view s) noexcept { setRef(Type::Text, s.data(), s.size()); }
     void setBlobRef(const void* data, std::size_t size) noexcept
@@ -320,7 +342,7 @@ public:
             setRef(other.type_, b.data(), b.size());
         } else {
             release();
-            u_ = other.u_;
+            std::memcpy(raw_, other.raw_, sizeof raw_);
             type_ = other.type_;
         }
         sub_ = other.sub_;
@@ -336,31 +358,63 @@ public:
     friend int compare(const Value& a, const Value& b) noexcept;
 
 private:
+    friend struct internal::ResultStorage;
+    friend struct internal::ResultBuilder;
+    friend class internal::RowStore;
+
     /// Throws TypeMismatch for a strict accessor asked for `wanted`.
     [[noreturn]] void wrongType(Type wanted) const;
 
-    /// Where TEXT and BLOB bytes are: inside the cell, in a buffer it owns,
-    /// or borrowed. Other classes leave it at kInline.
+    /// Where TEXT and BLOB bytes live. Other classes leave store_ at kInline (or kHeap if retaining capacity).
     enum Store : std::uint8_t
     {
-        kInline,
-        kHeap,
-        kRef,
+        kInline = 0,
+        kHeap = 1,
+        kRef = 2,
+        kArena = 3,
     };
-    static constexpr std::size_t kInlineBytes = 24;
+
+    struct Ext
+    {
+        char* data;
+        std::uint32_t size;
+        std::uint32_t capacity;  ///< kHeap only
+    };
+
+    std::int64_t readInt() const noexcept
+    {
+        std::int64_t v;
+        std::memcpy(&v, raw_, sizeof v);
+        return v;
+    }
+    void writeInt(std::int64_t v) noexcept { std::memcpy(raw_, &v, sizeof v); }
+    double readReal() const noexcept
+    {
+        double v;
+        std::memcpy(&v, raw_, sizeof v);
+        return v;
+    }
+    void writeReal(double v) noexcept { std::memcpy(raw_, &v, sizeof v); }
+    Ext readExt() const noexcept
+    {
+        Ext e;
+        std::memcpy(&e, raw_, sizeof e);
+        return e;
+    }
+    void writeExt(const Ext& e) noexcept { std::memcpy(raw_, &e, sizeof e); }
 
     std::string_view bytes() const noexcept
     {
-        return store_ == kInline ? std::string_view(u_.inl, size_)
-                                 : std::string_view(u_.ext.data, u_.ext.size);
+        if (store_ == kInline)
+            return std::string_view(raw_, size_);
+        const Ext e = readExt();
+        return std::string_view(e.data, e.size);
     }
     void release() noexcept
     {
-        if (store_ != kInline) {
-            if (store_ == kHeap)
-                freeBytes(u_.ext.data);
-            store_ = kInline;
-        }
+        if (store_ == kHeap)
+            freeBytes(readExt().data);
+        store_ = kInline;
     }
     static void freeBytes(char* p) noexcept;
     void setRef(Type t, const char* p, std::size_t n) noexcept
@@ -369,35 +423,30 @@ private:
         sub_ = 0;
         type_ = t;
         store_ = kRef;
-        u_.ext.data = const_cast<char*>(p);
-        u_.ext.size = n;
+        writeExt(Ext{const_cast<char*>(p), std::uint32_t(n), 0});
     }
-    void initBytes(Type t, const char* p, std::size_t n)
+    void setArenaBytes(Type t, char* arenaPtr, std::uint32_t n, std::uint8_t sub) noexcept
     {
-        u_.i = 0;
-        setBytes(t, p, n);
+        release();
+        sub_ = sub;
+        type_ = t;
+        store_ = kArena;
+        writeExt(Ext{arenaPtr, n, 0});
     }
+    void initBytes(Type t, const char* p, std::size_t n) { setBytes(t, p, n); }
     void setBytes(Type t, const char* p, std::size_t n);
+    char* prepareWrite(Type t, std::size_t n);
     void copyFrom(const Value& other);
     void assign(const Value& other);
 
-    union Storage
-    {
-        std::int64_t i;
-        double r;
-        struct
-        {
-            char* data;
-            std::size_t size;
-            std::size_t capacity;  ///< kHeap only
-        } ext;
-        char inl[kInlineBytes];
-    } u_;
+    alignas(8) char raw_[20]{};
     Type type_ = Type::Null;
     std::uint8_t store_ = kInline;
     std::uint8_t sub_ = 0;
     std::uint8_t size_ = 0;  ///< bytes held inline
 };
+
+static_assert(sizeof(Value) == 24, "Value must stay 24 bytes");
 
 /// The subtype JSON functions put on their text results.
 inline constexpr std::uint8_t kJsonSubtype = 'J';

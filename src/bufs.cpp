@@ -18,6 +18,7 @@
 #include <limits>
 #include <string>
 
+#include "base/hash.hpp"
 #include "bufs/bufs.hpp"
 #include "sql/wire/resultset.bufs.hpp"
 
@@ -130,12 +131,8 @@ public:
 private:
     static std::uint32_t hash(std::string_view text) noexcept
     {
-        std::uint32_t h = 2166136261u;
-        for (char c : text) {
-            h ^= std::uint8_t(c);
-            h *= 16777619u;
-        }
-        return h ^ (h >> 15);
+        const std::uint64_t h = base::hashBytes64(text.data(), text.size());
+        return std::uint32_t(h ^ (h >> 32));
     }
     void rehash(const std::uint8_t* arena, std::size_t capacity)
     {
@@ -217,19 +214,26 @@ struct ColumnStage
     void add(const Value& v, const BufsOptions& options)
     {
         const Type t = v.type();
+        const bool trackFull = options.blobPrefix() != 0;
         tags.push_back(std::uint8_t(t));
         switch (t) {
             case Type::Null:
                 words.push_back(0);
                 ++stats.nulls;
-                break;
+                if (dictAlive && !codes.empty())
+                    codes.push_back(0);
+                return;
             case Type::Integer: {
                 const std::int64_t i = v.integer();
                 words.push_back(std::uint64_t(i));
                 ++stats.ints;
                 stats.intLo = std::min(stats.intLo, i);
                 stats.intHi = std::max(stats.intHi, i);
-                break;
+                if (dictAlive) {
+                    dictAlive = false;
+                    codes.clear();
+                }
+                return;
             }
             case Type::Real: {
                 const double d = v.real();
@@ -241,7 +245,11 @@ struct ColumnStage
                     const double back = double(float(d));
                     stats.realsFitFloat = !std::isnan(d) && std::memcmp(&back, &d, 8) == 0;
                 }
-                break;
+                if (dictAlive) {
+                    dictAlive = false;
+                    codes.clear();
+                }
+                return;
             }
             case Type::Datetime: {
                 const std::int64_t us = v.datetime().usec;
@@ -250,6 +258,8 @@ struct ColumnStage
                 stats.dtLo = std::min(stats.dtLo, us);
                 stats.dtHi = std::max(stats.dtHi, us);
                 for (int u = 0; u < 3; ++u) {
+                    if (!stats.dtFirst && !stats.dtDivisible[u])
+                        continue;
                     const std::int64_t r = remainder(us, kUnitMicro[u]);
                     if (stats.dtFirst)
                         stats.dtRem[u] = r;
@@ -257,49 +267,63 @@ struct ColumnStage
                         stats.dtDivisible[u] = false;
                 }
                 stats.dtFirst = false;
-                break;
+                if (dictAlive) {
+                    dictAlive = false;
+                    codes.clear();
+                }
+                return;
             }
             case Type::Text: {
                 const std::string_view text = v.text();
-                append(reinterpret_cast<const std::uint8_t*>(text.data()), text.size(), text.size());
+                append(reinterpret_cast<const std::uint8_t*>(text.data()), text.size(), text.size(), trackFull);
                 ++stats.texts;
                 if (dictAlive) {
-                    const std::uint32_t at = std::uint32_t(arena.size() - text.size());
-                    const std::size_t before = dict.size();
-                    const int code = dict.find(arena.data(), text, at);
-                    if (code < 0) {
+                    if (stats.ints || stats.reals || stats.datetimes || stats.blobs) {
                         dictAlive = false;
                         codes.clear();
                     } else {
-                        if (dict.size() != before)
-                            stats.dictTextBytes += text.size();
-                        codes.push_back(std::uint16_t(code));
+                        if (codes.empty() && stats.nulls > 0)
+                            codes.resize(stats.nulls, 0);
+                        const std::uint32_t at = std::uint32_t(arena.size() - text.size());
+                        const std::size_t before = dict.size();
+                        const int code = dict.find(arena.data(), text, at);
+                        if (code < 0) {
+                            dictAlive = false;
+                            codes.clear();
+                        } else {
+                            if (dict.size() != before)
+                                stats.dictTextBytes += text.size();
+                            codes.push_back(std::uint16_t(code));
+                        }
                     }
                 }
                 return;
             }
             case Type::Blob: {
                 const BlobView b = v.blob();
-                const std::size_t keep = options.blobPrefix() ? std::min(b.size(), options.blobPrefix()) : b.size();
-                append(reinterpret_cast<const std::uint8_t*>(b.data()), keep, b.size());
+                const std::size_t keep = trackFull ? std::min(b.size(), options.blobPrefix()) : b.size();
+                append(reinterpret_cast<const std::uint8_t*>(b.data()), keep, b.size(), trackFull);
                 if (keep < b.size())
                     stats.anyBlobCut = true;
                 ++stats.blobs;
-                break;
+                if (dictAlive) {
+                    dictAlive = false;
+                    codes.clear();
+                }
+                return;
             }
         }
-        if (dictAlive)
-            codes.push_back(0);
     }
 
 private:
-    void append(const std::uint8_t* bytes, std::size_t keep, std::size_t full)
+    void append(const std::uint8_t* bytes, std::size_t keep, std::size_t full, bool trackFull)
     {
         if (arena.size() + keep > 0xFFFFFFFFu)
             throw Error(ErrorCode::Runtime, "result exceeds 4 GiB in one message; use BufsOptions::batchRows");
         arena.insert(arena.end(), bytes, bytes + keep);
         words.push_back(arena.size());
-        fullSizes.push_back(std::uint32_t(std::min<std::size_t>(full, 0xFFFFFFFFu)));
+        if (trackFull)
+            fullSizes.push_back(std::uint32_t(std::min<std::size_t>(full, 0xFFFFFFFFu)));
     }
 };
 
@@ -460,21 +484,40 @@ void pack(wire::Column::Builder cb, const ColumnPlan& p, const ColumnStage& c, s
                       : p.scale == wire::Scale::Second ? std::uint64_t(kUnitMicro[1])
                       : p.scale == wire::Scale::Milli  ? std::uint64_t(kUnitMicro[2])
                                                        : 1;
-            auto delta = [&](std::size_t i) { return tags[i] == null ? std::uint64_t(0) : (words[i] - base) / unit; };
-            switch (p.width) {
-                case wire::Width::U8:
-                    fillList(cb.initU8(n, bufs::uninitialized), n, [&](std::size_t i) { return std::uint8_t(delta(i)); });
-                    break;
-                case wire::Width::U16:
-                    fillList(cb.initU16(n, bufs::uninitialized), n, [&](std::size_t i) { return std::uint16_t(delta(i)); });
-                    break;
-                case wire::Width::U32:
-                    fillList(cb.initU32(n, bufs::uninitialized), n, [&](std::size_t i) { return std::uint32_t(delta(i)); });
-                    break;
-                default:
-                    fillList(cb.initI64(n, bufs::uninitialized), n,
-                             [&](std::size_t i) { return tags[i] == null ? std::int64_t(0) : std::int64_t(words[i]); });
-                    break;
+            if (unit == 1) {
+                auto delta1 = [&](std::size_t i) { return tags[i] == null ? std::uint64_t(0) : words[i] - base; };
+                switch (p.width) {
+                    case wire::Width::U8:
+                        fillList(cb.initU8(n, bufs::uninitialized), n, [&](std::size_t i) { return std::uint8_t(delta1(i)); });
+                        break;
+                    case wire::Width::U16:
+                        fillList(cb.initU16(n, bufs::uninitialized), n, [&](std::size_t i) { return std::uint16_t(delta1(i)); });
+                        break;
+                    case wire::Width::U32:
+                        fillList(cb.initU32(n, bufs::uninitialized), n, [&](std::size_t i) { return std::uint32_t(delta1(i)); });
+                        break;
+                    default:
+                        fillList(cb.initI64(n, bufs::uninitialized), n,
+                                 [&](std::size_t i) { return tags[i] == null ? std::int64_t(0) : std::int64_t(words[i]); });
+                        break;
+                }
+            } else {
+                auto delta = [&](std::size_t i) { return tags[i] == null ? std::uint64_t(0) : (words[i] - base) / unit; };
+                switch (p.width) {
+                    case wire::Width::U8:
+                        fillList(cb.initU8(n, bufs::uninitialized), n, [&](std::size_t i) { return std::uint8_t(delta(i)); });
+                        break;
+                    case wire::Width::U16:
+                        fillList(cb.initU16(n, bufs::uninitialized), n, [&](std::size_t i) { return std::uint16_t(delta(i)); });
+                        break;
+                    case wire::Width::U32:
+                        fillList(cb.initU32(n, bufs::uninitialized), n, [&](std::size_t i) { return std::uint32_t(delta(i)); });
+                        break;
+                    default:
+                        fillList(cb.initI64(n, bufs::uninitialized), n,
+                                 [&](std::size_t i) { return tags[i] == null ? std::int64_t(0) : std::int64_t(words[i]); });
+                        break;
+                }
             }
             break;
         }
@@ -604,9 +647,12 @@ struct BufsWriter::Impl
     {
         begun = true;
         ncols = n.size();
-        names = n;
-        qualified = q;
-        declTypes = d;
+        if (names != n)
+            names = n;
+        if (qualified != q)
+            qualified = q;
+        if (declTypes != d)
+            declTypes = d;
         if (columns.size() < ncols)
             columns.resize(ncols);
         for (std::size_t i = 0; i < ncols; ++i)
@@ -786,8 +832,13 @@ BufsBytes BufsWriter::write(const Result& result)
     Impl& m = *impl_;
     m.reset();
     if (!result.columns().empty()) {
-        const std::vector<std::string> blank(result.columns().size());
-        m.begin(result.columns(), result.qualifiedColumns(), blank);
+        const auto& dt = result.declaredTypes();
+        if (dt.size() == result.columns().size()) {
+            m.begin(result.columns(), result.qualifiedColumns(), dt);
+        } else {
+            const std::vector<std::string> blank(result.columns().size());
+            m.begin(result.columns(), result.qualifiedColumns(), blank);
+        }
         for (const Row& row : result)
             if (!m.addRow(row.begin(), row.size()))
                 break;
@@ -854,17 +905,20 @@ namespace wire {
 sql::Result toResult(const ResultView& view)
 {
     internal::ResultBuilder rb;
-    rb.columns(view.columns(), view.qualifiedColumns());
-    const std::size_t width = view.columns().size();
+    auto cn = std::make_shared<ColumnNames>();
+    cn->names = view.columns();
+    cn->qualified = view.qualifiedColumns();
+    const auto& dt = view.declTypes();
+    if (dt.size() == cn->names.size())
+        cn->types = dt;
+    rb.columns(cn);
+    const std::size_t width = cn->names.size();
+    rb.reserve(std::size_t(view.rowCount()));
+    std::vector<Value> row(width);
     for (std::uint64_t r = 0; r < view.rowCount(); ++r) {
-        std::vector<Value> values;
-        values.reserve(width);
-        for (std::size_t c = 0; c < width; ++c) {
-            Value v = view.value(r, c);
-            v.own();
-            values.push_back(std::move(v));
-        }
-        rb.row(std::move(values));
+        for (std::size_t c = 0; c < width; ++c)
+            row[c] = view.value(r, c);
+        rb.take(row.data(), width);
     }
     rb.changed(view.changes());
     rb.lastInsertId(view.lastInsertId());

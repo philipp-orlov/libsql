@@ -237,13 +237,13 @@ struct Schema
     /// Changes whenever the object is edited (a transaction's DDL edits its
     /// copy in place), so a plan can tell "same object" from "same content".
     std::uint64_t stamp = nextSchemaStamp();
-    std::vector<std::unique_ptr<Table>> tables;
-    std::vector<std::unique_ptr<Index>> indexes;
-    std::vector<std::unique_ptr<View>> views;
-    std::vector<std::unique_ptr<Trigger>> triggers;
-    std::vector<std::unique_ptr<Routine>> routines;
-    std::vector<std::unique_ptr<Sequence>> sequences;
-    std::vector<std::unique_ptr<UserType>> types;
+    std::vector<std::shared_ptr<Table>> tables;
+    std::vector<std::shared_ptr<Index>> indexes;
+    std::vector<std::shared_ptr<View>> views;
+    std::vector<std::shared_ptr<Trigger>> triggers;
+    std::vector<std::shared_ptr<Routine>> routines;
+    std::vector<std::shared_ptr<Sequence>> sequences;
+    std::vector<std::shared_ptr<UserType>> types;
     std::int64_t userVersion = 0;
     std::int64_t applicationId = 0;
 

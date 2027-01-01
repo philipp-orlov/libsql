@@ -105,6 +105,8 @@ struct SqlSocket::Impl
         Clock::time_point started;
         std::atomic<bool> cancelled{false};
         bool timedOut = false;
+        bool finished = false;
+        bool watched = false;
     };
     std::vector<RunState*> running;
     std::thread watchdog;
@@ -112,8 +114,10 @@ struct SqlSocket::Impl
     bool stopWatchdog = false;
     std::mutex joining;  ///< shutdown() may run on two threads at once: only one joins the watchdog
 
-    void startWatchdog()
+    void ensureWatchdogLocked()
     {
+        if (stopWatchdog || watchdog.joinable())
+            return;
         running.reserve(256);
         watchdog = std::thread([this] {
             std::unique_lock<std::mutex> lock(mutex);
@@ -135,6 +139,12 @@ struct SqlSocket::Impl
                 }
             }
         });
+    }
+
+    void startWatchdog()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        ensureWatchdogLocked();
     }
 
     void stop()
@@ -625,11 +635,12 @@ private:
         return options;
     }
 
-    /// Fills the session's params (or named) from the request, borrowing text and blob bytes from it.
+    /// Fills the session's params (or named) from the request, borrowing text and blob bytes from it
+    /// and reusing existing named-parameter key string capacities.
     static void readParams(SessionState& s, ParamList::Reader request)
     {
         s.params.clear();
-        s.named.clear();
+        std::size_t namedCount = 0;
         const auto list = request.list();
         bool anyNamed = false, anyPositional = false;
         for (std::uint32_t i = 0; i < list.size(); ++i) {
@@ -650,11 +661,19 @@ private:
                 s.params.push_back(std::move(v));
             } else {
                 anyNamed = true;
-                s.named.emplace_back(std::string(p.name()), std::move(v));
+                if (namedCount < s.named.size()) {
+                    s.named[namedCount].first.assign(p.name().data(), p.name().size());
+                    s.named[namedCount].second = std::move(v);
+                } else {
+                    s.named.emplace_back(std::string(p.name()), std::move(v));
+                }
+                ++namedCount;
             }
         }
         if (anyNamed && anyPositional)
             throw Error(ErrorCode::InvalidArgument, "named and positional parameters cannot be mixed");
+        if (s.named.size() > namedCount)
+            s.named.erase(s.named.begin() + static_cast<std::ptrdiff_t>(namedCount), s.named.end());
         s.usesNamed = anyNamed;
     }
 
@@ -684,25 +703,62 @@ private:
         Database* handle = s.handle;
         s.run.handle = handle;
         s.run.started = started;
-        s.run.cancelled.store(false);
+        s.run.cancelled.store(false, std::memory_order_relaxed);
         s.run.timedOut = false;
+        const bool hasTimeout = impl_.o.statementTimeout_.count() > 0;
         SessionState* const state = &s;
-        ctx.onCancel([state] {
-            state->run.cancelled.store(true);
-            state->run.handle->interrupt();
-        });
-        {
-            std::lock_guard<std::mutex> lock(impl_.mutex);
-            impl_.running.push_back(&s.run);
-        }
-        impl_.watchdogWake.notify_one();
-        const auto unwatch = [&] {
-            std::lock_guard<std::mutex> lock(impl_.mutex);
-            for (std::size_t i = 0; i < impl_.running.size(); ++i)
-                if (impl_.running[i] == &s.run) {
-                    impl_.running.erase(impl_.running.begin() + static_cast<std::ptrdiff_t>(i));
-                    break;
+        if (hasTimeout) {
+            {
+                std::lock_guard<std::mutex> lock(impl_.mutex);
+                s.run.finished = false;
+                s.run.watched = true;
+                impl_.ensureWatchdogLocked();
+                impl_.running.push_back(&s.run);
+            }
+            impl_.watchdogWake.notify_one();
+            ctx.onCancel([state] {
+                state->run.cancelled.store(true);
+                state->run.handle->interrupt();
+            });
+        } else {
+            s.run.finished = false;
+            s.run.watched = false;
+            SqlSocket::Impl* const imp = &impl_;
+            ctx.onCancel([state, imp] {
+                state->run.cancelled.store(true);
+                state->run.handle->interrupt();
+                bool wake = false;
+                {
+                    std::lock_guard<std::mutex> lock(imp->mutex);
+                    if (!state->run.finished && !state->run.watched) {
+                        state->run.watched = true;
+                        imp->ensureWatchdogLocked();
+                        imp->running.push_back(&state->run);
+                        wake = true;
+                    }
                 }
+                if (wake)
+                    imp->watchdogWake.notify_one();
+            });
+        }
+        const auto unwatch = [&] {
+            if (!hasTimeout && !s.run.cancelled.load(std::memory_order_acquire))
+                return;
+            std::lock_guard<std::mutex> lock(impl_.mutex);
+            s.run.finished = true;
+            if (s.run.watched) {
+                for (std::size_t i = 0; i < impl_.running.size(); ++i)
+                    if (impl_.running[i] == &s.run) {
+                        impl_.running.erase(impl_.running.begin() + static_cast<std::ptrdiff_t>(i));
+                        break;
+                    }
+                s.run.watched = false;
+            }
+        };
+        const auto clearParams = [&] {
+            s.params.clear();
+            for (auto& kv : s.named)
+                kv.second.setNull();
         };
         try {
             readParams(s, params);
@@ -740,8 +796,7 @@ private:
                 txn ? txn->exec(text, s.params, tee) : handle->exec(text, s.params, tee);
             }
             writer.onBatch({});
-            s.params.clear();
-            s.named.clear();
+            clearParams();
             trackSqlTransaction(s, handle);
             if (managed)
                 impl_.o.interceptor_->after(*handle, text, hints, false);
@@ -754,10 +809,9 @@ private:
             } catch (...) {
             }
             writer.onBatch({});
-            s.params.clear();
-            s.named.clear();
-            unwatch();
+            clearParams();
             ctx.onCancel({});
+            unwatch();
             if (interceptorRan)
                 impl_.o.interceptor_->after(*handle, text, hints, true);
             compactIfBig(writer);
@@ -777,8 +831,8 @@ private:
                 throw detail::toRpcError(e);
             }
         }
-        unwatch();
         ctx.onCancel({});
+        unwatch();
         endOf(s, trailer, started, tee.changes, tee.lastInsertId);
         if (!messages.empty()) {
             auto list = trailer.initMessages(messages.size());
@@ -871,7 +925,8 @@ SqlSocket::SqlSocket(Database& db, SqlSocketOptions options) : impl_(std::make_s
     impl_->service = std::make_unique<Service>(*impl_);
     impl_->endpoint = std::make_unique<rpc::Endpoint>(endpointOptions(*impl_));
     impl_->endpoint->add(*impl_->service);
-    impl_->startWatchdog();
+    if (impl_->o.statementTimeout_.count() > 0)
+        impl_->startWatchdog();
 }
 
 SqlSocket::~SqlSocket()

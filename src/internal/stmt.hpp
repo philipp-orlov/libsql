@@ -22,11 +22,8 @@ struct ResultBuilder
     /// columns of the last one (the same statement).
     explicit ResultBuilder(Result& into) : result(into)
     {
-        previous = std::move(into.names_);
+        into.rewindStorage();
         into.names_ = nullptr;
-        for (std::size_t i = into.rows_.size(); i-- > 0;)
-            into.spare_.push_back(std::move(into.rows_[i]));
-        into.rows_.clear();
         into.changes_ = 0;
         into.lastInsertId_ = 0;
     }
@@ -38,7 +35,6 @@ struct ResultBuilder
         auto n = std::make_shared<ColumnNames>();
         n->names = std::move(names);
         n->qualified = std::move(qualified);
-        dropSpares();
         result.names_ = std::move(n);
         announce();
     }
@@ -50,8 +46,6 @@ struct ResultBuilder
             viewNames = &names;
             return;
         }
-        if (names != previous)
-            dropSpares();
         result.names_ = names;
         announce();
     }
@@ -61,7 +55,7 @@ struct ResultBuilder
             add(values.data(), values.size(), true);
             return;
         }
-        result.rows_.push_back(Row(result.names_, Values(std::move(values))));
+        result.appendRow(values.data(), values.size(), true);
     }
     void row(const Value* values, std::size_t count) { add(const_cast<Value*>(values), count, false); }
     /// The same, taking the values: the caller's array is scratch.
@@ -70,6 +64,10 @@ struct ResultBuilder
     /// false once the callback has asked for no more.
     bool visit(Value* values, std::size_t count)
     {
+        if (ownBeforeEach) {
+            for (std::size_t i = 0; i < count; ++i)
+                values[i].own();
+        }
         if ((*each)(RowView(values, count, namesForView())))
             return true;
         stopped = true;
@@ -91,26 +89,18 @@ struct ResultBuilder
     /// The declared types of the columns, when the statement is a SELECT.
     const std::vector<std::string>* declTypes = nullptr;
     bool stopped = false;  ///< the callback asked for no more rows
+    /// True for Statement::each inside a write txn: own only the emitted cells right before the callback.
+    bool ownBeforeEach = false;
     /// The plan's names, which the rows of Statement::each point at (see columns).
     const std::shared_ptr<const ColumnNames>* viewNames = nullptr;
     const std::shared_ptr<const ColumnNames>* namesForView() const noexcept
     {
         return viewNames ? viewNames : &result.names_;
     }
-    std::shared_ptr<const ColumnNames> previous;  ///< the columns of the spares
 
 private:
     bool begun = false;                   ///< the consumer has been told the columns
     std::vector<std::string> blankTypes;  ///< declared types of a statement that has none
-    /// Spare rows only fit the statement whose columns they carry.
-    void dropSpares()
-    {
-        result.spare_.clear();
-        if (result.rows_.empty()) {
-            result.chunks_.clear();
-            result.chunkSize_ = result.chunkFree_ = 0;
-        }
-    }
 
     /// Tells the consumer the columns, once.
     void announce()
@@ -121,8 +111,12 @@ private:
         const ColumnNames& n = *result.names_;
         const std::vector<std::string>* types = declTypes;
         if (!types || types->size() != n.names.size()) {
-            blankTypes.assign(n.names.size(), std::string());
-            types = &blankTypes;
+            if (n.types.size() == n.names.size()) {
+                types = &n.types;
+            } else {
+                blankTypes.assign(n.names.size(), std::string());
+                types = &blankTypes;
+            }
         }
         consumer->begin(ResultShape{n.names, n.qualified, *types});
     }
@@ -136,20 +130,17 @@ private:
             return;
         }
         if (each) {
-            if (!stopped && !(*each)(RowView(values, count, namesForView())))
-                stopped = true;
+            if (!stopped) {
+                if (ownBeforeEach) {
+                    for (std::size_t i = 0; i < count; ++i)
+                        values[i].own();
+                }
+                if (!(*each)(RowView(values, count, namesForView())))
+                    stopped = true;
+            }
             return;
         }
-        std::vector<Row>& spare = result.spare_;
-        if (!spare.empty() && spare.back().values_.size() == count) {
-            result.rows_.push_back(std::move(spare.back()));
-            spare.pop_back();
-            result.rows_.back().values_.refill(values);
-            return;
-        }
-        Row& r = result.rows_.emplace_back();
-        r.names_ = result.names_;
-        r.values_.fill(values, count, move, count > 4 ? result.cells(count) : nullptr);
+        result.appendRow(values, count, move);
     }
 };
 

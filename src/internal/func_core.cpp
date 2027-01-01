@@ -242,25 +242,25 @@ void fnInstr(FuncContext& ctx, int, Args argv, Value& out)
         out.setInteger(at == std::string_view::npos ? 0 : std::int64_t(at) + 1);
         return;
     }
-    // SQLite's instr over the whole values (NULs included): it steps one
-    // byte plus any continuation bytes after it, compares only where a step
-    // starts, and counts the steps.
     std::string a, b;
     const std::string_view hs = textOf(h, a), ns = textOf(n, b);
     (void)ctx;
-    std::int64_t steps = 1;
-    std::size_t pos = 0;
-    while (ns.size() <= hs.size() - pos) {
-        if (hs.compare(pos, ns.size(), ns) == 0) {
-            out.setInteger(steps);
-            return;
-        }
-        ++steps;
-        ++pos;
-        while (pos < hs.size() && (static_cast<unsigned char>(hs[pos]) & 0xc0) == 0x80)
-            ++pos;
+    if (ns.empty()) {
+        out.setInteger(1);
+        return;
     }
-    out.setInteger(0);
+    const std::size_t found = hs.find(ns);
+    if (found == std::string_view::npos) {
+        out.setInteger(0);
+        return;
+    }
+    // Count UTF-8 codepoint starts before the match offset (1-based).
+    std::int64_t steps = 1;
+    for (std::size_t i = 0; i < found; ++i) {
+        if ((static_cast<unsigned char>(hs[i]) & 0xc0) != 0x80)
+            ++steps;
+    }
+    out.setInteger(steps);
 }
 
 void fnLength(FuncContext&, int, Args argv, Value& out)
@@ -322,16 +322,51 @@ void trimImpl(FuncContext& ctx, int argc, Args argv, Value& out, bool left, bool
     // its first NUL, as in SQLite.
     std::string a, b;
     std::string_view s = textOf(*argv[0], a);
-    std::vector<std::string_view> set;
-    if (argc > 1) {
-        const std::string_view chars = cText(*argv[1], b);
-        for (std::size_t i = 0; i < chars.size();) {
-            const std::size_t start = i;
-            utf8Next(chars, i);
-            set.push_back(chars.substr(start, i - start));
+    // Zero-alloc fast path for default single-space trim and ASCII-only charsets.
+    if (argc == 1) {
+        if (left) {
+            while (!s.empty() && s.front() == ' ')
+                s.remove_prefix(1);
         }
-    } else {
-        set.push_back(" ");
+        if (right) {
+            while (!s.empty() && s.back() == ' ')
+                s.remove_suffix(1);
+        }
+        out.setText(s);
+        return;
+    }
+    const std::string_view chars = cText(*argv[1], b);
+    bool allAscii = true;
+    std::uint64_t asciiMask[2] = {0, 0};
+    for (char ch : chars) {
+        const auto u = static_cast<unsigned char>(ch);
+        if (u >= 128) {
+            allAscii = false;
+            break;
+        }
+        asciiMask[u >> 6] |= std::uint64_t(1) << (u & 63);
+    }
+    if (allAscii) {
+        auto inSet = [&](char ch) noexcept {
+            const auto u = static_cast<unsigned char>(ch);
+            return u < 128 && (asciiMask[u >> 6] & (std::uint64_t(1) << (u & 63))) != 0;
+        };
+        if (left) {
+            while (!s.empty() && inSet(s.front()))
+                s.remove_prefix(1);
+        }
+        if (right) {
+            while (!s.empty() && inSet(s.back()))
+                s.remove_suffix(1);
+        }
+        out.setText(s);
+        return;
+    }
+    std::vector<std::string_view> set;
+    for (std::size_t i = 0; i < chars.size();) {
+        const std::size_t start = i;
+        utf8Next(chars, i);
+        set.push_back(chars.substr(start, i - start));
     }
     auto matchesFront = [&](std::string_view x) -> std::size_t {
         for (const std::string_view c : set) {
@@ -450,10 +485,18 @@ void fnRandomblob(FuncContext&, int, Args argv, Value& out)
         n = 1;
     if (n > (1 << 30))
         throw Error(ErrorCode::Runtime, "string or blob too big");
-    std::string bytes(std::size_t(n), '\0');
-    for (char& b : bytes)
-        b = char(rng()());
-    out.setBlob(bytes.data(), bytes.size());
+    std::byte* dst = out.resetBlob(std::size_t(n));
+    std::size_t i = 0;
+    const std::size_t total = std::size_t(n);
+    while (i + 8 <= total) {
+        const std::uint64_t r = rng()();
+        std::memcpy(dst + i, &r, 8);
+        i += 8;
+    }
+    if (i < total) {
+        const std::uint64_t r = rng()();
+        std::memcpy(dst + i, &r, total - i);
+    }
 }
 
 void fnReplace(FuncContext& ctx, int, Args argv, Value& out)

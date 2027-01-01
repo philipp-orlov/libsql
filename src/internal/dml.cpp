@@ -104,7 +104,7 @@ std::uint64_t zig(std::int64_t v)
 
 }  // namespace
 
-Writer::Writer(Planner& planner, Program& prog) : planner_(planner), prog_(prog) {}
+Writer::Writer(Planner& planner, Program&) : planner_(planner) {}
 
 ExprPtr Writer::bindRowExpr(const std::string& sql, TablePlan& tp, std::size_t base, unsigned flags)
 {
@@ -133,7 +133,7 @@ ExprPtr Writer::bindRowExpr(const std::string& sql, TablePlan& tp, std::size_t b
 
 namespace {
 
-[[noreturn]] void domainViolation(const Column& col, std::size_t check)
+[[maybe_unused]] [[noreturn]] void domainViolation(const Column& col, std::size_t check)
 {
     throw Error(ErrorCode::ConstraintViolation, Constraint::Check,
                 "value for domain " + col.userType->name + " violates check constraint \"" +
@@ -287,11 +287,11 @@ void Writer::planFks(TablePlan& tp)
         fp.store = store;
         if (!parent) {
             fp.parent = nullptr;
-            tp.parents.push_back(fp);
+            tp.parents.push_back(std::move(fp));
             continue;
         }
         resolveParent(fk, *parent, fp);
-        tp.parents.push_back(fp);
+        tp.parents.push_back(std::move(fp));
     }
     for (std::size_t s = 0; s < session.stores.size(); ++s) {
         if (!session.stores[s].catalog)
@@ -310,10 +310,30 @@ void Writer::planFks(TablePlan& tp)
                 for (const Index* ix : child->indexes) {
                     if (ix->parts.size() >= fk.columns.size() && ix->whereSql.empty()) {
                         bool lead = true;
-                        for (std::size_t k = 0; k < fk.columns.size(); ++k)
-                            lead = lead && ix->parts[k].column == fk.columns[k];
+                        for (std::size_t k = 0; k < fk.columns.size() && lead; ++k) {
+                            const IndexPart& part = ix->parts[k];
+                            if (part.column != fk.columns[k] || part.collation != Collation::Binary) {
+                                lead = false;
+                                break;
+                            }
+                            const Affinity childAff = child->columns[std::size_t(fk.columns[k])].affinity;
+                            const int pcol = fc.parentColumns[k];
+                            const Affinity parentAff =
+                                pcol >= 0 && std::size_t(pcol) < t.columns.size()
+                                    ? t.columns[std::size_t(pcol)].affinity
+                                    : Affinity::Integer;
+                            const bool childNum = childAff == Affinity::Integer || childAff == Affinity::Real ||
+                                                  childAff == Affinity::Numeric;
+                            const bool parentNum = parentAff == Affinity::Integer || parentAff == Affinity::Real ||
+                                                   parentAff == Affinity::Numeric;
+                            if (childNum != parentNum || (!childNum && childAff != parentAff))
+                                lead = false;
+                        }
                         if (lead) {
                             fc.childIndex = ix;
+                            fc.childIndexDesc.resize(ix->parts.size());
+                            for (std::size_t k = 0; k < ix->parts.size(); ++k)
+                                fc.childIndexDesc[k] = ix->parts[k].desc ? 1 : 0;
                             break;
                         }
                     }
@@ -530,19 +550,43 @@ bool Writer::writeRow(TablePlan& tp, Ctx& c, const std::string& key, bool unique
 {
     const Table& t = *tp.table;
     const Value* row = c.slots + tp.newBase;
-    std::string& out = tp.payload;
-    out.clear();
-    if (t.payloadRowid())
-        putVarint(out, zig(row[t.columns.size()].integer()));
-    if (tp.storedNull.size() != t.columns.size()) {
-        tp.storedNull.assign(t.columns.size(), 0);
-        for (std::size_t i = 0; i < t.columns.size(); ++i)
+    const std::size_t n = t.columns.size();
+    if (tp.storedNull.size() != n) {
+        tp.storedNull.assign(n, 0);
+        for (std::size_t i = 0; i < n; ++i)
             tp.storedNull[i] = int(i) == t.rowidAlias || t.columns[i].generated == 1;
     }
-    encodeRowInto(out, row, t.columns.size(), tp.storedNull.data());
-    return c.session->catalog(tp.store).rows(t).put(sliceOf(key), sliceOf(out),
-                                                    unique ? nosql::PutMode::InsertUnique
-                                                           : nosql::PutMode::Upsert);
+    constexpr std::size_t kOnStack = 32;
+    std::uint64_t onStack[kOnStack];
+    std::uint64_t* codes = onStack;
+    if (n > kOnStack) {
+        tp.codeScratch.resize(n);
+        codes = tp.codeScratch.data();
+    }
+    std::size_t hdr = 0;
+    const std::size_t recBytes = encodeRowSize(row, n, tp.storedNull.data(), codes, hdr);
+    const bool hasPayloadRowid = t.payloadRowid();
+    const std::uint64_t zrowid = hasPayloadRowid ? zig(row[n].integer()) : 0;
+    const std::size_t prefixBytes = hasPayloadRowid ? varintBytes(zrowid) : 0;
+    const std::size_t totalBytes = prefixBytes + recBytes;
+    const nosql::Db& db = c.session->catalog(tp.store).rows(t);
+    nosql::WritableSlice ws;
+    if (unique) {
+        try {
+            ws = db.reserve(sliceOf(key), totalBytes, nosql::PutMode::InsertUnique);
+        } catch (const nosql::Error& e) {
+            if (e.code() == nosql::ErrorCode::KeyExists)
+                return false;
+            throw;
+        }
+    } else {
+        ws = db.reserve(sliceOf(key), totalBytes, nosql::PutMode::Upsert);
+    }
+    char* p = reinterpret_cast<char*>(ws.data());
+    if (hasPayloadRowid)
+        p = putVarintTo(p, zrowid);
+    (void)encodeRowTo(p, row, n, codes, hdr);
+    return true;
 }
 
 namespace {
@@ -604,7 +648,9 @@ bool Writer::findConflict(TablePlan& tp, IndexWriter& iw, Ctx& c, const std::str
     if (!entryFor(tp, iw, c, tp.newBase, true, tp.probe, hasNull) || hasNull)
         return false;
     const nosql::Db& db = c.session->catalog(tp.store).entries(*iw.index);
-    nosql::Cursor cur = db.cursor();
+    if (!iw.cursor.boundTo(db))
+        iw.cursor = db.cursor();
+    nosql::Cursor& cur = iw.cursor;
     const nosql::Slice prefix = sliceOf(tp.probe);
     for (bool ok = cur.seek(prefix); ok; ok = cur.next()) {
         const std::string_view k = viewOf(cur.key());
@@ -655,25 +701,76 @@ void Writer::backfill(TablePlan& tp, Ctx& c, const Index& ix)
     if (!iw)
         throw Error(ErrorCode::Internal, "index not planned for backfill");
     Catalog& cat = c.session->catalog(tp.store);
-    const nosql::Db& rows = cat.rows(*tp.table);
+    const Table& t = *tp.table;
+    const nosql::Db& rows = cat.rows(t);
     const nosql::Db& entries = cat.entries(ix);
-    std::vector<std::string> keys;
+    struct StagedEntry
     {
-        nosql::Cursor cur = rows.cursor();
-        for (bool ok = cur.first(); ok; ok = cur.next())
-            keys.emplace_back(viewOf(cur.key()));
-    }
-    std::string other;
-    for (const std::string& key : keys) {
-        if (!loadStored(tp, c, key, tp.newBase))
-            continue;
-        if (ix.unique && findConflict(tp, *iw, c, key, other))
-            throw Error(ErrorCode::ConstraintViolation, Constraint::Unique, indexMessage(*tp.table, ix));
+        std::size_t keyOff;
+        std::uint32_t keyLen;
+        std::uint32_t prefixLen;
+        std::size_t flagOff;
+        std::uint32_t flagLen;
+        bool hasNull;
+    };
+    std::string arena;
+    std::vector<StagedEntry> staged;
+    for (auto [rk, rv] : rows.all()) {
+        std::string_view p = viewOf(rv);
+        std::int64_t rowid = 0;
+        if (t.payloadRowid()) {
+            const std::uint64_t z = getVarint(p);
+            rowid = std::int64_t((z >> 1) ^ (0 - (z & 1)));
+        } else if (t.keyedByRowid()) {
+            std::string_view ks = viewOf(rk);
+            rowid = readRowidKey(ks);
+        }
+        Value* row = c.slots + tp.newBase;
+        const std::size_t have = decodeRowInto(p, row, t.columns.size(), true);
+        for (std::size_t i = have; i < t.columns.size(); ++i) {
+            const Column& col = t.columns[i];
+            if (col.hasDefault && col.defaultConstant)
+                row[i] = col.defaultValue;
+        }
+        if (t.hasRowid()) {
+            row[t.columns.size()].setInteger(rowid);
+            if (t.rowidAlias >= 0)
+                row[t.rowidAlias].setInteger(rowid);
+        }
+        if (tp.anyGenerated)
+            computeGenerated(tp, c, tp.newBase, false, true);
         bool hasNull = false;
         if (!entryFor(tp, *iw, c, tp.newBase, true, tp.entry, hasNull, &tp.flags))
             continue;
-        tp.entry += key;
-        entries.put(sliceOf(tp.entry), sliceOf(tp.flags));
+        const std::uint32_t prefixLen = std::uint32_t(tp.entry.size());
+        const std::string_view rkv = viewOf(rk);
+        const std::size_t keyOff = arena.size();
+        arena.append(tp.entry);
+        arena.append(rkv);
+        const std::uint32_t keyLen = std::uint32_t(arena.size() - keyOff);
+        const std::size_t flagOff = arena.size();
+        arena.append(tp.flags);
+        const std::uint32_t flagLen = std::uint32_t(tp.flags.size());
+        staged.push_back(StagedEntry{keyOff, keyLen, prefixLen, flagOff, flagLen, hasNull});
+    }
+    const char* base = arena.data();
+    std::sort(staged.begin(), staged.end(), [base](const StagedEntry& a, const StagedEntry& b) {
+        return std::string_view(base + a.keyOff, a.keyLen) < std::string_view(base + b.keyOff, b.keyLen);
+    });
+    if (ix.unique) {
+        for (std::size_t i = 1; i < staged.size(); ++i) {
+            const StagedEntry& prev = staged[i - 1];
+            const StagedEntry& cur = staged[i];
+            if (!prev.hasNull && !cur.hasNull && prev.prefixLen == cur.prefixLen &&
+                std::memcmp(base + prev.keyOff, base + cur.keyOff, cur.prefixLen) == 0) {
+                throw Error(ErrorCode::ConstraintViolation, Constraint::Unique, indexMessage(t, ix));
+            }
+        }
+    }
+    const nosql::PutMode mode = entries.empty() ? nosql::PutMode::Append : nosql::PutMode::Upsert;
+    for (const StagedEntry& e : staged) {
+        entries.put(nosql::Slice(base + e.keyOff, e.keyLen),
+                    nosql::Slice(base + e.flagOff, e.flagLen), mode);
     }
 }
 
@@ -980,7 +1077,14 @@ void Writer::fkChildCheck(TablePlan& tp, Ctx& c, std::size_t base, int delta, co
             throw Error(ErrorCode::NoSuchTable, "no such table: main." + fk.parentTable);
         const Table& parent = *fp.parent;
         // Look the parent key up, with the parent columns' affinity applied.
-        std::string key;
+        struct KeyGuard
+        {
+            std::string& dst;
+            std::string buf;
+            explicit KeyGuard(std::string& d) : dst(d), buf(std::move(d)) { buf.clear(); }
+            ~KeyGuard() { buf.clear(); dst = std::move(buf); }
+        } keyGuard(tp.fkKey);
+        std::string& key = keyGuard.buf;
         bool found = false;
         Catalog& pcat = c.session->catalog(fp.store);
         auto childValue = [&](std::size_t k) {
@@ -995,7 +1099,7 @@ void Writer::fkChildCheck(TablePlan& tp, Ctx& c, std::size_t base, int delta, co
                 const Value v = childValue(0);
                 if (v.type() == Type::Integer) {
                     appendRowidKey(key, v.integer());
-                    found = pcat.rows(parent).get(sliceOf(key)).has_value();
+                    found = pcat.rows(parent).contains(sliceOf(key));
                 }
             } else {
                 for (std::size_t i = 0; i < parent.primaryKey.size(); ++i) {
@@ -1004,7 +1108,7 @@ void Writer::fkChildCheck(TablePlan& tp, Ctx& c, std::size_t base, int delta, co
                         ++k;
                     appendKey(key, childValue(k), parent.pkCollation[i], parent.pkDesc[i]);
                 }
-                found = pcat.rows(parent).get(sliceOf(key)).has_value();
+                found = pcat.rows(parent).contains(sliceOf(key));
             }
         } else {
             for (const IndexPart& p : fp.parentIndex->parts) {
@@ -1013,8 +1117,10 @@ void Writer::fkChildCheck(TablePlan& tp, Ctx& c, std::size_t base, int delta, co
                     ++k;
                 appendKey(key, childValue(k), p.collation, p.desc);
             }
-            nosql::Cursor cur = pcat.entries(*fp.parentIndex).cursor();
-            found = cur.seek(sliceOf(key)) && viewOf(cur.key()).substr(0, key.size()) == key;
+            const nosql::Db& pdb = pcat.entries(*fp.parentIndex);
+            if (!fp.cursor.boundTo(pdb))
+                fp.cursor = pdb.cursor();
+            found = fp.cursor.seek(sliceOf(key)) && viewOf(fp.cursor.key()).substr(0, key.size()) == key;
         }
         if (found)
             continue;
@@ -1032,6 +1138,7 @@ std::int64_t Writer::countChildren(FkChild& fc, Ctx& c, std::size_t parentBase, 
     const Table& child = *fc.child;
     const ForeignKey& fk = *fc.fk;
     std::vector<Value> want;
+    want.reserve(fk.columns.size());
     for (std::size_t k = 0; k < fk.columns.size(); ++k) {
         const Value& v = c.slots[parentBase + std::size_t(fc.parentColumns[k])];
         if (v.isNull())
@@ -1041,12 +1148,53 @@ std::int64_t Writer::countChildren(FkChild& fc, Ctx& c, std::size_t parentBase, 
     std::int64_t n = 0;
     TablePlan& cp = *fc.plan;
     Catalog& cat = c.session->catalog(fc.store);
-    nosql::Cursor cur = cat.rows(child).cursor();
-    std::vector<std::string> keys;
-    for (bool ok = cur.first(); ok; ok = cur.next()) {
-        const std::string key(viewOf(cur.key()));
-        if (!loadStored(cp, c, key, cp.oldBase))
-            continue;
+    if (fc.childIndex) {
+        std::string prefix;
+        bool possible = true;
+        for (std::size_t k = 0; k < fk.columns.size(); ++k) {
+            Value cv = want[k];
+            const Affinity childAff = child.columns[std::size_t(fk.columns[k])].affinity;
+            if (childAff == Affinity::Integer || childAff == Affinity::Real || childAff == Affinity::Numeric) {
+                applyComparisonAffinity(cv, Affinity::Numeric);
+                if (cv.type() == Type::Text) {
+                    possible = false;
+                    break;
+                }
+            }
+            appendKey(prefix, cv, Collation::Binary, fc.childIndex->parts[k].desc);
+        }
+        if (possible) {
+            for (auto [ek, ev] : cat.entries(*fc.childIndex).prefix(sliceOf(prefix))) {
+                (void)ek;
+                (void)ev;
+                ++n;
+            }
+            return n;
+        }
+    }
+    for (auto [rk, rv] : cat.rows(child).all()) {
+        std::string_view p = viewOf(rv);
+        std::int64_t rowid = 0;
+        if (child.payloadRowid()) {
+            const std::uint64_t z = getVarint(p);
+            rowid = std::int64_t((z >> 1) ^ (0 - (z & 1)));
+        } else if (child.keyedByRowid()) {
+            std::string_view ks = viewOf(rk);
+            rowid = readRowidKey(ks);
+        }
+        const std::size_t have = decodeRowInto(p, c.slots + cp.oldBase, child.columns.size(), true);
+        for (std::size_t i = have; i < child.columns.size(); ++i) {
+            const Column& col = child.columns[i];
+            if (col.hasDefault && col.defaultConstant)
+                c.slots[cp.oldBase + i] = col.defaultValue;
+        }
+        if (child.hasRowid()) {
+            c.slots[cp.oldBase + child.columns.size()].setInteger(rowid);
+            if (child.rowidAlias >= 0)
+                c.slots[cp.oldBase + std::size_t(child.rowidAlias)].setInteger(rowid);
+        }
+        if (cp.anyGenerated)
+            computeGenerated(cp, c, cp.oldBase, false, true);
         bool match = true;
         for (std::size_t k = 0; k < fk.columns.size() && match; ++k) {
             Value v = c.slots[cp.oldBase + std::size_t(fk.columns[k])];
@@ -1054,12 +1202,11 @@ std::int64_t Writer::countChildren(FkChild& fc, Ctx& c, std::size_t parentBase, 
                 match = false;
                 break;
             }
-            Value p = want[k];
-            match = compareValues(v, p) == 0;
+            Value pval = want[k];
+            match = compareValues(v, pval) == 0;
             if (!match) {
-                Value conv = v;
-                applyComparisonAffinity(conv, Affinity::Numeric);
-                match = compareValues(conv, p) == 0;
+                applyComparisonAffinity(v, Affinity::Numeric);
+                match = compareValues(v, pval) == 0;
             }
         }
         if (match)
@@ -1102,21 +1249,99 @@ void Writer::fkParentActions(TablePlan& tp, Ctx& c, bool isDelete, const std::ve
             if (anyNull)
                 continue;
             Catalog& cat = c.session->catalog(fc.store);
-            nosql::Cursor cur = cat.rows(child).cursor();
-            for (bool ok = cur.first(); ok; ok = cur.next()) {
-                const std::string key(viewOf(cur.key()));
-                if (!loadStored(cp, c, key, cp.oldBase))
-                    continue;
-                bool match = true;
-                for (std::size_t k = 0; k < fk.columns.size() && match; ++k) {
-                    Value v = c.slots[cp.oldBase + std::size_t(fk.columns[k])];
-                    const int pcol = fc.parentColumns[k];
-                    if (std::size_t(pcol) < tp.table->columns.size())
-                        applyComparisonAffinity(v, tp.table->columns[std::size_t(pcol)].affinity);
-                    match = !v.isNull() && compareValues(v, want[k]) == 0;
+            bool usedIndex = false;
+            if (fc.childIndex) {
+                std::string prefix;
+                bool possible = true;
+                for (std::size_t k = 0; k < fk.columns.size(); ++k) {
+                    Value cv = want[k];
+                    const Affinity childAff = child.columns[std::size_t(fk.columns[k])].affinity;
+                    if (childAff == Affinity::Integer || childAff == Affinity::Real || childAff == Affinity::Numeric) {
+                        const int pcol = fc.parentColumns[k];
+                        if (std::size_t(pcol) < tp.table->columns.size())
+                            applyComparisonAffinity(cv, tp.table->columns[std::size_t(pcol)].affinity);
+                        if (cv.type() == Type::Text) {
+                            possible = false;
+                            break;
+                        }
+                    }
+                    appendKey(prefix, cv, Collation::Binary, fc.childIndex->parts[k].desc);
                 }
-                if (match)
-                    keys.push_back(key);
+                if (possible) {
+                    usedIndex = true;
+                    // Build bool array for indexEntryStorageKey without heap allocation for typical indexes.
+                    bool descStack[16];
+                    std::vector<bool> descHeap;
+                    bool* descPtr = descStack;
+                    const std::size_t nparts = fc.childIndex->parts.size();
+                    if (nparts > 16) {
+                        descHeap.resize(nparts);
+                        for (std::size_t i = 0; i < nparts; ++i)
+                            descHeap[i] = fc.childIndexDesc[i] != 0;
+                        descPtr = nullptr;
+                    } else {
+                        for (std::size_t i = 0; i < nparts; ++i)
+                            descStack[i] = fc.childIndexDesc[i] != 0;
+                    }
+                    for (auto [ek, ev] : cat.entries(*fc.childIndex).prefix(sliceOf(prefix))) {
+                        (void)ev;
+                        if (action == FkAction::Restrict) {
+                            throw Error(ErrorCode::ConstraintViolation, Constraint::ForeignKey,
+                                        kPostgresql ? fkMessage(*fc.child, fk, tp.table)
+                                                    : std::string("FOREIGN KEY constraint failed"));
+                        }
+                        std::string_view sk;
+                        if (descPtr) {
+                            sk = indexEntryStorageKey(viewOf(ek), nparts, descPtr);
+                        } else {
+                            sk = viewOf(ek);
+                            skipKeys(sk, nparts);
+                        }
+                        keys.emplace_back(sk);
+                    }
+                }
+            }
+            if (!usedIndex) {
+                for (auto [rk, rv] : cat.rows(child).all()) {
+                    std::string_view p = viewOf(rv);
+                    std::int64_t rowid = 0;
+                    if (child.payloadRowid()) {
+                        const std::uint64_t z = getVarint(p);
+                        rowid = std::int64_t((z >> 1) ^ (0 - (z & 1)));
+                    } else if (child.keyedByRowid()) {
+                        std::string_view ks = viewOf(rk);
+                        rowid = readRowidKey(ks);
+                    }
+                    const std::size_t have = decodeRowInto(p, c.slots + cp.oldBase, child.columns.size(), true);
+                    for (std::size_t i = have; i < child.columns.size(); ++i) {
+                        const Column& col = child.columns[i];
+                        if (col.hasDefault && col.defaultConstant)
+                            c.slots[cp.oldBase + i] = col.defaultValue;
+                    }
+                    if (child.hasRowid()) {
+                        c.slots[cp.oldBase + child.columns.size()].setInteger(rowid);
+                        if (child.rowidAlias >= 0)
+                            c.slots[cp.oldBase + std::size_t(child.rowidAlias)].setInteger(rowid);
+                    }
+                    if (cp.anyGenerated)
+                        computeGenerated(cp, c, cp.oldBase, false, true);
+                    bool match = true;
+                    for (std::size_t k = 0; k < fk.columns.size() && match; ++k) {
+                        Value v = c.slots[cp.oldBase + std::size_t(fk.columns[k])];
+                        const int pcol = fc.parentColumns[k];
+                        if (std::size_t(pcol) < tp.table->columns.size())
+                            applyComparisonAffinity(v, tp.table->columns[std::size_t(pcol)].affinity);
+                        match = !v.isNull() && compareValues(v, want[k]) == 0;
+                    }
+                    if (match) {
+                        if (action == FkAction::Restrict) {
+                            throw Error(ErrorCode::ConstraintViolation, Constraint::ForeignKey,
+                                        kPostgresql ? fkMessage(*fc.child, fk, tp.table)
+                                                    : std::string("FOREIGN KEY constraint failed"));
+                        }
+                        keys.emplace_back(viewOf(rk));
+                    }
+                }
             }
         }
         if (keys.empty())
@@ -1255,20 +1480,37 @@ bool Writer::insert(TablePlan& tp, Ctx& c, Conflict mode, std::vector<UpsertPlan
             return false;
         if (u.where && !holds(u.where, c))
             return false;
-        std::vector<Value> values;
+        struct UpsertScratch
+        {
+            TablePlan& tp;
+            std::vector<Value> values;
+            std::vector<int> changed;
+            explicit UpsertScratch(TablePlan& p)
+                : tp(p), values(std::move(p.upsertValues)), changed(std::move(p.changedCols))
+            {
+                values.clear();
+                changed.clear();
+            }
+            ~UpsertScratch()
+            {
+                values.clear();
+                changed.clear();
+                tp.upsertValues = std::move(values);
+                tp.changedCols = std::move(changed);
+            }
+        } us(tp);
         for (auto& [col, e] : u.set)
-            values.push_back(eval(*e, c));
+            us.values.push_back(eval(*e, c));
         for (std::size_t i = 0; i < t.width(); ++i)
             row[i] = c.slots[tp.oldBase + i];
-        std::vector<int> changed;
         for (std::size_t k = 0; k < u.set.size(); ++k) {
             const int col = u.set[k].first;
-            row[col == int(rs) ? rs : std::size_t(col)] = std::move(values[k]);
+            row[col == int(rs) ? rs : std::size_t(col)] = std::move(us.values[k]);
             if (col == t.rowidAlias)
                 row[rs] = row[col];
-            changed.push_back(col);
+            us.changed.push_back(col);
         }
-        upserted = update(tp, c, mode == Conflict::Default ? Conflict::Abort : mode, existing, &changed);
+        upserted = update(tp, c, mode == Conflict::Default ? Conflict::Abort : mode, existing, &us.changed);
         return false;
     };
     // Under ABORT/FAIL/ROLLBACK a key collision is only an error, so the
@@ -1414,12 +1656,21 @@ bool Writer::update(TablePlan& tp, Ctx& c, Conflict mode, const std::string& old
             return false;
         if (m == Conflict::Replace) {
             // Delete the row that stands in the way, keeping our old values.
-            std::vector<Value> saved(c.slots + tp.oldBase, c.slots + tp.oldBase + t.width());
+            struct SavedGuard
+            {
+                std::vector<Value>& dst;
+                std::vector<Value> buf;
+                explicit SavedGuard(std::vector<Value>& d, const Value* src, std::size_t n) : dst(d), buf(std::move(d))
+                {
+                    buf.assign(src, src + n);
+                }
+                ~SavedGuard() { buf.clear(); dst = std::move(buf); }
+            } saved(tp.savedRow, c.slots + tp.oldBase, t.width());
             const std::string victim = key;
             if (loadStored(tp, c, victim, tp.oldBase))
                 remove(tp, c, victim, c.session->conn->recursiveTriggers, false);
-            for (std::size_t i = 0; i < saved.size(); ++i)
-                c.slots[tp.oldBase + i] = saved[i];
+            for (std::size_t i = 0; i < saved.buf.size(); ++i)
+                c.slots[tp.oldBase + i] = saved.buf[i];
             storageKey(tp, c, tp.newBase, key);
         } else {
             std::vector<int> cols = t.primaryKey;
@@ -1447,12 +1698,21 @@ bool Writer::update(TablePlan& tp, Ctx& c, Conflict mode, const std::string& old
             if (m == Conflict::Ignore)
                 return false;
             if (m == Conflict::Replace) {
-                std::vector<Value> saved(c.slots + tp.oldBase, c.slots + tp.oldBase + t.width());
+                struct SavedGuard
+                {
+                    std::vector<Value>& dst;
+                    std::vector<Value> buf;
+                    explicit SavedGuard(std::vector<Value>& d, const Value* src, std::size_t n) : dst(d), buf(std::move(d))
+                    {
+                        buf.assign(src, src + n);
+                    }
+                    ~SavedGuard() { buf.clear(); dst = std::move(buf); }
+                } saved(tp.savedRow, c.slots + tp.oldBase, t.width());
                 const std::string victim = other;
                 if (loadStored(tp, c, victim, tp.oldBase))
                     remove(tp, c, victim, c.session->conn->recursiveTriggers, false);
-                for (std::size_t i = 0; i < saved.size(); ++i)
-                    c.slots[tp.oldBase + i] = saved[i];
+                for (std::size_t i = 0; i < saved.buf.size(); ++i)
+                    c.slots[tp.oldBase + i] = saved.buf[i];
                 continue;
             }
             conflictError(m, Constraint::Unique, indexMessage(t, *iw.index));
@@ -1499,9 +1759,26 @@ bool Writer::remove(TablePlan& tp, Ctx& c, const std::string& key, bool fireTrig
     const bool triggers = fireTriggers && !tp.triggers.empty();
     // A cascade through a self-referencing key reuses these slots too.
     const bool keep = triggers || tp.fkWork(fkEnabled(c));
-    std::vector<Value> saved;
-    if (keep)
-        saved.assign(c.slots + tp.newBase, c.slots + tp.newBase + t.width());
+    struct SavedGuard
+    {
+        std::vector<Value>& dst;
+        std::vector<Value> buf;
+        bool active;
+        SavedGuard(std::vector<Value>& d, bool k, const Value* src, std::size_t n) : dst(d), active(k)
+        {
+            if (active) {
+                buf = std::move(d);
+                buf.assign(src, src + n);
+            }
+        }
+        ~SavedGuard()
+        {
+            if (active) {
+                buf.clear();
+                dst = std::move(buf);
+            }
+        }
+    } saved(tp.savedRow, keep, c.slots + tp.newBase, t.width());
     if (triggers) {
         for (std::size_t i = 0; i < t.width(); ++i)
             c.slots[tp.newBase + i].setNull();
@@ -1509,7 +1786,7 @@ bool Writer::remove(TablePlan& tp, Ctx& c, const std::string& key, bool fireTrig
                         loadStored(tp, c, key, tp.oldBase);
         if (!go) {
             for (std::size_t i = 0; i < t.width(); ++i)
-                c.slots[tp.newBase + i] = saved[i];
+                c.slots[tp.newBase + i] = saved.buf[i];
             return false;
         }
     }
@@ -1530,7 +1807,7 @@ bool Writer::remove(TablePlan& tp, Ctx& c, const std::string& key, bool fireTrig
         fire(tp, c, TriggerTime::After, TriggerEvent::Delete, nullptr);
     if (keep) {
         for (std::size_t i = 0; i < t.width(); ++i)
-            c.slots[tp.newBase + i] = saved[i];
+            c.slots[tp.newBase + i] = saved.buf[i];
     }
     return true;
 }

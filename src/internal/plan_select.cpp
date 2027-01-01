@@ -1112,6 +1112,9 @@ SubqueryPlan* Planner::planCte(CteDef& d, Scope& scope)
     if (firstRecursive == s.cores.size()) {
         sub->select = planSelect(s, home, d.text, sub);
         sub->width = sub->select->columns;
+        // Single-use non-recursive CTEs (unless explicitly AS MATERIALIZED) can
+        // have outer WHERE / join predicates pushed directly into their scans.
+        sub->exclusive = (d.refs == 1 && d.cte->materialized != 1);
     } else {
         if (firstRecursive == 0)
             error("recursive reference in a subquery: " + d.cte->name);
@@ -2701,7 +2704,203 @@ void Planner::planCore(SelectCore& core, CorePlan& plan, Scope& scope, SelectPla
         }
     }
     plan.frameEnd = prog_.frameSize;
+    if (plan.aggregate) {
+        plan.fastAggCount = 0;
+        plan.generalAggCount = 0;
+        const FunctionRegistry& builtins = FunctionRegistry::builtins();
+        for (AggInfo& a : plan.aggs) {
+            a.fast = AggInfo::FastAgg::None;
+            const bool builtinOk = !a.call->distinct && a.call->orderBy.empty() && a.def &&
+                                   a.def == builtins.find(a.def->name, int(a.call->list.size()));
+            if (builtinOk) {
+                if (a.countStar)
+                    a.fast = AggInfo::FastAgg::CountStar;
+                else if (a.def->name == "count")
+                    a.fast = AggInfo::FastAgg::Count;
+                else if (a.def->name == "sum")
+                    a.fast = AggInfo::FastAgg::Sum;
+                else if (a.def->name == "total")
+                    a.fast = AggInfo::FastAgg::Total;
+                else if (a.def->name == "avg")
+                    a.fast = AggInfo::FastAgg::Avg;
+                else if (a.def->name == "min")
+                    a.fast = AggInfo::FastAgg::Min;
+                else if (a.def->name == "max")
+                    a.fast = AggInfo::FastAgg::Max;
+            }
+            if (a.fast != AggInfo::FastAgg::None)
+                a.slotIndex = plan.fastAggCount++;
+            else
+                a.slotIndex = plan.generalAggCount++;
+        }
+        plan.sampleSlots.clear();
+        const std::size_t span = plan.slotEnd > plan.slotBegin ? plan.slotEnd - plan.slotBegin : 0;
+        if (span > 0) {
+            std::vector<std::uint8_t> needed(span, 0);
+            bool needAll = false;
+            auto isAggCall = [&](const Expr* e) {
+                for (const AggInfo& a : plan.aggs) {
+                    if (a.call == e)
+                        return true;
+                }
+                return false;
+            };
+            std::function<void(const Expr*)> mark = [&](const Expr* e) {
+                if (!e || needAll || isAggCall(e))
+                    return;
+                if (e->sub || e->select) {
+                    needAll = true;
+                    return;
+                }
+                if ((e->kind == ExprKind::Column || e->kind == ExprKind::Slot) && e->slot >= 0 &&
+                    std::size_t(e->slot) >= plan.slotBegin && std::size_t(e->slot) < plan.slotEnd) {
+                    needed[std::size_t(e->slot) - plan.slotBegin] = 1;
+                    return;
+                }
+                mark(e->lhs.get());
+                mark(e->rhs.get());
+                mark(e->extra.get());
+                mark(e->filter.get());
+                for (const ExprPtr& x : e->list)
+                    mark(x.get());
+                for (const OrderTerm& t : e->orderBy)
+                    mark(t.expr.get());
+            };
+            mark(plan.having);
+            for (const Expr* o : plan.outputs)
+                mark(o);
+            for (const WinInfo& w : plan.windows) {
+                if (w.call) {
+                    mark(w.call->filter.get());
+                    for (const ExprPtr& x : w.call->list)
+                        mark(x.get());
+                }
+                if (w.spec) {
+                    for (const ExprPtr& x : w.spec->partition)
+                        mark(x.get());
+                    for (const OrderTerm& t : w.spec->order)
+                        mark(t.expr.get());
+                    mark(w.spec->startExpr.get());
+                    mark(w.spec->endExpr.get());
+                }
+            }
+            for (std::size_t k = 0; k < span; ++k) {
+                if (needAll || needed[k])
+                    plan.sampleSlots.push_back(std::uint32_t(plan.slotBegin + k));
+            }
+        }
+    }
 }
+
+namespace {
+
+std::size_t countCteRefsInSelect(const SelectStmt& s, std::string_view name, std::size_t startCteIdx);
+
+void countCteRefsInExpr(const Expr* e, std::string_view name, std::size_t& out)
+{
+    if (!e)
+        return;
+    countCteRefsInExpr(e->lhs.get(), name, out);
+    countCteRefsInExpr(e->rhs.get(), name, out);
+    countCteRefsInExpr(e->extra.get(), name, out);
+    countCteRefsInExpr(e->filter.get(), name, out);
+    for (const ExprPtr& x : e->list)
+        countCteRefsInExpr(x.get(), name, out);
+    for (const OrderTerm& t : e->orderBy)
+        countCteRefsInExpr(t.expr.get(), name, out);
+    if (e->window) {
+        for (const ExprPtr& x : e->window->partition)
+            countCteRefsInExpr(x.get(), name, out);
+        for (const OrderTerm& t : e->window->order)
+            countCteRefsInExpr(t.expr.get(), name, out);
+        countCteRefsInExpr(e->window->startExpr.get(), name, out);
+        countCteRefsInExpr(e->window->endExpr.get(), name, out);
+    }
+    if (e->select)
+        out += countCteRefsInSelect(*e->select, name, 0);
+}
+
+void countCteRefsInFrom(const std::vector<FromItem>& from, std::string_view name, std::size_t& out)
+{
+    for (const FromItem& f : from) {
+        if (f.kind == FromItem::Kind::Table && f.schema.empty() && equalsNoCase(f.name, name))
+            ++out;
+        if (f.subquery)
+            out += countCteRefsInSelect(*f.subquery, name, 0);
+        if (!f.group.empty())
+            countCteRefsInFrom(f.group, name, out);
+        countCteRefsInExpr(f.on.get(), name, out);
+        for (const ExprPtr& a : f.args)
+            countCteRefsInExpr(a.get(), name, out);
+    }
+}
+
+std::size_t countCteRefsInSelect(const SelectStmt& s, std::string_view name, std::size_t startCteIdx)
+{
+    std::size_t out = 0;
+    if (s.with) {
+        if (startCteIdx == 0) {
+            // Check whether a nested WITH clause shadows `name`.
+            std::size_t shadow = s.with->ctes.size();
+            for (std::size_t i = 0; i < s.with->ctes.size(); ++i) {
+                if (equalsNoCase(s.with->ctes[i].name, name)) {
+                    shadow = i;
+                    break;
+                }
+            }
+            if (shadow < s.with->ctes.size()) {
+                if (!s.with->recursive) {
+                    for (std::size_t i = 0; i < shadow; ++i) {
+                        if (s.with->ctes[i].select)
+                            out += countCteRefsInSelect(*s.with->ctes[i].select, name, 0);
+                    }
+                }
+                return out;
+            }
+        }
+        for (std::size_t i = startCteIdx; i < s.with->ctes.size(); ++i) {
+            if (s.with->ctes[i].select)
+                out += countCteRefsInSelect(*s.with->ctes[i].select, name, 0);
+        }
+    }
+    for (const SelectCore& c : s.cores) {
+        countCteRefsInFrom(c.from, name, out);
+        for (const ResultColumn& rc : c.columns) {
+            countCteRefsInExpr(rc.expr.get(), name, out);
+            if (rc.starMods) {
+                for (const auto& rp : rc.starMods->replace)
+                    countCteRefsInExpr(rp.second.get(), name, out);
+                countCteRefsInExpr(rc.starMods->like.get(), name, out);
+            }
+        }
+        countCteRefsInExpr(c.where.get(), name, out);
+        countCteRefsInExpr(c.having.get(), name, out);
+        countCteRefsInExpr(c.qualify.get(), name, out);
+        for (const ExprPtr& g : c.groupBy)
+            countCteRefsInExpr(g.get(), name, out);
+        for (const ExprPtr& d : c.distinctOn)
+            countCteRefsInExpr(d.get(), name, out);
+        for (const auto& row : c.values) {
+            for (const ExprPtr& v : row)
+                countCteRefsInExpr(v.get(), name, out);
+        }
+        for (const NamedWindow& nw : c.windows) {
+            for (const ExprPtr& x : nw.spec.partition)
+                countCteRefsInExpr(x.get(), name, out);
+            for (const OrderTerm& t : nw.spec.order)
+                countCteRefsInExpr(t.expr.get(), name, out);
+            countCteRefsInExpr(nw.spec.startExpr.get(), name, out);
+            countCteRefsInExpr(nw.spec.endExpr.get(), name, out);
+        }
+    }
+    for (const OrderTerm& t : s.order)
+        countCteRefsInExpr(t.expr.get(), name, out);
+    countCteRefsInExpr(s.limit.get(), name, out);
+    countCteRefsInExpr(s.offset.get(), name, out);
+    return out;
+}
+
+}  // namespace
 
 std::unique_ptr<SelectPlan> Planner::planSelect(SelectStmt& s, Scope* outer, std::string_view text,
                                                 SubqueryPlan* owner)
@@ -2713,7 +2912,8 @@ std::unique_ptr<SelectPlan> Planner::planSelect(SelectStmt& s, Scope* outer, std
     withScope.text = text;
     withScope.trigger = outer && outer->trigger;
     if (s.with) {
-        for (CommonTableExpr& cte : s.with->ctes) {
+        for (std::size_t idx = 0; idx < s.with->ctes.size(); ++idx) {
+            CommonTableExpr& cte = s.with->ctes[idx];
             for (CteDef* other : withScope.ctes) {
                 if (equalsNoCase(other->cte->name, cte.name))
                     error("duplicate WITH table name: " + cte.name);
@@ -2722,6 +2922,7 @@ std::unique_ptr<SelectPlan> Planner::planSelect(SelectStmt& s, Scope* outer, std
             d->cte = &cte;
             d->text = text;
             d->recursive = s.with->recursive;
+            d->refs = countCteRefsInSelect(s, cte.name, s.with->recursive ? 0 : idx + 1);
             d->home = &withScope;
             withScope.ctes.push_back(d.get());
             prog_.ctes.push_back(std::move(d));

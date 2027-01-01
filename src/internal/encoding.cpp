@@ -433,6 +433,15 @@ void skipKeys(std::string_view& in, std::size_t count)
     }
 }
 
+std::string_view indexEntryStorageKey(std::string_view entryKey, std::size_t indexParts, const bool* partDesc)
+{
+    for (std::size_t i = 0; i < indexParts; ++i) {
+        const std::size_t n = (partDesc && partDesc[i]) ? descComponentLength(entryKey) : componentLength(entryKey);
+        entryKey.remove_prefix(n);
+    }
+    return entryKey;
+}
+
 void successorInto(std::string& out, std::string_view prefix)
 {
     out.assign(prefix.data(), prefix.size());
@@ -685,17 +694,19 @@ char* writeLittle(char* p, std::uint64_t u, std::size_t n) noexcept
 
 }  // namespace
 
-void encodeRowInto(std::string& out, const Value* values, std::size_t count, const std::uint8_t* asNull)
+std::size_t varintBytes(std::uint64_t v) noexcept
 {
-    // Each code once, the size once, then one pass of writes (no append checks its room).
-    constexpr std::size_t kOnStack = 32;
-    std::uint64_t onStack[kOnStack];
-    std::vector<std::uint64_t> onHeap;
-    std::uint64_t* codes = onStack;
-    if (count > kOnStack) {
-        onHeap.resize(count);
-        codes = onHeap.data();
-    }
+    return varintSize(v);
+}
+
+char* putVarintTo(char* p, std::uint64_t v) noexcept
+{
+    return writeVarint(p, v);
+}
+
+std::size_t encodeRowSize(const Value* values, std::size_t count, const std::uint8_t* asNull,
+                          std::uint64_t* codes, std::size_t& hdrOut) noexcept
+{
     std::size_t hdr = 0, body = 0;
     for (std::size_t i = 0; i < count; ++i) {
         const std::uint64_t c = asNull && asNull[i] ? std::uint64_t(0) : typeCode(values[i]);
@@ -703,9 +714,13 @@ void encodeRowInto(std::string& out, const Value* values, std::size_t count, con
         hdr += varintSize(c);
         body += payloadBytes(c);
     }
-    const std::size_t at = out.size();
-    out.resize(at + varintSize(count) + varintSize(hdr) + hdr + body);
-    char* p = out.data() + at;
+    hdrOut = hdr;
+    return varintSize(count) + varintSize(hdr) + hdr + body;
+}
+
+char* encodeRowTo(char* p, const Value* values, std::size_t count,
+                  const std::uint64_t* codes, std::size_t hdr) noexcept
+{
     p = writeVarint(p, count);
     p = writeVarint(p, hdr);
     for (std::size_t i = 0; i < count; ++i)
@@ -733,6 +748,24 @@ void encodeRowInto(std::string& out, const Value* values, std::size_t count, con
             p += b.size();
         }
     }
+    return p;
+}
+
+void encodeRowInto(std::string& out, const Value* values, std::size_t count, const std::uint8_t* asNull)
+{
+    constexpr std::size_t kOnStack = 32;
+    std::uint64_t onStack[kOnStack];
+    std::vector<std::uint64_t> onHeap;
+    std::uint64_t* codes = onStack;
+    if (count > kOnStack) {
+        onHeap.resize(count);
+        codes = onHeap.data();
+    }
+    std::size_t hdr = 0;
+    const std::size_t bytes = encodeRowSize(values, count, asNull, codes, hdr);
+    const std::size_t at = out.size();
+    out.resize(at + bytes);
+    (void)encodeRowTo(out.data() + at, values, count, codes, hdr);
 }
 
 std::size_t decodeRowInto(std::string_view in, Value* out, std::size_t width, bool borrow)

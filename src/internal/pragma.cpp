@@ -1209,7 +1209,7 @@ SubqueryPlan* Planner::planSchemaTable(std::string_view schema, std::string_view
         }
         if (!any)
             return nullptr;
-        sub->generator = [this, si](Ctx& c, RowStore& out) {
+        sub->generator = [si](Ctx& c, RowStore& out) {
             Session& s = *c.session;
             if (!s.stores[std::size_t(si)].catalog)
                 return;

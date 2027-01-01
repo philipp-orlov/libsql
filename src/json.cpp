@@ -10,6 +10,7 @@
 #include "sql/json.hpp"
 
 #include "internal/cnumeric.hpp"
+#include "internal/exec.hpp"
 
 #include "base/encoding.hpp"
 #include "json/escape.hpp"
@@ -151,18 +152,19 @@ void putValue(Out& o, const Value& v)
     }
 }
 
-const Value& cell(const Row& row, int column)
+const Value& cell(const Value* values, std::size_t count, int column)
 {
     static const Value kNull;
-    const Values& values = row.values();
-    return std::size_t(column) < values.size() ? values[std::size_t(column)] : kNull;
+    return std::size_t(column) < count ? values[std::size_t(column)] : kNull;
 }
 
-}  // namespace
+const Value& cell(const Row& row, int column)
+{
+    const Values& values = row.values();
+    return cell(values.begin(), values.size(), column);
+}
 
-// ---------------------------------------------------------------- impl ----
-
-struct JsonWriter::Impl
+struct JsonState
 {
     JsonOptions options;
     std::string buffer;
@@ -188,11 +190,23 @@ struct JsonWriter::Impl
     void plan(const std::vector<std::string>& names, std::size_t columns);
     void emit(Out& o, const Result& result) const;
     void emitAuto(Out& o, int node, std::size_t begin, std::size_t end, const Result& r) const;
+    void emitAutoRows(Out& o, int node, std::size_t begin, std::size_t end,
+                      const internal::RowStore& r, std::size_t width) const;
+    bool emitPath(Out& o, int node, const Value* values, std::size_t count) const;
     bool emitPath(Out& o, int node, const Row& row) const;
+    bool anyContent(int node, const Value* values, std::size_t count) const;
     bool anyContent(int node, const Row& row) const;
 };
 
-void JsonWriter::Impl::plan(const std::vector<std::string>& names, std::size_t columns)
+}  // namespace
+
+// ---------------------------------------------------------------- impl ----
+
+struct JsonWriter::Impl : JsonState
+{
+};
+
+void JsonState::plan(const std::vector<std::string>& names, std::size_t columns)
 {
     const auto nameAt = [&](std::size_t i) {
         return i < names.size() ? std::string_view(names[i]) : std::string_view();
@@ -254,21 +268,26 @@ void JsonWriter::Impl::plan(const std::vector<std::string>& names, std::size_t c
     planned = true;
 }
 
-bool JsonWriter::Impl::anyContent(int node, const Row& row) const
+bool JsonState::anyContent(int node, const Value* values, std::size_t count) const
 {
     const Node& n = nodes[std::size_t(node)];
     for (const int c : n.columns) {
-        if (!cell(row, c).isNull())
+        if (!cell(values, count, c).isNull())
             return true;
     }
     for (const int child : n.children) {
-        if (anyContent(child, row))
+        if (anyContent(child, values, count))
             return true;
     }
     return false;
 }
 
-bool JsonWriter::Impl::emitPath(Out& o, int node, const Row& row) const
+bool JsonState::anyContent(int node, const Row& row) const
+{
+    return anyContent(node, row.values().begin(), row.values().size());
+}
+
+bool JsonState::emitPath(Out& o, int node, const Value* values, std::size_t count) const
 {
     const bool includeNulls = options.includesNullValues();
     const Node& n = nodes[std::size_t(node)];
@@ -276,7 +295,7 @@ bool JsonWriter::Impl::emitPath(Out& o, int node, const Row& row) const
     o.put('{');
     bool member = false;
     for (const int c : n.columns) {
-        const Value& v = cell(row, c);
+        const Value& v = cell(values, count, c);
         if (v.isNull() && !includeNulls)
             continue;
         if (member)
@@ -288,19 +307,75 @@ bool JsonWriter::Impl::emitPath(Out& o, int node, const Row& row) const
     for (const int child : n.children) {
         // A nested object whose every column is NULL is left out entirely,
         // unless nulls were asked for.
-        if (!includeNulls && !anyContent(child, row))
+        if (!includeNulls && !anyContent(child, values, count))
             continue;
         if (member)
             o.put(',');
         member = true;
         putKey(o, nodes[std::size_t(child)].name);
-        emitPath(o, child, row);
+        emitPath(o, child, values, count);
     }
     o.put('}');
     return member;
 }
 
-void JsonWriter::Impl::emitAuto(Out& o, int node, std::size_t begin, std::size_t end,
+bool JsonState::emitPath(Out& o, int node, const Row& row) const
+{
+    return emitPath(o, node, row.values().begin(), row.values().size());
+}
+
+void JsonState::emitAutoRows(Out& o, int node, std::size_t begin, std::size_t end,
+                                    const internal::RowStore& r, std::size_t width) const
+{
+    const bool includeNulls = options.includesNullValues();
+    const Node& n = nodes[std::size_t(node)];
+    const bool collapse = !n.children.empty();
+    std::size_t i = begin;
+    bool firstElement = true;
+    while (i < end) {
+        std::size_t run = i + 1;
+        while (collapse && run < end) {
+            bool same = true;
+            for (const int c : n.columns) {
+                if (!(cell(r.row(i), width, c) == cell(r.row(run), width, c))) {
+                    same = false;
+                    break;
+                }
+            }
+            if (!same)
+                break;
+            ++run;
+        }
+        if (!firstElement)
+            o.put(',');
+        firstElement = false;
+        o.put('{');
+        bool member = false;
+        for (const int c : n.columns) {
+            const Value& v = cell(r.row(i), width, c);
+            if (v.isNull() && !includeNulls)
+                continue;
+            if (member)
+                o.put(',');
+            member = true;
+            putKey(o, property[std::size_t(c)]);
+            putValue(o, v);
+        }
+        for (const int child : n.children) {
+            if (member)
+                o.put(',');
+            member = true;
+            putKey(o, nodes[std::size_t(child)].name);
+            o.put('[');
+            emitAutoRows(o, child, i, run, r, width);
+            o.put(']');
+        }
+        o.put('}');
+        i = run;
+    }
+}
+
+void JsonState::emitAuto(Out& o, int node, std::size_t begin, std::size_t end,
                                 const Result& r) const
 {
     const bool includeNulls = options.includesNullValues();
@@ -360,7 +435,7 @@ void JsonWriter::Impl::emitAuto(Out& o, int node, std::size_t begin, std::size_t
     }
 }
 
-void JsonWriter::Impl::emit(Out& o, const Result& result) const
+void JsonState::emit(Out& o, const Result& result) const
 {
     const bool root = options.hasRoot();
     const bool wrap = !options.omitsArrayWrapper();
@@ -483,5 +558,123 @@ std::string toJson(const Result& result, const JsonOptions& options)
     appendJson(result, out, options);
     return out;
 }
+
+namespace internal {
+
+void streamForJson(const JsonOptions& options, const std::vector<std::string>& paths,
+                   std::size_t columns, std::size_t retainBytes,
+                   const std::function<void(RowSink&)>& produce, std::string& out)
+{
+    if (options.hasRoot() && options.omitsArrayWrapper())
+        throw Error(ErrorCode::InvalidArgument,
+                    "a JSON root and WITHOUT_ARRAY_WRAPPER cannot be combined");
+    thread_local JsonState tlsImpl;
+    thread_local bool implBusy = false;
+    JsonState localImpl;
+    const bool useTls = !implBusy;
+    if (useTls)
+        implBusy = true;
+    struct BusyGuard
+    {
+        bool& flag;
+        bool owned;
+        ~BusyGuard()
+        {
+            if (owned)
+                flag = false;
+        }
+    } implGuard{implBusy, useTls};
+    JsonState& impl = useTls ? tlsImpl : localImpl;
+    impl.options = options;
+    impl.plan(paths, columns);
+    const bool root = options.hasRoot();
+    const bool wrap = !options.omitsArrayWrapper();
+    out.clear();
+    if (options.mode() == JsonMode::Path || impl.nodes[0].children.empty()) {
+        class StreamSink final : public RowSink
+        {
+        public:
+            StreamSink(const JsonState& w, Out& o) : w_(w), o_(o) {}
+            bool row(Ctx&, const Value* v, std::size_t n) override
+            {
+                if (any_)
+                    o_.put(',');
+                any_ = true;
+                w_.emitPath(o_, 0, v, n);
+                return true;
+            }
+        private:
+            const JsonState& w_;
+            Out& o_;
+            bool any_ = false;
+        };
+        Out sink(out);
+        if (root) {
+            sink.put('{');
+            putKey(sink, options.rootName());
+        }
+        if (wrap)
+            sink.put('[');
+        StreamSink ss(impl, sink);
+        produce(ss);
+        if (wrap)
+            sink.put(']');
+        if (root)
+            sink.put('}');
+        return;
+    }
+    // Nested FOR JSON AUTO: collect into a flat reusable RowStore (no Result/Row/ColumnNames).
+    thread_local RowStore tlsStaged;
+    thread_local bool stagedBusy = false;
+    RowStore localStaged;
+    const bool useTlsStaged = !stagedBusy;
+    if (useTlsStaged)
+        stagedBusy = true;
+    BusyGuard stagedGuard{stagedBusy, useTlsStaged};
+    RowStore& staged = useTlsStaged ? tlsStaged : localStaged;
+    staged.reset(columns);
+    class StageSink final : public RowSink
+    {
+    public:
+        explicit StageSink(RowStore& s) : s_(s) {}
+        bool row(Ctx&, const Value* v, std::size_t n) override
+        {
+            Value* dst = s_.append();
+            s_.copyInto(dst, v, n);
+            return true;
+        }
+    private:
+        RowStore& s_;
+    } ss(staged);
+    produce(ss);
+    Out counter;
+    if (root) {
+        counter.put('{');
+        putKey(counter, options.rootName());
+    }
+    if (wrap)
+        counter.put('[');
+    impl.emitAutoRows(counter, 0, 0, staged.size(), staged, columns);
+    if (wrap)
+        counter.put(']');
+    if (root)
+        counter.put('}');
+    out.reserve(counter.counted());
+    Out sink(out);
+    if (root) {
+        sink.put('{');
+        putKey(sink, options.rootName());
+    }
+    if (wrap)
+        sink.put('[');
+    impl.emitAutoRows(sink, 0, 0, staged.size(), staged, columns);
+    if (wrap)
+        sink.put(']');
+    if (root)
+        sink.put('}');
+    staged.releaseAboveBytes(retainBytes);
+}
+
+}  // namespace internal
 
 }  // namespace sql

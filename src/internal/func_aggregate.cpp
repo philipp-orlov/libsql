@@ -6,8 +6,8 @@
 // but min and max can be inverted for sliding frames.
 
 #include <cmath>
-#include <deque>
 #include <limits>
+#include <vector>
 
 #include "base/overflow.hpp"
 #include "internal/func.hpp"
@@ -233,18 +233,23 @@ public:
 
     void inverse(FuncContext&, int, Args argv) override
     {
-        if (argv[0]->isNull() || pieces_.empty())
+        if (argv[0]->isNull() || pieceHead_ >= pieces_.size())
             return;
-        // Drop the first piece and the separator that follows it.
-        const Piece first = pieces_.front();
-        pieces_.pop_front();
+        // Drop the first piece and the separator that follows it without O(L) memmove.
+        const Piece first = pieces_[pieceHead_++];
         std::size_t drop = first.len;
-        if (!pieces_.empty()) {
-            drop += pieces_.front().sep;
-            pieces_.front().sep = 0;
+        if (pieceHead_ < pieces_.size()) {
+            drop += pieces_[pieceHead_].sep;
+            pieces_[pieceHead_].sep = 0;
         }
-        text_.erase(0, drop);
+        textHead_ += drop;
         --count_;
+        if (pieceHead_ == pieces_.size()) {
+            text_.clear();
+            pieces_.clear();
+            pieceHead_ = 0;
+            textHead_ = 0;
+        }
     }
 
     void value(FuncContext&, Value& out) override
@@ -252,13 +257,15 @@ public:
         if (count_ == 0)
             out.setNull();
         else
-            out.setText(text_);
+            out.setText(std::string_view(text_.data() + textHead_, text_.size() - textHead_));
     }
 
     void reset() override
     {
         text_.clear();
         pieces_.clear();
+        pieceHead_ = 0;
+        textHead_ = 0;
         count_ = 0;
     }
 
@@ -269,7 +276,9 @@ private:
     };
     bool requireSep_;
     std::string text_;
-    std::deque<Piece> pieces_;
+    std::vector<Piece> pieces_;
+    std::size_t pieceHead_ = 0;
+    std::size_t textHead_ = 0;
     std::int64_t count_ = 0;
 };
 

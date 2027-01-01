@@ -10,6 +10,7 @@
 #include <random>
 
 #include "internal/catalog.hpp"
+#include "internal/cnumeric.hpp"
 #include "internal/exec.hpp"
 #include "internal/func.hpp"
 #include "internal/types.hpp"
@@ -265,12 +266,13 @@ void fnIsnumeric(FuncContext&, int, Args argv, Value& out)
         out.setInteger(0);
         return;
     }
-    const std::string s(v.text());
-    char* end = nullptr;
-    (void)std::strtod(s.c_str(), &end);
-    while (end && *end == ' ')
+    const std::string_view s = v.text();
+    std::size_t consumed = 0;
+    (void)parseDouble(s, &consumed);
+    std::size_t end = consumed;
+    while (end < s.size() && s[end] == ' ')
         ++end;
-    out.setInteger(!s.empty() && end && *end == '\0' && end != s.c_str());
+    out.setInteger(!s.empty() && consumed > 0 && end == s.size());
 }
 
 void fnSquare(FuncContext&, int argc, Args argv, Value& out)

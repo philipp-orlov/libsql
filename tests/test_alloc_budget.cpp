@@ -331,6 +331,85 @@ TEST(readerHonorsTheStatementCacheSize)
     CHECK(withoutCache > withCache + 5);
 }
 
+TEST(structFootprintBudgetsHold)
+{
+    static_assert(sizeof(Value) == 24, "Value must stay 24 bytes");
+    static_assert(sizeof(Values) == 16, "Values must stay 16 bytes");
+    static_assert(sizeof(Row) == 24, "Row must stay 24 bytes");
+    CHECK_EQ(sizeof(Value), std::size_t(24));
+    CHECK_EQ(sizeof(Values), std::size_t(16));
+    CHECK_EQ(sizeof(Row), std::size_t(24));
+}
+
+TEST(warmGroupBySubqueryReturningAndTxnControlAllocateNothing)
+{
+    tst::Scratch s("alloc-wave6");
+    Metrics m(s);
+    m.populate(40, 5);
+    Statement groupStmt = m.db.prepare(
+        "SELECT category, COUNT(*), SUM(jurisdiction), AVG(jurisdiction), MIN(text), MAX(text) "
+        "FROM record GROUP BY category");
+    Statement inStmt = m.db.prepare(
+        "SELECT id FROM record WHERE token IN (SELECT token FROM record WHERE category = ?)");
+    Statement retStmt = m.db.prepare(
+        "UPDATE record SET token = ? WHERE id = ? RETURNING id, text, token");
+    Result out;
+    const double perGroup = allocationsPer(20, 200, [&] {
+        Transaction txn = m.db.beginRead();
+        groupStmt.execInto(txn, out);
+    });
+    CHECK_EQ(perGroup, 0.0);
+    CHECK_EQ(out.size(), std::size_t(1));
+    CHECK_EQ(out[0][1].integer(), std::int64_t(40));
+
+    const double perIn = allocationsPer(20, 200, [&] {
+        Transaction txn = m.db.beginRead();
+        inStmt.bind(1, Value(2)).execInto(txn, out);
+    });
+    CHECK_EQ(perIn, 0.0);
+    CHECK_EQ(out.size(), std::size_t(40));
+
+    {
+        Transaction txn = m.db.begin();
+        std::int64_t tok = 500000;
+        const double perRet = allocationsPer(20, 200, [&] {
+            retStmt.bind(1, Value(tok++)).bind(2, Value(1)).execInto(txn, out);
+        });
+        CHECK_EQ(perRet, 0.0);
+        CHECK_EQ(out.size(), std::size_t(1));
+        txn.rollback();
+    }
+
+    const double perTxnCtrl = allocationsPer(20, 200, [&] {
+        m.db.exec("BEGIN");
+        m.db.exec("ROLLBACK");
+    });
+    CHECK_EQ(perTxnCtrl, 0.0);
+}
+
+TEST(largeScratchAndReleaseMemoryTrimCleanly)
+{
+    tst::Scratch s("alloc-release");
+    Database db = Database::configure().scratchRetain(32u << 10).open(s.file());
+    db.exec("CREATE TABLE big (id INTEGER PRIMARY KEY, k INT, pad TEXT)");
+    {
+        Transaction t = db.begin();
+        Statement ins = db.prepare("INSERT INTO big (k, pad) VALUES (?, ?)");
+        const std::string wide(256, 'x');
+        for (int i = 0; i < 600; ++i)
+            ins.exec(t, {Value(std::int64_t(i % 200)), Value::textRef(wide)});
+        t.commit();
+    }
+    Result r1 = db.exec("SELECT k, COUNT(*) FROM big GROUP BY k ORDER BY k");
+    CHECK_EQ(r1.size(), std::size_t(200));
+    Result r2 = db.exec("SELECT id FROM big WHERE k IN (SELECT k FROM big WHERE id <= 300) ORDER BY id");
+    CHECK_EQ(r2.size(), std::size_t(600));
+    db.releaseMemory();
+    Result r3 = db.exec("SELECT k, COUNT(*) FROM big GROUP BY k ORDER BY k");
+    CHECK_EQ(r3.size(), std::size_t(200));
+    CHECK_EQ(r3[0][1].integer(), std::int64_t(3));
+}
+
 int main()
 {
     return tst::runAll("alloc_budget");
