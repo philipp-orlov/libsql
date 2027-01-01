@@ -461,10 +461,14 @@
             rows = pgUnnestSelect(std::move(arr), begin);
         }
         expectPunct(")");
-        if (rows->cores.empty() || rows->cores[0].columns.size() != 1 || rows->cores[0].columns[0].star)
-            throw Error(ErrorCode::Unsupported, "ANY and ALL take a subquery of one column");
-        rows->cores[0].columns[0].alias = "pg_v";
         FromItem item;
+        if (typed_) {  // the planner knows the columns of a *
+            item.columnNames.push_back("pg_v");
+        } else {
+            if (rows->cores.empty() || rows->cores[0].columns.size() != 1 || rows->cores[0].columns[0].star)
+                throw Error(ErrorCode::Unsupported, "ANY and ALL take a subquery of one column");
+            rows->cores[0].columns[0].alias = "pg_v";
+        }
         item.kind = FromItem::Kind::Subquery;
         item.subquery = std::move(rows);
         item.alias = "pg_q";

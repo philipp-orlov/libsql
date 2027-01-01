@@ -876,16 +876,18 @@
         e->name = fname;
         if (first)
             e->list.push_back(std::move(first));
-        if (acceptPunct("*")) {
+        if (!(typed_ && peek().isKeyword("COLUMNS")) && acceptPunct("*")) {
             e->star = true;
         } else if (!cur().isPunct(")")) {
             if (acceptKeyword("DISTINCT"))
                 e->distinct = true;
             else
                 acceptKeyword("ALL");
-            do
-                e->list.push_back(typed_ ? typedArgument() : expr());
-            while (acceptPunct(","));
+            // rank(ORDER BY x) has no argument.
+            if (!(typed_ && cur().isKeyword("ORDER") && peek().isKeyword("BY")))
+                do
+                    e->list.push_back(typed_ ? typedArgument() : expr());
+                while (acceptPunct(","));
             if (cur().isKeyword("ORDER") && peek().isKeyword("BY")) {
                 at_ += 2;
                 e->orderBy = orderTerms();
