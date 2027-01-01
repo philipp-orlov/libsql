@@ -405,6 +405,14 @@ TEST(withoutTheOptionNothingChanges)
     CHECK_EQ(core(b).columns[1].expr->name, "pg_numeric");
 }
 
+TEST(aCastAfterANamedParameter)
+{
+    const ParsedBatch b = typed("SELECT $a::INTEGER, $b::VARCHAR");
+    CHECK_EQ(b.parameterNames.size(), 2u);
+    CHECK_EQ(b.parameterNames.at(0), std::string("$a"));
+    CHECK_EQ(b.parameterNames.at(1), std::string("$b"));
+}
+
 int main()
 {
     return tst::runAll("typed_parse");

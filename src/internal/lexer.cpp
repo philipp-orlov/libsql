@@ -597,8 +597,8 @@ void tokenizeInto(std::string_view text, std::vector<Token>& out, bool typed)
             ++i;
             while (i < text.size() && isIdentChar(text[i]))
                 ++i;
-            // TCL-style $a::b(c) suffixes, which SQLite also accepts.
-            if (c == '$') {
+            // TCL-style $a::b(c) suffixes, which SQLite also accepts. In a typed parse, :: after a parameter is a cast.
+            if (c == '$' && !typed) {
                 while (i + 1 < text.size() && text[i] == ':' && text[i + 1] == ':') {
                     i += 2;
                     while (i < text.size() && isIdentChar(text[i]))
